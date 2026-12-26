@@ -31,9 +31,14 @@ class _VaultTestCase(unittest.TestCase):
         )
         self.env = mock.patch.dict(
             os.environ,
-            {"CHRONO_VAULT_ROOT": str(self.vault_root)},
+            {
+                "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
+            },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
         # See test_recall.py: clearance must be absent unless a test grants it
         # via _restricted_env(). patch.dict does not clear, so an exported
@@ -91,9 +96,9 @@ class QueryExpansionTests(_VaultTestCase):
 
     def test_an_exact_identifier_query_is_never_expanded(self) -> None:
         for identifier in (
-            "MsgExecutePayload",
+            "MsgExampleCall",
             "mem-6640fcc23dce",
-            "0648551",
+            "1111111",
             "CVE-2024-1234",
         ):
             with self.subTest(identifier=identifier):
@@ -104,15 +109,15 @@ class QueryExpansionTests(_VaultTestCase):
 
     def test_expansion_never_displaces_the_exact_identifier_match(self) -> None:
         exact = self._record(
-            "Commit 0648551 regression",
-            "Commit 0648551 introduced the auth regression.",
+            "Commit 1111111 regression",
+            "Commit 1111111 introduced the auth regression.",
         )
         self._record(
-            "Commit 0648552 regression",
-            "Commit 0648552 is a different commit entirely.",
+            "Commit 1111112 regression",
+            "Commit 1111112 is a different commit entirely.",
         )
 
-        result = vault_recall.recall("0648551")
+        result = vault_recall.recall("1111111")
 
         self.assertEqual(result["results"][0]["id"], exact["id"])
 

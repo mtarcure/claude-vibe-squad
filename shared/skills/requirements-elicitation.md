@@ -33,7 +33,7 @@ Turn a vague operator ask into requirements that are observable, testable, and c
 
 ## Failure modes
 - **Interrogation stall** — endless clarifying rounds instead of DEFAULT-marked assumptions; elicitation is meant to converge in one to two rounds.
-- **Solutioning during elicitation** — recording "use Postgres" when the requirement was durability; capture the need, leave design to the architect.
+- **Solutioning during elicitation** — recording "use Postgres" when the requirement was durability; capture the need, leave design to the design step.
 - **Surviving adjectives** — "should be fast" reaching the criteria list untested and unmeasurable.
 - **Averaged conflicts** — merging contradictory stakeholder asks into a middle thing instead of escalating the tradeoff.
 - **Positive-only scope** — nothing named OUT, so every later "obviously that was included" succeeds.

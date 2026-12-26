@@ -44,9 +44,9 @@ manual review (`vulnhunter-solana`) plus dynamic fuzzing is the coverage model o
    `solana program dump`, localnet via `solana-test-validator`) to reproduce on a controlled
    local cluster when a finding needs on-chain state. Keep it local; no mainnet writes.
 
-6. **Finding triage.** Feed combined manual + fuzzing output to the **multi-model-fanout**
-   false-positive filter (Chrono dispatches a second model / skeptic stance), then to
-   `impact-validator` for the G1–G4 impact gate. Focus triage on missing-check findings
+6. **Finding triage.** Feed combined manual + fuzzing output to a multi-model
+   false-positive filter (Chrono dispatches a second model told to disprove each finding), then to
+   a separate `security` worker who did not write it for the G1–G4 impact gate. Focus triage on missing-check findings
    (confirm the instruction's security model — some privileged instructions are intentionally
    permissionless) and arithmetic findings (often protected by runtime `checked_*`).
 
@@ -88,8 +88,7 @@ cargo fuzz run parse_ix
 
 ## Recording (chrono-vault)
 
-The task packet's injected memory contract owns the exact call shape, sequence, and fields - see
-`wirework-reflect`. Do not copy a `record(...)` example or add fields (including `source_task`) from
+The task packet's injected memory contract owns the exact call shape, sequence, and fields. Do not copy a `record(...)` example or add fields (including `source_task`) from
 memory; the server binds them, and a baked example violates the run's authenticated schema. Memory is
 best-effort telemetry and never gates the work. What is worth recording here is the task-specific
 outcome: finding count, missing-check/arithmetic counts, test failures, tools run.

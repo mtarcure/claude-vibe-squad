@@ -13,8 +13,8 @@ attacker-influenced; and (b) **precompile shadowing** — using `code.length == 
 EOA, so the `0x1`–`0x9` precompiles (zero code length, non-reverting) are treated as EOAs and shadow
 the verification.
 
-**Source:** corpus A §I.4 (Verichains / Sodium, July 2026, ~$270k — ECDSA fallback) and §I.5
-(Verichains / Odos, Jan 2025, ~$50k — precompile shadowing).
+**Source:** public incidents reported by Verichains — Sodium, July 2026, ~$270k (ECDSA fallback) and
+Odos, Jan 2025, ~$50k (precompile shadowing).
 **Impact class:** funds theft / auth bypass (intrinsic).
 **Governing method:** Phase-3a hypothesis lane of `systematic-attacking`; emits **leads** only, held
 to the identical verification spine.

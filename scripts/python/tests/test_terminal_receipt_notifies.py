@@ -53,6 +53,8 @@ def _patch_runtime(root: Path, state: Path, registry_path: Path):
         ),
         mock.patch.object(rr, "RESPONSE_MIN_AGE", rr.timedelta(seconds=0)),
         mock.patch.dict("os.environ", {rr.TEST_ISOLATION_ENV: "1"}),
+        # These tests count the events a receipt emits. The routine-finish wait
+        # has its own tests in test_notification_batching.py.
     )
     with ExitStack() as stack:
         for patcher in patchers:
@@ -63,7 +65,7 @@ def _patch_runtime(root: Path, state: Path, registry_path: Path):
 def _terminal_entry(attempt_id: str, generation: int = 1) -> dict[str, object]:
     return {
         "status": "in-flight",
-        "specialist": "site-reliability-engineer",
+        "specialist": "build",
         "to_model": "gpt-codex",
         "compatibility_namespace": "coding",
         "return_artifact": "_state/consults/result.md",
@@ -115,7 +117,7 @@ def _terminal_lifecycles(
             with mock.patch.object(
                 rr,
                 "emit_event",
-                side_effect=lambda *args: captured.append(args) or True,
+                side_effect=lambda *args, entry=None: captured.append(args) or True,
             ):
                 yield registry_path, board_dir, captured
 
@@ -136,7 +138,7 @@ def _promoted_responses(
         registry = {
             task_id: {
                 "status": "in-flight",
-                "specialist": "site-reliability-engineer",
+                "specialist": "build",
                 "to_model": "gpt-codex",
                 "compatibility_namespace": "coding",
                 "dispatched_at": "2020-01-01T00:00:00+00:00",
@@ -159,7 +161,7 @@ def _promoted_responses(
             with mock.patch.object(
                 rr,
                 "emit_event",
-                side_effect=lambda *args: captured.append(args) or True,
+                side_effect=lambda *args, entry=None: captured.append(args) or True,
             ):
                 yield registry_path, responses, captured
 
@@ -184,7 +186,7 @@ class TerminalReceiptNotifies(unittest.TestCase):
                 # (mark_delivery_terminal / terminal_receipt_path / the
                 # review-vs-close decision) finished.
                 "status": "blocked",
-                "specialist": "exodia",
+                "specialist": "light",
                 "to_model": "gpt-codex",
                 "compatibility_namespace": "coding",
                 "return_artifact": "_state/consults/result.md",
@@ -225,7 +227,7 @@ class TerminalReceiptNotifies(unittest.TestCase):
                 with mock.patch.object(
                     rr,
                     "emit_event",
-                    side_effect=lambda *a: captured.append(a) or True,
+                    side_effect=lambda *a, entry=None: captured.append(a) or True,
                 ):
                     rr.reconcile(task_id, dry_run=False)
             return captured

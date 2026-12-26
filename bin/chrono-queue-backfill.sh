@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# One-time migration: partition chrono-queue.md by whether the task is still
-# open. Open lines stay; everything else moves to chrono-queue-handled.md.
-# Idempotent -- re-running with the same registry is a no-op.
+# Partition chrono-queue.md by whether the task is still open. Open lines
+# stay, and so do lines whose notice is still waiting or went out in the last
+# 15 minutes; everything else moves to chrono-queue-handled.md. Idempotent --
+# re-running with the same registry is a no-op. Runs on the outbox watcher's
+# 15-minute loop since 2026-10-28, and by hand whenever wanted.
 set -uo pipefail
 
 # shellcheck source-path=SCRIPTDIR source=../shared/repo-root.sh disable=SC1091
@@ -100,6 +102,7 @@ printf '%s\n' "$$" > "${LOCKDIR}/owner.pid"
 
 python3 - "$QUEUE" "$HANDLED" "$REGISTRY" <<'PY'
 import hashlib, json, os, sys, tempfile
+from datetime import datetime, timedelta, timezone
 queue_path, handled_path, registry_path = sys.argv[1:4]
 OPEN = {"review-required", "needs_review", "needs_human"}
 
@@ -108,13 +111,27 @@ try:
 except (OSError, ValueError):
     raise SystemExit("registry unreadable; refusing to partition the queue")
 
+def notice_needs_row(entry: dict) -> bool:
+    """The notice sends Chrono to this row, so the row must be here when it looks.
+
+    The watcher runs this right after the sweep that sends notices, so "sent"
+    alone does not mean Chrono has read it.
+    """
+    if entry.get("notification_pending_events"):
+        return True
+    try:
+        sent = datetime.fromisoformat(entry.get("notification_last_emitted_at") or "")
+        return datetime.now(timezone.utc) - sent < timedelta(minutes=15)
+    except (TypeError, ValueError):
+        return False
+
 def is_open(line: str) -> bool:
     parts = [p.strip() for p in line.split("|")]
     if len(parts) < 3:
         return True                      # unparseable -> keep, never discard silently
     task_id = parts[2].rsplit("/", 1)[-1]
     entry = registry.get(task_id)
-    return isinstance(entry, dict) and str(entry.get("status") or "") in OPEN
+    return isinstance(entry, dict) and (str(entry.get("status") or "") in OPEN or notice_needs_row(entry))
 
 header, kept, archived = [], [], []
 for line in open(queue_path, encoding="utf-8").read().splitlines():

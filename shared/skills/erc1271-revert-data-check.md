@@ -10,7 +10,7 @@ Audit smart-contract-wallet signature validation for the "revert-data trick": a 
 attacker-deployed verifier that *reverts* with the ERC-1271 magic value (`0x1626ba7e`) in its
 revert reason is misread as a valid signature — authorizing a drain.
 
-**Source:** corpus A §I.3 — ChainSecurity / Zodiac Roles Modifier / Gnosis Pay, June 2026 (~$1.5M).
+**Source:** public incident — ChainSecurity / Zodiac Roles Modifier / Gnosis Pay, June 2026 (~$1.5M).
 **Impact class:** funds theft / full wallet drain (intrinsic — clears the impact bar).
 **Governing method:** a Phase-3a hypothesis lane of `systematic-attacking`; emits a **lead** only —
 it re-enters the Phase 4–8 verification spine (runnable PoC on a mainnet fork, negative control,

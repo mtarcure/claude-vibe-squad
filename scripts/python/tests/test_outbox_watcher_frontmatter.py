@@ -49,7 +49,7 @@ class OutboxWatcherFrontmatterTests(unittest.TestCase):
                 "---\n"
                 f"id: {TASK_ID}\n"
                 "to_model: gpt-codex\n"
-                "specialist: systems-engineer\n"
+                "specialist: build\n"
                 "---\n\npacket body\n",
                 encoding="utf-8",
             )

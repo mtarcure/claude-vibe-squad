@@ -133,7 +133,7 @@ class RuntimeEnvelopeTests(unittest.TestCase):
             role = compile_role_context(
                 role_path,
                 overlay_path,
-                specialist="systems-engineer",
+                specialist="build",
                 lane="gpt-codex",
             )
             bound_claims = replace(claims(), role_context_sha256=role.sha256)
@@ -211,7 +211,7 @@ class RuntimeEnvelopeTests(unittest.TestCase):
             role = compile_role_context(
                 role_path,
                 overlay_path,
-                specialist="systems-engineer",
+                specialist="build",
                 lane="gpt-codex",
             )
             bound_claims = replace(claims(), role_context_sha256=role.sha256)

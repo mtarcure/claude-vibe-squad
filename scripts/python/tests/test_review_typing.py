@@ -29,7 +29,7 @@ class ReviewTypingTests(unittest.TestCase):
         return {
             "task_id": "TASK-REVIEW-TYPING-001",
             "run_id": "PRJ-REVIEW-TYPING-001",
-            "mode": "project",
+            "mode": "modeless",
             "result_type": result_type,
             "to_model": "gpt-codex",
             "dispatch_kind": "single",
@@ -49,7 +49,7 @@ class ReviewTypingTests(unittest.TestCase):
                 admission = {
                     "task_id": "TASK-PLAN-POLICY-001",
                     "run_id": "PRJ-PLAN-POLICY-001",
-                    "mode": "project",
+                    "mode": "modeless",
                     "result_type": "normal",
                     "to_model": "gpt-codex",
                     "dispatch_kind": "single",

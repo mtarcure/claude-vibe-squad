@@ -62,6 +62,8 @@ class WrapperAttestationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+@unittest.skipUnless((REPO_ROOT / "shared/registries/skill-tool-registry.tsv").is_file(),
+                     "the catalog controls need the private registry")
 class BuiltInNegativeControlTests(unittest.TestCase):
     EXPECTED_FIXTURES = {
         "frontmatter-required": {"frontmatter-required"},
@@ -73,10 +75,7 @@ class BuiltInNegativeControlTests(unittest.TestCase):
 
     def test_fixture_suite_covers_each_load_bearing_diagnostic(self) -> None:
         validator = validate_capabilities.Validator(REPO_ROOT)
-        golden_text = {
-            path: (REPO_ROOT / path).read_text(encoding="utf-8")
-            for path in validate_capabilities.GOLDEN_CARDS
-        }
+        golden_text = validate_capabilities.golden_cards(validator)
         suite = validate_capabilities.build_self_test_fixtures(validator, golden_text)
 
         for name, expected_codes in self.EXPECTED_FIXTURES.items():

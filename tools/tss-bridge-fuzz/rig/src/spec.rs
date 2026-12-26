@@ -24,7 +24,7 @@ pub struct FuzzCall {
     pub authorize: bool,
     pub amount: u64,
     pub deadline_delta: i32,
-    /// Replay-nonce material (sub_tx_id / message id).
+    /// Replay-nonce material (example_message_id).
     pub nonce: [u8; 8],
     /// Indices into `World::roster`.
     pub picks: [u8; 6],

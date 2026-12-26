@@ -1,32 +1,31 @@
 # Provider CLIs
 
-`bin/squad up` checks for `claude`, `codex`, `agy`, and `grok` and exits
-1 if any is missing:
+`bin/squad up` checks for `claude`, `codex`, `agy`, and `grok` and exits 1 if any is missing:
 
 ```text
 ERROR: missing required command(s): claude grok
 Fix: install/login the missing CLIs, and install core tools with: brew install jq tmux fswatch uv
 ```
 
-All four are required. `shared/launch-dependencies.sh` is the executable
-authority for the complete required-command set.
+All four are required. `shared/launch-dependencies.sh` is the executable authority for the complete required-command set.
 
-Model inference always runs through these native CLIs. Vibe Squad never
-substitutes an MCP relay or a direct model API for a model lane.
+Model inference always runs through these native CLIs. Vibe Squad never substitutes an MCP relay or a direct model API for a model lane.
 
 ## Summary
 
-| CLI | Installed via | Package / source | Auth |
-|---|---|---|---|
-| `claude` | Anthropic native installer | `https://claude.ai/install.sh` | `claude` → `/login` (subscription or managed login) |
-| `codex` | npm (global) | `@openai/codex` | `codex login` |
-| `agy` (the `gemini` lane) | Standalone binary — no package manager | Antigravity (Google): <https://antigravity.google> | personal OAuth |
-| `grok` | Vendor install — no package manager | xAI Grok CLI | `XAI_API_KEY` policy in `model-lanes/lane-capabilities.tsv` |
+| CLI | Install command | Auth |
+|---|---|---|
+| `claude` | `curl -fsSL https://claude.ai/install.sh \| bash` | `claude`, then `/login` |
+| `codex` | `/opt/homebrew/bin/npm install -g @openai/codex` | `codex login` |
+| `agy` (the `gemini` lane) | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | Run `agy` interactively (personal OAuth) |
+| `grok` | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `grok login` (your subscription; board strips `XAI_API_KEY`) |
 
-The `codex` (npm) package identity was confirmed against the
-live registry on 2026-08-13; `claude` installs from Anthropic's script and
-`agy`/`grok` are vendor-distributed, so none of those three is a package-manager
-entry. Version numbers move; the package/vendor names are the stable part.
+Install all four with the commands above even if you already have one of them, so they live in the folders Vibe Squad expects. Add `~/.local/bin` and `~/.grok/bin` to your `PATH` before checking or signing in:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$HOME/.grok/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
+```
 
 ## claude
 
@@ -34,11 +33,9 @@ entry. Version numbers move; the package/vendor names are the stable part.
 curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-This installs into `~/.local/share/claude/versions/` and links
-`~/.local/bin/claude`, so `~/.local/bin` must be on your `PATH`.
+This installs under `~/.local/share/claude/versions/` and links `~/.local/bin/claude`, so `~/.local/bin` must be on your `PATH`.
 
-Authenticate by starting `claude` and running `/login`. Claude Code uses its
-supported subscription or managed-login path; it does not take an API key here.
+Authenticate by starting `claude`, running `/login`, and leaving with `/exit`. Claude Code uses its subscription or managed-login path; it does not take an API key here.
 
 Check:
 
@@ -49,10 +46,10 @@ command -v claude && claude --version
 ## codex
 
 ```bash
-npm install -g @openai/codex
+/opt/homebrew/bin/npm install -g @openai/codex
 ```
 
-Authenticate:
+Requires `node` from Homebrew (`brew install node`). If Codex came from Homebrew, run `brew uninstall --cask codex` first (or skip this line). Authenticate:
 
 ```bash
 codex login
@@ -66,13 +63,11 @@ command -v codex && codex --version
 
 ## gemini lane (`agy`)
 
-`agy` is Antigravity's CLI, distributed by Google as a standalone binary — there
-is no Homebrew, npm, or `uv` package. Download it from Antigravity
-(<https://antigravity.google>) and put it on your `PATH` (for example under
-`~/.local/bin`), then run it interactively to complete personal OAuth. The
-routing identifier remains `gemini`, but the standalone `gemini` binary and its
-API-key lane are retired. `GEMINI_API_KEY` is used only by optional metered
-media-provider operations; it does not authenticate this model lane.
+```bash
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+```
+
+Run `agy` interactively once to complete personal OAuth, then close it. The routing identifier remains `gemini`, while the standalone `gemini` binary and its API-key lane are retired. `GEMINI_API_KEY` is used only by optional metered media operations; it does not authenticate this model lane.
 
 Check:
 
@@ -82,12 +77,18 @@ command -v agy && agy --version
 
 ## grok
 
-`grok` is xAI's Grok CLI. There is no confirmed one-line public package command
-for it, so obtain it from xAI's official distribution and put it on your `PATH`;
-a working install links `grok` from under `~/.grok`, so that directory (or
-wherever you place the binary) must be on your `PATH`. Follow the auth policy
-declared for the lane in `model-lanes/lane-capabilities.tsv`; do not infer lane
-authentication from the separate native-search subscription.
+```bash
+curl -fsSL https://x.ai/cli/install.sh | bash
+```
+
+This links `grok` under `~/.grok/bin`, so `~/.grok/bin` must be on your `PATH`. Sign in interactively with the account that has your Grok subscription (tested with SuperGrok):
+
+```bash
+grok login
+env -u XAI_API_KEY grok models
+```
+
+The key-free `models` check detects key mode; it does not prove sign-in. It can print `You are not authenticated.` even with a working session. The board denies key-mode banners, a missing CLI, a failed probe, or a timeout; other output admits the lane. A missing, expired, or rejected session fails at the first request, with no `XAI_API_KEY` present and no key fallback. The receipt says "Grok sign-in needed: run `grok login` on the host". Restore the session interactively on the host. An authorized key-free one-word request proves sign-in; `models` alone cannot. [Grok board launch constraints](../../shared/routing.md#3-lanes-models-and-capability-fit) is the policy authority. Native X search needs a separate authorized inference check. For blind and security work the board adds `--disable-web-search`, which turns off general web search and fetch only.
 
 Check:
 
@@ -97,7 +98,7 @@ command -v grok && grok --version
 
 ## Verify all four at once
 
-This is the same list `bin/launch-squad.sh` checks:
+After step 4, from the repository root, check the same list `bin/launch-squad.sh` gates on:
 
 ```bash
 source shared/launch-dependencies.sh
@@ -110,19 +111,16 @@ Silence means `bin/squad up` will get past its dependency gate.
 
 ## Authentication is not verified by presence
 
-`command -v` and `--version` prove a binary exists. Neither proves it is logged
-in. `bin/squad doctor` deliberately performs no login or inference, so it
-reports CLI authentication as **could not determine** rather than guessing.
+`command -v` and `--version` prove a binary exists, not that it is logged in. `bin/squad doctor` performs no login or inference. It uses Claude and Codex status commands and a key-free Grok `models` check; key-mode banners warn, and Grok sign-in is otherwise **UNKNOWN**, regardless of the banner. Antigravity has no zero-token auth-status command, so its state remains unknown.
 
-The cheapest real check is to start each CLI once, interactively, and confirm it
-does not prompt you to log in.
+The cheapest real check is to start each CLI once interactively and confirm it does not prompt you to log in.
 
-## PATH note
+## PATH check
 
-`claude` installs outside Homebrew, into `~/.local/bin`. If `claude`
-is reported missing right after a successful install, that directory is
-almost certainly not on your `PATH`:
+If `claude` or `grok` is reported missing right after a successful install, check that both folders are on your `PATH`:
 
 ```bash
-case ":$PATH:" in *":$HOME/.local/bin:"*) echo "on PATH" ;; *) echo "NOT on PATH" ;; esac
+for d in "$HOME/.local/bin" "$HOME/.grok/bin"; do
+  case ":$PATH:" in *":$d:"*) echo "on PATH: $d" ;; *) echo "NOT on PATH: $d" ;; esac
+done
 ```

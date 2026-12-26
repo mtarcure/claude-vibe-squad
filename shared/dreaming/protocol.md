@@ -139,8 +139,8 @@ idea.
 
 ## 6. Who runs it
 
-The runtime map (`shared/specialist-runtime-map.tsv:35`) binds `memory-curator`
-to **claude** as primary and **gpt-codex** as reviewer. The packet requests that
+The template assigns a `light` task to Claude with a Codex reviewer.
+The packet requests that
 review with `mandatory_review: true`; Chrono must dispatch it before delivery.
 The flag holds the result for review but does not launch the reviewer itself.
 

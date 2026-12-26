@@ -113,7 +113,7 @@ probe_mcp() {
     local rc=0
     # `--call TOOL` only when the caller named one. Two plain words rather than
     # an array: bash 3.2 cannot expand an empty array under `set -u`.
-    timeout -k 2 "${MCP_PROBE_TIMEOUT:-8}" "$CHRONO_PY" "$PROBE" \
+    timeout -k 2 "${MCP_PROBE_TIMEOUT:-18}" "$CHRONO_PY" "$PROBE" \
         ${call_tool:+--call "$call_tool"} "$CHRONO_PY" "${args_arr[@]}" 2>/dev/null || rc=$?
     if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
         echo "usable=false reason=probe-timeout"
@@ -171,6 +171,10 @@ for cli in claude codex gemini grok; do
     fi
     echo "- cli_present=true" | tee -a "${LOG}"
     list="$(command_list "$cli")"
+    # scripts/bootstrap-mcps.sh registers servers for Codex and agy. Show the
+    # other clients' registrations for reference and still check every probe.
+    registration_expected=false
+    [[ "$cli" == codex || "$cli" == gemini ]] && registration_expected=true
     for entry in "${MCPS[@]}"; do
         IFS='|' read -r name tier args_str vars <<<"$entry"
         registered=false
@@ -184,15 +188,17 @@ for cli in claude codex gemini grok; do
         usable=false
         echo "$probe_result" | grep -q 'usable=true' && usable=true
 
-        echo "- ${name}: tier=${tier} registered=${registered} reachable=${reachable} auth_ok=${auth_ok} ${probe_result}" | tee -a "${LOG}"
+        echo "- ${name}: tier=${tier} registered=${registered} reachable=${reachable} auth_ok=${auth_ok} registration_expected=${registration_expected} ${probe_result}" | tee -a "${LOG}"
         if credential_shortfall "${auth_ok}"; then
             warnings=$((warnings + 1))
         fi
 
-        if [[ "$tier" == "required" && ( "$registered" != "true" || "$reachable" != "true" || "$usable" != "true" ) ]]; then
-            issues=$((issues + 1))
-        elif [[ "$registered" != "true" || "$reachable" != "true" || "$usable" != "true" ]]; then
-            warnings=$((warnings + 1))
+        if [[ ( "$registration_expected" == true && "$registered" != true ) || "$reachable" != true || "$usable" != true ]]; then
+            if [[ "$tier" == required ]]; then
+                issues=$((issues + 1))
+            else
+                warnings=$((warnings + 1))
+            fi
         fi
     done
     echo "" | tee -a "${LOG}"

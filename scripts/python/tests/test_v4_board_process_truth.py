@@ -85,7 +85,7 @@ def _context(
             "attempt_id": attempt,
             "generation": generation,
             "lane": lane,
-            "specialist": "backend-engineer",
+            "specialist": "build",
             "lane_args": ["--model", "test-model"],
             "created_at": 1786123456,
         },
@@ -212,11 +212,11 @@ class BoardProcessTruthTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            "@DONE\t1786106156\tTASK-done\tcodex\tbackend-engineer\tcomplete",
+            "@DONE\t1786106156\tTASK-done\tcodex\tbuild\tcomplete",
             result.stdout,
         )
         self.assertIn(
-            "@DONE\t0\tTASK-legacy\tcodex\tbackend-engineer\tneeds_review",
+            "@DONE\t0\tTASK-legacy\tcodex\tbuild\tneeds_review",
             result.stdout,
         )
         self.assertNotIn("@SPAWN", result.stdout)
@@ -745,17 +745,173 @@ class ReapDeadAttemptTests(unittest.TestCase):
             "failed",
         )
 
-    def test_reap_unwedges_the_admission_reader(self):
-        paths, _ = self._dead_attempt()
-        sys.path.insert(0, str(ROOT / "scripts" / "python"))
-        import host_admission as ha
+    def _left_behind(self, command=("/bin/sleep", "60")):
+        """What a killed supervisor leaves: its controller, and the worker in a session of its own."""
+        paths, descriptor = self._dead_attempt()
+        folder = self.vault / "worktrees" / "d-reap"
+        folder.mkdir(parents=True)
+        context = _context("TASK-reap", "d-reap")
+        context["authority"]["pool_root"] = str(self.vault / "worktrees")
+        _write_json(paths["context"], context)
+        text = SUPERVISOR.read_text(encoding="utf-8")
+        start = text.index("session_wrapper = (") + len("session_wrapper = ")
+        wrapper = eval(text[start:text.index("\n        )\n", start) + 10])  # the real one, so the two cannot drift apart
+        spawn = (
+            "import os,subprocess,sys,time\n"
+            "if os.fork(): time.sleep(60)\n"  # the supervisor; its child is the controller
+            "r,w=os.pipe()\n"
+            "child=subprocess.Popen([sys.executable,'-c',sys.argv[2],str(w),*sys.argv[4:]],cwd=sys.argv[3],"
+            "stdin=subprocess.PIPE,pass_fds=(w,),start_new_session=True)\n"
+            "print(os.getpid(),child.pid,flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        supervisor = subprocess.Popen(
+            [sys.executable, "-c", spawn, str(paths["context"]), wrapper, str(folder), *command],
+            stdout=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        self.addCleanup(supervisor.stdout.close)
+        descriptor.update(_live_identity(supervisor.pid))
+        _write_json(paths["dispatch"], descriptor)
+        controller, worker = map(int, supervisor.stdout.readline().split())
+        for pid in (controller, worker):
+            self.addCleanup(self._kill_group, pid)
+        time.sleep(0.3)
+        supervisor.kill()
+        supervisor.wait()
+        return paths, folder, controller, worker
 
-        with self.assertRaises(ha.HostStateError):
-            ha.discover_live_attempts(self.vault)
+    @staticmethod
+    def _kill_group(pid):
+        try:
+            os.kill(pid, signal.SIGKILL) if os.getpgid(pid) != pid else os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def test_what_is_left_of_a_dead_job_is_ended_and_named(self):
+        """2026-12-24: the job was closed, its worker ran on without a time limit, and nobody was told."""
+        paths, _folder, controller, worker = self._left_behind()
+        started = time.monotonic()
+
+        self.assertEqual(self._admission().discover_live_attempts(self.vault), ())
+
+        self.assertLess(time.monotonic() - started, 5, "a send waits on this")
+        self.assertIsNone(bpt.observe_process(worker))
+        self.assertIsNone(bpt.observe_process(controller))
+        self.assertEqual(
+            bpt.load_json(paths["receipt"])["reason"],
+            "the job's supervisor died and left no report; "
+            f"ended what still ran of it: {', '.join(map(str, sorted((controller, worker))))}",
+        )
+
+    def test_a_command_that_only_stands_in_the_jobs_folder_is_named_and_left_alone(self):
+        paths, folder, _controller, _worker = self._left_behind()
+        marker = "status_fd=int(sys.argv[1])"  # even one that mentions the supervisor's own code
+        mine = subprocess.Popen(["/bin/sh", "-c", f": '{marker}'; sleep 60; :"], cwd=folder, start_new_session=True)
+        self.addCleanup(mine.wait)
+        self.addCleanup(self._kill_group, mine.pid)
+        time.sleep(0.2)
 
         bpt.reap_dead_attempt(paths["dispatch"])
 
-        self.assertEqual(ha.discover_live_attempts(self.vault), ())
+        self.assertIsNone(mine.poll())
+        reason = bpt.load_json(paths["receipt"])["reason"]
+        self.assertRegex(reason, r"; still running, perhaps not part of it: .*\b%d sh\b" % mine.pid)
+
+    def test_a_worker_whose_controller_is_gone_too_is_known_by_its_folder(self):
+        paths, _folder, controller, worker = self._left_behind()
+        os.kill(controller, signal.SIGKILL)
+        time.sleep(0.2)
+
+        reason = bpt.reap_dead_attempt(paths["dispatch"])["reason"]
+
+        self.assertIsNone(bpt.observe_process(worker))
+        self.assertTrue(reason.endswith(f"; ended what still ran of it: {worker}"), reason)
+
+    def test_the_worker_of_another_job_is_not_touched(self):
+        paths, _folder, controller, worker = self._left_behind()
+        os.kill(controller, signal.SIGKILL)
+        context = bpt.load_json(paths["context"])
+        context["authority"]["pool_root"] = str(self.vault / "elsewhere")
+        _write_json(paths["context"], context)
+
+        bpt.reap_dead_attempt(paths["dispatch"])
+
+        self.assertIsNotNone(bpt.observe_process(worker))
+
+    def test_a_program_list_that_fails_does_not_keep_the_job_open(self):
+        paths, _ = self._dead_attempt()
+        with mock.patch.object(bpt, "_own_programs", side_effect=subprocess.TimeoutExpired("ps", 10)):
+            receipt = bpt.reap_dead_attempt(paths["dispatch"])
+        self.assertIn("could not be checked whether something of it still runs", receipt["reason"])
+
+    def test_a_program_list_that_fails_after_the_stop_still_leaves_the_numbers(self):
+        paths, _folder, controller, worker = self._left_behind()
+        programs = bpt._own_programs()
+        with mock.patch.object(bpt, "_own_programs", side_effect=[programs, subprocess.TimeoutExpired("ps", 10)]):
+            reason = bpt.reap_dead_attempt(paths["dispatch"])["reason"]
+        for pid in (controller, worker):
+            self.assertIn(str(pid), reason)
+
+    def test_a_supervisor_that_is_in_the_program_list_is_not_dead(self):
+        """One failed look at one number must not end a healthy job."""
+        paths = _attempt_files(self.vault, "TASK-live", "d-live")
+        _write_json(paths["dispatch"], _descriptor(self.vault, "TASK-live", "d-live", self.live.pid))
+        _write_json(paths["context"], _context("TASK-live", "d-live"))
+        with mock.patch.object(bpt, "process_truth", return_value={"state": "dead", "reason": "hiccup"}):
+            with self.assertRaises(bpt.ProcessTruthError):
+                bpt.reap_dead_attempt(paths["dispatch"])
+        self.assertFalse(paths["receipt"].exists())
+
+    def _admission(self):
+        sys.path.insert(0, str(ROOT / "scripts" / "python"))
+        import host_admission
+
+        return host_admission
+
+    def test_a_dead_attempt_does_not_stop_the_next_job(self):
+        """Five times in 60 days one dead job held up every new one, once for hours."""
+        paths, _ = self._dead_attempt()
+
+        self.assertEqual(self._admission().discover_live_attempts(self.vault), ())
+
+        receipt = bpt.load_json(paths["receipt"])
+        self.assertEqual(receipt["failure_class"], "process_died_without_receipt")
+
+    def test_a_reused_process_number_still_stops_everything(self):
+        task, attempt = "TASK-reuse", "d-reuse"
+        paths = _attempt_files(self.vault, task, attempt)
+        descriptor = _descriptor(self.vault, task, attempt, self.live.pid)
+        descriptor["process_start_token"] = "ps:Mon Jan 1 00:00:00 2001"
+        _write_json(paths["dispatch"], descriptor)
+        _write_json(paths["context"], _context(task, attempt))
+        admission = self._admission()
+
+        with self.assertRaises(admission.HostStateError):
+            admission.discover_live_attempts(self.vault)
+        self.assertFalse(paths["receipt"].exists())
+
+    def test_a_report_that_lands_at_the_last_moment_counts(self):
+        paths, descriptor = self._dead_attempt()
+        admission = self._admission()
+
+        def report_lands_first(_path):
+            _write_json(paths["receipt"], {
+                "schema": bpt.RECEIPT_V2, "task_id": descriptor["task_id"],
+                "attempt_id": descriptor["attempt_id"], "generation": descriptor["generation"],
+                "terminal_outcome": "complete", "completed_at": "2026-12-24T00:00:00Z",
+                "descriptor_sha256": bpt.descriptor_hash(descriptor),
+            })
+            raise bpt.ProcessTruthError("attempt already has a receipt")
+
+        with mock.patch.object(admission.bpt, "reap_dead_attempt", side_effect=report_lands_first):
+            self.assertEqual(admission.discover_live_attempts(self.vault), ())
+        self.assertEqual(bpt.load_json(paths["receipt"])["terminal_outcome"], "complete")
+
+        paths["receipt"].unlink()
+        refused = bpt.ProcessTruthError("descriptor pathname changed")
+        with mock.patch.object(admission.bpt, "reap_dead_attempt", side_effect=refused):
+            with self.assertRaises(admission.HostStateError):
+                admission.discover_live_attempts(self.vault)
 
     def test_reap_refuses_a_live_attempt(self):
         task, attempt = "TASK-live", "d-live"

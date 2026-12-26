@@ -3,8 +3,30 @@
 # reconciler to settle TASK-* envelopes. Its live notification path is narrower:
 # `tmux send-keys` targets only the Chrono (Coordinator) window.
 #
-# A successful tmux call proves keystrokes reached that pane, not that a human or
-# controller read them. An absent or unattended pane has no live recipient. TASK
+# A successful tmux call proves keystrokes reached that pane, NOT that the
+# coordinator's input box accepted and submitted them. Measured 2026-10-31 against
+# a real Claude Code CLI on a private tmux server: text typed while a dialog (the
+# /model picker) was open was dropped and the Enter confirmed the dialog, text
+# typed while tmux copy-mode was active was swallowed, and text typed over an
+# operator's half-written draft was merged into it and submitted with it -- every
+# one of those returned 0 from both send-keys calls. So the send path
+# (1) probes the pane's input state first and types only into an EMPTY input box,
+# (2) waits (or defers) otherwise, (3) re-checks after Enter that the box emptied
+# and the notice is on screen, resubmitting Enter if the notice is still sitting
+# in the box, and (4) writes a receipt whose `delivery=` field says exactly what
+# was proven. A pane whose UI the probe does not recognise (a shell, a test
+# receiver) gets the notice only after it waited 10 minutes, and its receipt says
+# `sent-unverified`. A pane with a text editor open gets nothing while it is open.
+#
+# ONE implementation of steps (1) and (3), the part that touches the pane:
+# scripts/python/registry_reconciler.py::type_notice. This file reaches it through
+# `registry_reconciler.py --type-notice`; the reconciler's own nudge_chrono (which
+# types every TASK settlement notice) calls it in-process. The lock directory,
+# receipt path and event-key format are shared by the two senders, so they dedupe
+# against each other; the receipt body differs (this one is key=value, the
+# reconciler's is JSON) and both carry `delivery` and `pane_state`.
+#
+# An absent or unattended pane has no live recipient. TASK
 # events retain file/registry state, and reconciler-emitted events also retain a
 # Chrono-queue record for a later reader; RESP-* replies retain only their file plus
 # a best-effort pane nudge.
@@ -16,6 +38,9 @@
 # Usage:  bash bin/outbox-watcher.sh <compatibility/mailbox-namespace>
 #         bash bin/outbox-watcher.sh all
 #         bash bin/outbox-watcher.sh --notify-once <event-key> <message>
+#           exit 0 delivered (or already receipted), 1 failed, 2 no coordinator pane,
+#           3 pane not safe to type into within CHRONO_NOTIFY_READY_WAIT_SECONDS
+#           (nothing typed, no receipt), 4 typed but submission not verified (no receipt)
 # Typically launched by launch-squad.sh in the watcher/status window.
 
 set -uo pipefail
@@ -45,7 +70,7 @@ fi
 
 # shellcheck source-path=SCRIPTDIR source=../shared/repo-root.sh disable=SC1091
 source "$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/shared/repo-root.sh"
-NOTIFICATION_MODULE="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/scripts/python/chrono_state/notifications.py"
+RECONCILER_MODULE="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/scripts/python/registry_reconciler.py"
 SESSION="${SQUAD_SESSION:-squad}"
 TMUX_BIN="${TMUX_BIN:-tmux}"
 source "${VAULT_ROOT}/shared/chrono-pane.sh"
@@ -74,6 +99,15 @@ OUTBOX="${VAULT_ROOT}/departments/${NAMESPACE}/outbox"
 STATE_DIR="${VAULT_ROOT}/_state"
 CHRONO_NOTIFY_LOCKDIR="${STATE_DIR}/chrono-notify.lockdir"
 CHRONO_NOTIFY_RECEIPTS_DIR="${STATE_DIR}/chrono-notify-receipts"
+# Liveness for the tmux badge (bin/chrono-status-segment.sh): touched at start,
+# on every outbox event and on each 15-minute tick, removed on a clean exit.
+# A live watcher never lets it age past ~15 minutes; the badge calls it stale
+# at 20. Measured 2026-10-28: the watcher was off ~90 minutes, nothing showed.
+WATCHER_HEARTBEAT="${STATE_DIR}/runtime/watcher-fleet/${SESSION}/outbox-watcher.heartbeat"
+watcher_heartbeat() {
+    mkdir -p -- "${WATCHER_HEARTBEAT%/*}" 2>/dev/null || true
+    touch -- "${WATCHER_HEARTBEAT}" 2>/dev/null || true
+}
 
 notification_event_key() {
     local task_ref="$1" state="$2"
@@ -136,14 +170,58 @@ acquire_chrono_notify_lock() {
     }
 }
 
-send_chrono_notification_once() {
-    local event_key="$1" message="$2" receipt_hash receipt tmp pane_id notice_status=0
-    # Durable enqueue and legacy transport receipt are independent facts.
-    if [[ "${NOTICE_ALREADY_ENQUEUED:-0}" != 1 ]]; then
-        python3 "$NOTIFICATION_MODULE" --vault "$VAULT_ROOT" enqueue-resource \
-            --resource outbox-watcher --episode "$event_key" --summary "$message" >/dev/null \
-            || notice_status=1
-    fi
+# --- Verified send to the coordinator pane -----------------------------------
+# Tunables. Seconds knobs accept a non-negative number; anything else falls back
+# to the default rather than disabling the gate.
+notify_number_or_default() {
+    local value="$1" default="$2"
+    if [[ "$value" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then printf '%s' "$value"; else printf '%s' "$default"; fi
+}
+CHRONO_NOTIFY_READY_WAIT_SECONDS="$(notify_number_or_default "${CHRONO_NOTIFY_READY_WAIT_SECONDS:-30}" 30)"
+CHRONO_NOTIFY_READY_POLL_SECONDS="$(notify_number_or_default "${CHRONO_NOTIFY_READY_POLL_SECONDS:-1}" 1)"
+CHRONO_NOTIFY_DEFER_SECONDS="$(notify_number_or_default "${CHRONO_NOTIFY_DEFER_SECONDS:-1200}" 1200)"
+CHRONO_NOTIFY_DEFER_POLL_SECONDS="$(notify_number_or_default "${CHRONO_NOTIFY_DEFER_POLL_SECONDS:-5}" 5)"
+LAST_PANE_INPUT_STATE="unknown"
+LAST_DELIVERY=""
+
+# chrono_type_notice <pane-id> <message>
+# The pane-touching half of a send -- state probe, text, Enter, submission check --
+# lives in ONE place: registry_reconciler.type_notice, which the reconciler's own
+# nudge_chrono calls in-process. This is its shell entry point. It never types into
+# a dialog, an operator draft (set aside once the notice waited 10 minutes, see
+# CHRONO_NOTICE_WAITED_SECONDS), a text editor or a tmux mode. Sets LAST_PANE_INPUT_STATE
+# (ready|mode|draft|dialog|editor|away|unknown) and LAST_DELIVERY (submitted-verified|
+# sent-unverified) and returns: 0 delivered; 1 hard failure; 3 pane not safe
+# (NOTHING typed); 4 typed but submission not proven. Python output other than the
+# two key lines (warnings, a failed import) is shown only on an unexpected result.
+# Tunables, read by type_notice: CHRONO_PROMPT_GLYPH, CHRONO_PROMPT_TEXT_COLUMN,
+# CHRONO_NOTIFY_VERIFY_SETTLE_SECONDS, CHRONO_NOTIFY_SUBMIT_ATTEMPTS.
+chrono_type_notice() {
+    local pane_id="$1" message="$2" out rc=0 line
+    LAST_PANE_INPUT_STATE="unknown"
+    LAST_DELIVERY=""
+    out="$(python3 "$RECONCILER_MODULE" --type-notice "$pane_id" "$message" 2>&1)" || rc=$?
+    while IFS= read -r line; do
+        case "$line" in
+            delivery=*) LAST_DELIVERY="${line#delivery=}" ;;
+            pane_state=*) LAST_PANE_INPUT_STATE="${line#pane_state=}" ;;
+        esac
+    done <<<"$out"
+    case "$rc" in
+        0|3|4) ;;
+        *) printf '[%s] chrono pane send failed (rc=%s): %s\n' "$(date '+%H:%M:%S')" "$rc" "${out//$'\n'/ | }" >&2; rc=1 ;;
+    esac
+    return "$rc"
+}
+
+# One locked attempt. Returns: 0 delivered or already receipted; 1 hard failure;
+# 2 no coordinator pane; 3 pane not safe to type into (NOTHING typed, no
+# receipt); 4 typed, but submission could not be verified (no receipt, so the
+# doctor's receipt reconciliation still reports it as owed). The lock is never
+# held while waiting, only across state probe + text + Enter + verification, so
+# another notifier cannot interleave its text with this notice.
+attempt_chrono_send_locked() {
+    local event_key="$1" message="$2" receipt_hash receipt tmp pane_id state delivery
     acquire_chrono_notify_lock || return $?
     receipt_hash="$(printf '%s' "$event_key" | shasum -a 256 | awk '{print $1}')"
     receipt="${CHRONO_NOTIFY_RECEIPTS_DIR}/${receipt_hash}.sent"
@@ -151,7 +229,7 @@ send_chrono_notification_once() {
     if [[ -f "$receipt" ]]; then
         release_chrono_notify_lock || return 1
         echo "[$(date '+%H:%M:%S')] duplicate chrono nudge suppressed: ${event_key}"
-        return "$notice_status"
+        return 0
     fi
     if ! "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null \
         || ! "$TMUX_BIN" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "chrono"; then
@@ -171,27 +249,50 @@ send_chrono_notification_once() {
         '[vibesquad] '*) ;;
         *) message="[vibesquad] ${message}" ;;
     esac
-    if ! "$TMUX_BIN" send-keys -l -t "$pane_id" "$message"; then
-        release_chrono_notify_lock || return 1
-        return 1
-    fi
-    sleep 0.3
-    if ! "$TMUX_BIN" send-keys -t "$pane_id" Enter; then
-        release_chrono_notify_lock || return 1
-        return 1
-    fi
-    if ! printf 'event_key=%s\nmessage_sha256=%s\nsent_at=%s\ntarget=%s\n' \
+    chrono_type_notice "$pane_id" "$message"
+    case $? in
+        0) ;;
+        3) release_chrono_notify_lock || return 1; return 3 ;;
+        4)
+            echo "[$(date '+%H:%M:%S')] chrono pane nudge typed but NOT verified as submitted: ${event_key}; no receipt written" >&2
+            release_chrono_notify_lock || return 1
+            return 4
+            ;;
+        *) release_chrono_notify_lock || return 1; return 1 ;;
+    esac
+    delivery="$LAST_DELIVERY"
+    state="$LAST_PANE_INPUT_STATE"
+    if ! printf 'event_key=%s\nmessage_sha256=%s\nsent_at=%s\ntarget=%s\ndelivery=%s\npane_state=%s\n' \
         "$event_key" \
         "$(printf '%s' "$message" | shasum -a 256 | awk '{print $1}')" \
         "$(date -u +%FT%TZ)" \
-        "$pane_id" > "$tmp" \
+        "$pane_id" "$delivery" "$state" > "$tmp" \
         || ! mv "$tmp" "$receipt"; then
         rm -f "$tmp" 2>/dev/null || true
         release_chrono_notify_lock || true
         return 1
     fi
     release_chrono_notify_lock || return 1
-    return "$notice_status"
+    return 0
+}
+
+# send_chrono_notification_once <event-key> <message> [wait-seconds]
+# wait-seconds (default CHRONO_NOTIFY_READY_WAIT_SECONDS) bounds how long to wait
+# for the pane to become safe to type into; 0 tries once. Exit codes as above.
+send_chrono_notification_once() {
+    local event_key="$1" message="$2" wait_seconds="${3:-$CHRONO_NOTIFY_READY_WAIT_SECONDS}" rc deadline
+    deadline=$((SECONDS + ${wait_seconds%.*}))
+    while :; do
+        attempt_chrono_send_locked "$event_key" "$message"
+        rc=$?
+        [[ "$rc" -eq 3 ]] || break
+        (( SECONDS < deadline )) || break
+        sleep "$CHRONO_NOTIFY_READY_POLL_SECONDS"
+    done
+    if [[ "$rc" -eq 3 ]]; then
+        echo "[$(date '+%H:%M:%S')] chrono pane nudge deferred: pane not safe to type into (state=${LAST_PANE_INPUT_STATE}); nothing typed, no receipt; the sender has to try again: ${event_key}" >&2
+    fi
+    return "$rc"
 }
 
 if [[ "$NOTIFY_ONCE_MODE" == 1 ]]; then
@@ -224,6 +325,7 @@ fi
 if [[ "$NAMESPACE" == "coding" || "$ALL_NAMESPACES" == "1" ]]; then
     (
         while true; do
+            watcher_heartbeat
             # Use this daemon's existing timer; no additional launchd label.
             # Check headroom each tick; successful sweeps have a 30m cooldown.
             if [[ -x "${VAULT_ROOT}/bin/disk-hygiene.sh" ]]; then
@@ -234,11 +336,42 @@ if [[ "$NAMESPACE" == "coding" || "$ALL_NAMESPACES" == "1" ]]; then
             if ! "${VAULT_ROOT}/bin/registry-reconciler.sh" >/dev/null 2>&1; then
                 echo "[$(date '+%H:%M:%S')] warning: periodic registry reconciliation failed" >&2
             fi
+            # Move settled rows out of chrono-queue.md so the resume capsule's
+            # "awaiting a decision" count stays true. Idempotent, lock-aware,
+            # ~50 ms. Left to a manual run it drifted for a week: 300 rows,
+            # 297 settled, capsule claiming 116 pending when 1 was real.
+            if ! "${VAULT_ROOT}/bin/chrono-queue-backfill.sh" >/dev/null 2>&1; then
+                echo "[$(date '+%H:%M:%S')] warning: periodic chrono-queue backfill failed" >&2
+            fi
         done
     ) &
     PERIODIC_RECONCILER_PID=$!
-    trap 'kill "${PERIODIC_RECONCILER_PID}" 2>/dev/null || true' EXIT INT TERM
 fi
+
+# A plain TERM or INT must stop this watcher and everything it started. The old
+# trap killed the periodic reconciler and returned, so the shell carried on, and
+# bash defers a trap while a foreground pipeline runs; only kill -9 worked
+# (2026-10-28). Exiting from the trap runs the EXIT trap, which signals every
+# background job: the periodic reconciler, auto-capture jobs, delayed retries,
+# and fswatch, whose live loop then drains its current item and ends on EOF
+# (`jobs -p` names a pipeline's first process). append_chrono_queue reinstalls
+# these traps after its own lock-release traps.
+watcher_stop_children() {
+    local pids
+    rm -f -- "${WATCHER_HEARTBEAT}" 2>/dev/null || true
+    pids="$(jobs -p 2>/dev/null)"
+    # shellcheck disable=SC2086  # deliberate word-splitting of the pid list
+    kill ${pids} ${PERIODIC_RECONCILER_PID:-} 2>/dev/null || true
+}
+install_watcher_signal_traps() {
+    # Main shell only. Delayed retries and the live loop reach this through
+    # append_chrono_queue in a subshell, whose EXIT must not reap our jobs.
+    [[ "${BASH_SUBSHELL:-0}" == 0 ]] || return 0
+    trap watcher_stop_children EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+install_watcher_signal_traps
 
 frontmatter_field() {
     local file="$1" field="$2"
@@ -427,10 +560,10 @@ autocapture_response_best_effort() {
     fi
     # stderr is KEPT, not discarded. It used to go to /dev/null, so the only
     # thing that reached the log was "auto-capture failed: <file>" -- never
-    # WHY. A distillation failure writes no semantic note at all, and its
-    # cause (an unauthenticated agy-backed `gemini` lane, a timeout, or an
-    # unparseable reply) is
-    # the entire content of the alert. Bounded to one line so a runaway
+    # WHY. Distiller failures (distillation_failed: / spool_graduation_failed:)
+    # fall back to a mechanical note; vault_unavailable still writes no note.
+    # Keep the distiller outage visible even when the fallback succeeds.
+    # Bounded to one line so a runaway
     # traceback cannot flood the watcher log; the full reason is also counted
     # in _state/autocapture-failures.jsonl, which outlives the log.
     local capture_error
@@ -485,10 +618,10 @@ record_skill_telemetry_best_effort() {
 #                malformed throttle is "keep capturing, keep the bound",
 #                announced on stderr so the operator can see the value did
 #                not take.
-AUTOCAPTURE_MAX_INFLIGHT_DEFAULT=8
+AUTOCAPTURE_MAX_INFLIGHT_DEFAULT=0
 AUTOCAPTURE_MAX_INFLIGHT="${CHRONO_AUTOCAPTURE_MAX_INFLIGHT:-${AUTOCAPTURE_MAX_INFLIGHT_DEFAULT}}"
 if [[ ! "${AUTOCAPTURE_MAX_INFLIGHT}" =~ ^[0-9]+$ ]]; then
-    echo "[$(date '+%H:%M:%S')] warning: CHRONO_AUTOCAPTURE_MAX_INFLIGHT='${AUTOCAPTURE_MAX_INFLIGHT}' is not a whole number; using ${AUTOCAPTURE_MAX_INFLIGHT_DEFAULT}. Set it to 0 to disable response auto-capture." >&2
+    echo "[$(date '+%H:%M:%S')] warning: CHRONO_AUTOCAPTURE_MAX_INFLIGHT='${AUTOCAPTURE_MAX_INFLIGHT}' is not a whole number; using ${AUTOCAPTURE_MAX_INFLIGHT_DEFAULT} (auto-capture is OFF by default; set a count such as 8 to turn it on)." >&2
     AUTOCAPTURE_MAX_INFLIGHT="${AUTOCAPTURE_MAX_INFLIGHT_DEFAULT}"
 fi
 AUTOCAPTURE_PIDS=""
@@ -593,6 +726,7 @@ append_chrono_queue() {
         release_chrono_queue_lock "$lockdir" "$tmp" "$lock_acquired"
         lock_acquired=0
         trap - RETURN HUP INT TERM
+        if declare -F install_watcher_signal_traps >/dev/null; then install_watcher_signal_traps; fi
         return 1
     }
     sync
@@ -600,6 +734,7 @@ append_chrono_queue() {
         release_chrono_queue_lock "$lockdir" "$tmp" "$lock_acquired"
         lock_acquired=0
         trap - RETURN HUP INT TERM
+        if declare -F install_watcher_signal_traps >/dev/null; then install_watcher_signal_traps; fi
         return 1
     }
     sync
@@ -607,11 +742,11 @@ append_chrono_queue() {
     rmdir "$lockdir"
     lock_acquired=0
     trap - RETURN HUP INT TERM
+    if declare -F install_watcher_signal_traps >/dev/null; then install_watcher_signal_traps; fi
 }
 
 PROCESSED_PATHS="|"
 PENDING_PATHS="|"
-QUEUED_PATHS="|"
 
 schedule_response_retry() {
     local path="$1" mtime now
@@ -645,8 +780,39 @@ schedule_response_retry() {
     ) &
 }
 
+PENDING_NOTICES="|"
+
+# A notice deferred because the coordinator pane was not safe to type into is
+# retried in the background (bounded) so a dialog the operator is answering
+# neither blocks this loop nor drops the notice. rc 3 (still not safe) keeps
+# polling; anything else is final -- including rc 4, which is never retried so a
+# possibly-delivered notice is not duplicated.
+schedule_chrono_notice_retry() {
+    local event_key="$1" message="$2"
+    case "$PENDING_NOTICES" in
+        *"|$event_key|"*) return ;;
+    esac
+    PENDING_NOTICES="${PENDING_NOTICES}${event_key}|"
+    echo "[$(date '+%H:%M:%S')] chrono pane nudge deferred (pane not safe to type into: ${LAST_PANE_INPUT_STATE}); retrying up to ${CHRONO_NOTIFY_DEFER_SECONDS}s: ${event_key}"
+    (
+        local started=$SECONDS rc=3
+        while (( SECONDS - started < ${CHRONO_NOTIFY_DEFER_SECONDS%.*} )); do
+            sleep "$CHRONO_NOTIFY_DEFER_POLL_SECONDS"
+            CHRONO_NOTICE_WAITED_SECONDS=$((SECONDS - started)) \
+                send_chrono_notification_once "$event_key" "$message" 0 2>/dev/null
+            rc=$?
+            [[ "$rc" -eq 3 ]] || break
+        done
+        if [[ "$rc" -eq 3 ]]; then
+            echo "[$(date '+%H:%M:%S')] chrono pane nudge retry expired; the reply file stays in the outbox: ${event_key}" >&2
+        else
+            echo "[$(date '+%H:%M:%S')] chrono pane nudge retry finished (rc=${rc}): ${event_key}"
+        fi
+    ) &
+}
+
 handle_response_path() {
-    local path="$1" fname ctx status status_prefix task_id NUDGE_MSG state task_file can_nudge dept reconciler_handled reconcile_output event_state event_key nudge_status
+    local path="$1" fname ctx status status_prefix task_id NUDGE_MSG state task_file can_nudge dept reconciler_handled reconcile_output event_state event_key nudge_status already_handled=0
     # In consolidated mode the namespace differs per event, so derive it from
     # the path rather than a launch-time global. Every message, task lookup and
     # reconciler call below reads NAMESPACE/OUTBOX, and the loop is
@@ -738,12 +904,10 @@ handle_response_path() {
         if [[ "$reconciler_handled" == 0 ]]; then
             if task_already_handled "${NAMESPACE}/${task_id}"; then
                 echo "[$(date '+%H:%M:%S')] skipping fallback queue: ${NAMESPACE}/${task_id} already archived in chrono-queue-handled.md"
+                already_handled=1
             else
                 echo "[$(date '+%H:%M:%S')] shared reconciler found no settled registry entry; using notification fallback: ${task_id}"
-                if [[ "$QUEUED_PATHS" == *"|$path|"* ]]; then
-                    : # Store retry must not replay the fallback queue append.
-                elif append_chrono_queue "$task_id" "$status" "$path"; then
-                    QUEUED_PATHS="${QUEUED_PATHS}${path}|"
+                if append_chrono_queue "$task_id" "$status" "$path"; then
                     echo "[$(date '+%H:%M:%S')] fallback queued chrono status entry: ${status} ${NAMESPACE}/${task_id}"
                 else
                     echo "[$(date '+%H:%M:%S')] warning: failed to queue chrono status entry: ${status} ${NAMESPACE}/${task_id}" >&2
@@ -785,52 +949,40 @@ handle_response_path() {
     # Compose a best-effort pane nudge. tmux acceptance is not evidence that a
     # human or controller attended, read, or acted on the injected text.
     if [[ -n "${task_id}" ]]; then
-        NUDGE_MSG="${status_prefix}: ${task_id} — RESP from model lane ${ctx}: ${fname} landed in compatibility mailbox departments/${NAMESPACE}/outbox/. Read and surface to operator per chrono/CLAUDE.md protocol."
+        NUDGE_MSG="${status_prefix}: ${task_id} — RESP from model lane ${ctx}: ${fname} landed in compatibility mailbox departments/${NAMESPACE}/outbox/. Read it."
     else
-        NUDGE_MSG="RESP from model lane ${ctx}: ${fname} landed in compatibility mailbox departments/${NAMESPACE}/outbox/. Read and surface to operator per chrono/CLAUDE.md protocol."
+        NUDGE_MSG="RESP from model lane ${ctx}: ${fname} landed in compatibility mailbox departments/${NAMESPACE}/outbox/. Read it."
     fi
     echo "[$(date '+%H:%M:%S')] nudge: ${NUDGE_MSG}"
 
-    # Publish even when there is no tmux recipient. File mtime gates startup
-    # replay at the store cutoff; task generation comes from the registry fence.
-    local notice_generation=1 notice_time notice_status=0
-    notice_time="$(python3 - "$path" <<'NOTICE_TIME'
-from datetime import datetime, timezone
-from pathlib import Path
-import sys
-print(datetime.fromtimestamp(Path(sys.argv[1]).stat().st_mtime, timezone.utc).isoformat())
-NOTICE_TIME
-)"
-    if [[ -n "$task_id" ]]; then
-        notice_generation="$(jq -r --arg task "$task_id" '.[$task].delivery_generation // 1' "${STATE_DIR}/active-tasks.json" 2>/dev/null)"
-        [[ "$notice_generation" =~ ^[1-9][0-9]*$ ]] || notice_generation=1
-        python3 "$NOTIFICATION_MODULE" --vault "$VAULT_ROOT" enqueue-task \
-            --task-id "$task_id" --generation "$notice_generation" --kind "$status" \
-            --summary "$NUDGE_MSG" --occurred-at "$notice_time" >/dev/null || notice_status=1
-    else
-        python3 "$NOTIFICATION_MODULE" --vault "$VAULT_ROOT" enqueue-resource \
-            --resource "outbox:${NAMESPACE}/${fname}" --episode "$notice_time" \
-            --summary "$NUDGE_MSG" --occurred-at "$notice_time" >/dev/null || notice_status=1
-    fi
-    [[ "$notice_status" == 0 ]] || echo "durable outbox notice enqueue failed: ${fname}" >&2
-    if [[ "$can_nudge" == 1 ]]; then
+    if [[ "$already_handled" == 1 ]]; then
+        # Chrono already handled this task, so a replay of its old reply owes
+        # no ping. Receipts were the only other dedup, and a skipped ping never
+        # writes one, so every restart re-pinged these: 1,223 of the 1,231
+        # pings one restart replayed on 2026-10-28.
+        echo "[$(date '+%H:%M:%S')] chrono ping skipped: ${NAMESPACE}/${task_id} already handled (archived in chrono-queue-handled.md)"
+    elif [[ "$can_nudge" == 1 ]]; then
         event_state="$status"
         [[ "$event_state" == "needs_review" ]] && event_state="review-required"
         event_key="$(notification_event_key "${NAMESPACE}/${task_id:-$fname}" "$event_state")"
-        if NOTICE_ALREADY_ENQUEUED=1 send_chrono_notification_once "$event_key" "$NUDGE_MSG"; then
+        # Wait 0: the live loop must keep settling other responses. A pane that is
+        # not safe to type into (dialog, draft, editor, copy-mode) gets a bounded
+        # background retry instead of a blocked loop or a lost notice.
+        if send_chrono_notification_once "$event_key" "$NUDGE_MSG" 0; then
             true
         else
             nudge_status=$?
-            if [[ "$nudge_status" -ne 2 ]]; then
-                echo "[$(date '+%H:%M:%S')] chrono pane nudge failed; no receipt-backed tmux delivery: ${fname}" >&2
-            fi
+            case "$nudge_status" in
+                2) ;;
+                3) schedule_chrono_notice_retry "$event_key" "$NUDGE_MSG" ;;
+                4) echo "[$(date '+%H:%M:%S')] chrono pane nudge typed but not verified as submitted; not resent to avoid a duplicate: ${fname}" >&2 ;;
+                *) echo "[$(date '+%H:%M:%S')] chrono pane nudge failed; no receipt-backed tmux delivery: ${fname}" >&2 ;;
+            esac
         fi
     else
         echo "[$(date '+%H:%M:%S')] chrono pane unavailable; no tmux recipient: ${fname}"
     fi
-    if [[ "$notice_status" == 0 ]]; then
-        PROCESSED_PATHS="${PROCESSED_PATHS}${path}|"
-    fi
+    PROCESSED_PATHS="${PROCESSED_PATHS}${path}|"
 }
 
 # fswatch reports changes that happen after its stream is established. Replay
@@ -849,11 +1001,16 @@ scan_existing_responses() {
     )
 }
 
+watcher_heartbeat
 scan_existing_responses
 
+# Run the live loop in the background and wait on it: bash defers a trap while a
+# foreground pipeline runs, but `wait` returns as soon as a trapped signal lands.
 fswatch -0 --event=Created --event=Updated --event=Renamed --event=MovedTo \
         -e '\.tmp$' -e '\.swp$' -e '\.lock$' -e '\.gitkeep$' \
         "${WATCH_PATHS[@]}" \
 | while IFS= read -r -d '' path; do
+    watcher_heartbeat
     handle_response_path "$path"
-done
+done &
+wait "$!"

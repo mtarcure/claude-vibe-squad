@@ -21,7 +21,6 @@ from pathlib import Path, PurePosixPath
 from path_policy import Policy, PolicyError, load_policy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "model-lanes"))
-from project_public_capabilities import project_public_capabilities
 from check_public_plugin_capabilities import audit as audit_public_capabilities
 
 
@@ -65,6 +64,7 @@ DEFAULT_BOARD_STATE_DIR = PurePosixPath("_state/board-dispatch")
 
 PROTECTED_PATH_PREFIXES = ("scripts/python/", "bin/", "plugins/", "tools/")
 PROTECTED_PATHS = frozenset({"shared/dispatch-toolkit.sh"})
+PUBLIC_CARD_FILES = ("STYLE.md", "chrono.card", "claude.card", "codex.card", "gemini.card", "grok.card")
 
 TASK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(TASK-[A-Za-z0-9-]+)(?![A-Za-z0-9_-])")
 COORDINATOR_DIRECT_REASON_RE = re.compile(
@@ -122,6 +122,21 @@ def _load_target_scanner():
             "the public checkout supports inspection, not release projection"
         ) from error
     return target_scan
+
+
+def project_public_readme(candidate: Path, policy: Policy) -> tuple[str, ...]:
+    """Apply the same document policy as the link gate to the checkout only."""
+    path = candidate / "README.md"
+    if path.is_symlink():
+        raise ProjectorError("candidate README must be a regular file")
+    if not path.exists():
+        return ()
+    raw = path.read_bytes()
+    projected = policy.public_markdown(path.name, raw.decode("utf-8")).encode("utf-8")
+    if raw == projected:
+        return ()
+    path.write_bytes(projected)
+    return (path.name,)
 
 
 def project_public_duplicate_registry(candidate: Path, policy: Policy) -> tuple[str, ...]:
@@ -191,10 +206,6 @@ class ProjectionResult:
     #: authority; findings remain visible for investigation and defense in depth.
     target_scan_findings: tuple[str, ...]
     target_scan_paths_skipped: tuple[str, ...]
-    #: Honest public bounty capability state derived from the same policy that
-    #: withholds the named private components.
-    public_bounty_capability_status: str
-    public_bounty_withheld: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -495,11 +506,6 @@ def _cross_family_review_task(
 
 
 def _provenance_dispatch_command(commit: str, paths: tuple[str, ...]) -> str:
-    specialist = (
-        "devops-engineer"
-        if any(path.startswith(("bin/", "tools/")) or path in PROTECTED_PATHS for path in paths)
-        else "backend-engineer"
-    )
     body = (
         f"Independently inspect protected-path commit {commit}, reproduce its intended "
         "behavior, remediate any defects within the declared paths, add or adjust tests, "
@@ -510,7 +516,8 @@ def _provenance_dispatch_command(commit: str, paths: tuple[str, ...]) -> str:
         "trap 'rm -f \"$body\"' EXIT && "
         f"printf '%s\\n' {shlex.quote(body)} >\"$body\" && "
         f"WRITE_SCOPE={shlex.quote(', '.join(paths))} "
-        f"bash scripts/send-task.sh coding \"$body\" {specialist} --mode project )"
+        'RISK="${RISK:?Declare the build risk before dispatch}" '
+        'REVIEWS=none bash scripts/send-task.sh coding "$body" build )'
     )
 
 
@@ -628,6 +635,8 @@ def _classify_source(
     root: Path,
     source_sha: str,
     policy: Policy,
+    *,
+    candidate: bool = False,
 ) -> tuple[list[str], list[str], list[str]]:
     refused: list[str] = []
     public: list[str] = []
@@ -641,7 +650,17 @@ def _classify_source(
             if _symlink_escapes(path, target):
                 raise ProjectorError(f"symlink escapes candidate root: {path!r} -> {target!r}")
         classification = policy.classify(path)
-        if classification == "private":
+        if path.startswith((
+            "shared/archive/", "shared/modes/", "shared/mode-profiles/",
+            "tools/export/public-cards/",
+        )):
+            if classification != "private":
+                raise ProjectorError(f"{classification} path must be explicitly private: {path!r}")
+        # These public names are output slots. No source artwork, even a
+        # same-named card, may reach checkout-index or the public tree.
+        if classification == "private" or (
+            not candidate and classification == "public" and path.startswith("shared/cards/")
+        ):
             refused.append(path)
         elif classification == "public":
             public.append(path)
@@ -838,51 +857,34 @@ def _prepare_candidate_root(path: Path) -> Path:
     return candidate.resolve()
 
 
-def _annotate_public_bounty_mode(
+def _install_public_cards(
     root: Path,
     source_sha: str,
     policy: Policy,
     *,
     environment: dict[str, str],
-) -> bool:
-    """Make a retained public interface state its intentionally missing parts.
-
-    The private source stays unchanged. The candidate tree gets a deterministic
-    notice derived from path-policy.json, which is also the canonical record of
-    the withheld components. This keeps a method-only public bounty document
-    useful without silently claiming that its private implementation ships.
-    """
-    path = "shared/modes/bounty.md"
-    object_name = f"{source_sha}:{path}"
-    exists = _run(root, ["git", "cat-file", "-e", object_name], check=False)
-    if exists.returncode != 0:
-        return False
-    if policy.classify(path) != "public":
-        raise ProjectorError(f"public bounty capability interface is not permitted: {path!r}")
-    try:
-        text = _git(root, ["cat-file", "blob", object_name]).decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ProjectorError(f"public bounty capability interface is not UTF-8: {path!r}") from error
-
-    marker = "> **Public capability boundary (generated by the projector).**"
-    if marker not in text:
-        heading = "# Mode: Bounty\n"
-        if heading not in text:
-            raise ProjectorError(f"public bounty capability interface has no canonical heading: {path!r}")
-        items = "\n".join(f"> - `{item}`" for item in policy.public_bounty_withheld)
-        notice = (
-            f"{heading}\n{marker} {policy.public_bounty_notice}\n>\n"
-            f"> Withheld components:\n{items}\n"
-        )
-        text = text.replace(heading, notice, 1)
-
-    blob = _git(root, ["hash-object", "-w", "--stdin"], input_bytes=text.encode("utf-8")).decode().strip()
+) -> None:
+    """Install only the six reviewed replacements from the selected commit."""
+    originals = {
+        path: (mode, blob)
+        for mode, _, blob, path in _tree_entries(root, source_sha)
+        if path.startswith("tools/export/public-cards/")
+    }
+    records = []
+    for filename in PUBLIC_CARD_FILES:
+        source = f"tools/export/public-cards/{filename}"
+        target = f"shared/cards/{filename}"
+        if policy.classify(target) != "public":
+            raise ProjectorError(f"public card output is not permitted: {target!r}")
+        if source not in originals or originals[source][0] != "100644":
+            raise ProjectorError(f"missing or invalid public card replacement: {source!r}")
+        records.append(f"100644 {originals[source][1]}\t{target}\0")
     _git(
         root,
-        ["update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"],
+        ["update-index", "-z", "--index-info"],
         environment=environment,
+        input_bytes="".join(records).encode("ascii"),
     )
-    return True
 
 
 def _filter_public_marketplace(
@@ -951,8 +953,6 @@ def _append_ledger(path: Path, result: ProjectionResult) -> None:
         "target_scan_files": result.target_scan_files,
         "target_scan_findings": list(result.target_scan_findings),
         "target_scan_paths_skipped": list(result.target_scan_paths_skipped),
-        "public_bounty_capability_status": result.public_bounty_capability_status,
-        "public_bounty_withheld": list(result.public_bounty_withheld),
     }
     try:
         with path.open("a", encoding="utf-8") as handle:
@@ -979,6 +979,14 @@ def project(
     environment: dict[str, str] | None = None,
 ) -> ProjectionResult:
     target_scan = _load_target_scanner()
+    # The transformer knows the private skill names. Public readers need
+    # only the projected assignments and the independent capability audit.
+    try:
+        from project_public_capabilities import project_public_capabilities
+    except ModuleNotFoundError as error:
+        if error.name != "project_public_capabilities":
+            raise
+        raise ProjectorError("publication requires private capability projection rules") from error
     root = _git_top_level(root.resolve(strict=True))
     _require_clean_source(root)
     source_sha = _resolve_commit(root, source)
@@ -1015,7 +1023,7 @@ def project(
                 environment=index_environment,
                 input_bytes=encoded + b"\0",
             )
-        _annotate_public_bounty_mode(
+        _install_public_cards(
             root,
             source_sha,
             policy,
@@ -1029,7 +1037,7 @@ def project(
         )
         candidate_tree = _git(root, ["write-tree"], environment=index_environment).decode().strip()
         remaining_refused, remaining_public, _remaining_unclassified = _classify_source(
-            root, candidate_tree, policy
+            root, candidate_tree, policy, candidate=True
         )
         if remaining_refused:
             raise ProjectorError(f"candidate still contains refused paths: {remaining_refused!r}")
@@ -1052,7 +1060,11 @@ def project(
                     raise ValueError(f"public capability promises remain: {issues}")
         except (OSError, ValueError, RuntimeError) as error:
             raise ProjectorError(f"capability projection failed: {error}") from error
-        projected_paths = (*capability_paths, *project_public_duplicate_registry(candidate, policy))
+        projected_paths = (
+            *capability_paths,
+            *project_public_readme(candidate, policy),
+            *project_public_duplicate_registry(candidate, policy),
+        )
         for path in projected_paths:
             blob = _git(root, ["hash-object", "-w", "--stdin"],
                         input_bytes=(candidate / path).read_bytes()).decode().strip()
@@ -1149,8 +1161,6 @@ def project(
         target_scan_files=target_result.files_scanned,
         target_scan_findings=tuple(target_result.findings),
         target_scan_paths_skipped=tuple(target_result.paths_skipped),
-        public_bounty_capability_status=policy.public_bounty_status,
-        public_bounty_withheld=policy.public_bounty_withheld,
     )
     # The path identity was established on, never the caller's again: a symlink
     # repointed since the check would otherwise send this append to a file that

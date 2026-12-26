@@ -72,6 +72,7 @@ class ScratchMemoryTests(unittest.TestCase):
         env.update({
             "CHRONO_VAULT_ROOT": str(self.vault),
             "CHRONO_VAULT_AUDIT_DIR": str(self.root / "audit"),
+            "CHRONO_VAULT_AUDIT": "on",
             "CHRONO_AUTOCAPTURE_DISTILL": "off",
             "VAULT_ROOT": str(self.repo),
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -87,7 +88,7 @@ class ScratchMemoryTests(unittest.TestCase):
         folder = self.repo / "departments" / "coding" / "outbox"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"TASK-synthetic-{number}-response.md"
-        metadata = {"specialist": "backend-engineer", "status": "complete", "mode": "build", **fields}
+        metadata = {"specialist": "build", "status": "complete", "mode": "build", **fields}
         path.write_text("---\n" + "\n".join(
             f"{key}: {json.dumps(value)}" for key, value in metadata.items()
         ) + "\n---\n\n" + body + "\n")

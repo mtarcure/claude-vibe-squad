@@ -40,11 +40,11 @@ import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dispatch_checkout import normal_checkout_root  # noqa: E402
 import doctor_fixture  # noqa: E402
 from test_doctor_launch_dependency_parity import install_managed_hook  # noqa: E402
 
-ROOT = normal_checkout_root(Path(__file__).resolve().parents[3])
+# Doctor fixtures copy files directly; test the candidate working tree.
+ROOT = Path(__file__).resolve().parents[3]
 
 # Records every argv it is handed, then answers from the environment. The
 # recording is what lets a test assert doctor issued `print` and nothing else.
@@ -257,6 +257,46 @@ class SecretsContentProbeTest(DoctorProbeRunner):
         self.assertEqual(
             [w for w in summary["warnings"] if "secrets.zsh" in w], [], summary["warnings"]
         )
+
+    def test_optional_vault_alias_is_not_a_required_secret(self):
+        def setup(root, home, _local_bin, environment):
+            # Use the real declarations, not a fixture's interpretation of them.
+            import shutil
+            (root / "scripts").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "scripts/bootstrap-mcps.sh", root / "scripts/bootstrap-mcps.sh")
+            environment.pop("OBSIDIAN_VAULT_ROOT", None)
+            write_secrets(home, {name: "fixture-dummy" for name in (
+                "CHRONO_VAULT_ROOT", "OBSIDIAN_REST_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY"
+            )})
+
+        _result, summary, report, *_rest = self.run_doctor(setup=setup)
+        self.assertIn("every one of the 4 environment names", report)
+        self.assertFalse(any("secrets.zsh is missing" in w for w in summary["warnings"]))
+
+    def test_optional_alias_still_forwards_when_set(self):
+        # Run bootstrap only with a temporary HOME and stubbed lane CLIs.
+        with tempfile.TemporaryDirectory(prefix="bootstrap-optional-alias-") as temp:
+            home = Path(temp)
+            local_bin = home / ".local/bin"
+            stub = r'''#!/bin/bash
+if [[ "$2" == add ]]; then
+    printf '%s\n' "$@" >> "$HOME/$(basename "$0")-args"
+fi
+'''
+            for lane in ("codex", "agy"):
+                doctor_fixture.write_stub(local_bin, lane, stub)
+            result = subprocess.run(
+                ["/bin/bash", str(ROOT / "scripts/bootstrap-mcps.sh")],
+                env={"HOME": str(home), "PATH": "/usr/bin:/bin", "CHRONO_PY": "/usr/bin/true",
+                     "OBSIDIAN_VAULT_ROOT": "fixture-alias", "CHRONO_VAULT_ROOT": "fixture-root"},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for lane in ("codex", "agy"):
+                args = (home / f"{lane}-args").read_text().splitlines()
+                self.assertEqual(args.count("OBSIDIAN_VAULT_ROOT=fixture-alias"), 2)
+                self.assertEqual(args.count("CHRONO_VAULT_ROOT=fixture-root"), 2)
+                self.assertFalse(any("?=" in arg for arg in args))
 
     def test_empty_secrets_file_no_longer_passes(self):
         """The defect: a file that defines nothing satisfied `[[ -f ]]`."""

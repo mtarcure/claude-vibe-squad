@@ -11,9 +11,9 @@
 #   bash docs/install/install-pre-commit-hook.sh
 #
 # See docs/git-hooks.md. It runs, in order:
-#   0. private-memory leak guard (scripts/hooks/pre-commit; ALWAYS; blocking)
+#   0. staged private-memory and release-version guards (always blocking)
 #   1. capability validation + self-test (only for capability/registry changes)
-#   2. full specialist + capability-home validation, including live existence
+#   2. all work types and lane adapters, plus local capability evidence when published
 #   3. fast format checks (warnings only, non-blocking)
 #   4. moat Tier-A boundary check (only when moat/ files are staged; blocking)
 #
@@ -73,14 +73,14 @@ if ! git diff --cached --quiet -- shared/capabilities/ shared/registries/; then
     fi
 fi
 
-# ── specialist and live capability-home validation ────────────────────────────
+# ── work types, lane adapters and capability evidence ────────────────────────────
 # Run on every commit so host drift is caught even when the staged paths do not
 # include a specialist or capability declaration. This deliberately does NOT set
 # SQUAD_CI_HOST_INDEPENDENT: the local tool-bearing host must run the full gate,
 # including source-existence, and any failure blocks the commit.
 
-echo "[pre-commit] Running full specialist and live capability-home validation"
-if ! env -u SQUAD_CI_HOST_INDEPENDENT \
+echo "[pre-commit] Checking four work types, all lane adapters and capability evidence"
+if ! env -u SQUAD_CI_HOST_INDEPENDENT VAULT_ROOT="${VAULT_ROOT}" \
     bash "${VAULT_ROOT}/bin/validate-specialists.sh" --quiet; then
     echo "[pre-commit] BLOCKED: specialist or live capability validation failed."
     echo "  Run 'bash bin/validate-specialists.sh' for details."

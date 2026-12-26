@@ -34,9 +34,34 @@ SNAPSHOT_SUFFIXES = (".tar", ".tgz", ".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2
 # a rescue is treated as possibly-sole work product and never auto-deleted; only
 # a subtree whose directory name is one of these is Tier-2 reclaimable.
 RESCUE_BULK_NAMES = frozenset({
-    ".cache", "dist", "build", "node_modules", "target", ".next",
+    "node_modules",
     ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".cargo",
+    # 2026-10-30: 3.1 GB of rescued bulk hid under per-task node runtimes and
+    # scratch trees that the pruner copied out of a walkthrough worktree.
+    ".runtime", ".scratch", ".work",
+    # 2026-12-23: vitest's transform cache was 2.0 of the 3.4 GB of saved leftovers.
+    ".vitest",
 })
+# Worker-home folders that only ever hold caches. They are matched by exact path
+# from the worktree root (home/ is the sandboxed HOME the launcher builds), never
+# by the bare name "Caches": 1.3 GB of python bytecode was saved from here.
+RESCUE_BULK_PATHS = (("home", "Library", "Caches"),)
+# Rebuildable folders removed from a SETTLED worktree at the end of a task, only
+# where git ignores them and tracks none of their files. Coverage is deliberately
+# absent: coverage reports have held real work. `.vitest` inside coverage/ goes.
+REGENERABLE_NAMES = frozenset({
+    "node_modules", ".pnpm-store", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".vitest", ".turbo",
+    ".parcel-cache", ".gradle", ".npm-cache", "npm-cache",
+    "node-compile-cache",
+})
+# Free-space policy on the data volume (owner, 2026-12-23): under CLEAN_BELOW the
+# periodic sweep ignores its 30-minute cooldown and the owner is told; under
+# PAUSE_BELOW new work waits (host_admission clause 7) and the notice says so;
+# a cleanup aims for TARGET.
+DISK_CLEAN_BELOW = 40 * GIB
+DISK_PAUSE_BELOW = 25 * GIB
+DISK_TARGET = 60 * GIB
 # Stopped containers younger than this may be a release rehearsal the operator
 # still wants to inspect; never prune them automatically.
 DOCKER_CONTAINER_MIN_AGE = "24h"
@@ -44,6 +69,10 @@ DOCKER_CONTAINER_MIN_AGE = "24h"
 
 class Retained(OSError):
     """A failed safety check is a reason to keep the entire tree."""
+
+
+class ClusterDown(Retained):
+    """The local test database server is not running (psql could not connect)."""
 
 
 LOCAL_CONFIG_REL = "_state/disk-hygiene.local.json"
@@ -145,10 +174,110 @@ def idle_path(path):
     return result.returncode == 1 and not result.stdout and not result.stderr
 
 
+def protected_wallet_name(name):
+    # An empty .oak directory may be the only evidence of a wallet home.
+    return name == ".oak" or any(fnmatchcase(name, pattern) for pattern in (
+        "wallet.key", "wallet.enc", "wallet-key-*", "*.gloam.enc", "*.keychain-db"))
+
+
+def remove_regenerable(wt):
+    """Remove rebuildable folders from ONE settled worktree; returns (count, bytes).
+
+    A folder goes only when its name is in REGENERABLE_NAMES, git ignores it, git
+    tracks none of its files, it is a real directory (never a link) on the same
+    volume owned by this user. Anything else is left, so this can only ever
+    cost a rebuild. Coverage folders stay; only the cache inside them goes."""
+    wt = Path(wt)
+    top = wt.lstat()
+    if not stat.S_ISDIR(top.st_mode) or top.st_uid != os.getuid():
+        raise Retained("unsafe worktree root")
+    count = freed = 0
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(wt), *args], capture_output=True, timeout=60)
+
+    def fail(exc):
+        raise exc
+
+    for current, dirs, files in os.walk(wt, followlinks=False):
+        # The outer index cannot tell us what a nested checkout tracks.
+        if Path(current) != wt and (".git" in dirs or ".git" in files):
+            dirs.clear()
+            continue
+        keep = []
+        for name in dirs:
+            child = Path(current) / name
+            if name == ".git" or name not in REGENERABLE_NAMES or child.is_symlink():
+                if name != ".git":
+                    keep.append(name)
+                continue
+            relative = str(child.relative_to(wt))
+            info = child.lstat()
+            if info.st_dev != top.st_dev or info.st_uid != os.getuid():
+                continue
+            try:
+                if git("check-ignore", "-q", "--no-index", "--", relative).returncode != 0:
+                    keep.append(name)  # not ignored: could be anything, so look inside
+                    continue
+                tracked = git("ls-files", "-z", "--", relative)
+                if tracked.returncode != 0 or tracked.stdout:
+                    keep.append(name)
+                    continue
+                blocks = 0
+                for _, subdirs, files, fd in os.fwalk(child, follow_symlinks=False, onerror=fail):
+                    if ".git" in subdirs or ".git" in files:
+                        raise Retained("nested repository in rebuildable folder")
+                    entry = os.fstat(fd)
+                    if entry.st_dev != top.st_dev or entry.st_uid != os.getuid():
+                        raise Retained("foreign mount or owner inside a rebuildable folder")
+                    if not entry.st_mode & stat.S_IWUSR:
+                        os.fchmod(fd, entry.st_mode | stat.S_IWUSR)
+                    blocks += entry.st_blocks
+                    for item in files:
+                        file_info = os.stat(item, dir_fd=fd, follow_symlinks=False)
+                        if file_info.st_dev != top.st_dev or file_info.st_uid != os.getuid():
+                            raise Retained("foreign file inside a rebuildable folder")
+                        if file_info.st_nlink == 1:
+                            blocks += file_info.st_blocks
+                if not os.path.samestat(info, child.lstat()):
+                    raise Retained("rebuildable folder changed")
+                shutil.rmtree(child)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"  RETAINED (rebuildable folder not removed)  {child}  ({exc})", flush=True)
+                continue
+            count += 1
+            freed += blocks * 512
+        dirs[:] = keep
+    return count, freed
+
+
+def check_wallet_entries(path):
+    """Retain trees with wallet entries; never inspect symlink targets.
+
+    Scan errors propagate so callers cannot mistake an unreadable subtree for
+    a tree without wallets. Use the same name rule as the other cleanup pools.
+    """
+    top = path.lstat()
+    if not stat.S_ISDIR(top.st_mode):
+        raise OSError("not a regular directory")
+    if protected_wallet_name(path.name):
+        raise Retained(f"protected wallet entry: {path.name}")
+
+    def fail(exc):
+        raise exc
+
+    for parent, dirs, files, fd in os.fwalk(path, follow_symlinks=False, onerror=fail):
+        for name in dirs + files:
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISLNK(entry.st_mode) and protected_wallet_name(name):
+                relative = (Path(parent) / name).relative_to(path)
+                raise Retained(f"protected wallet entry: {relative}")
+
+
 def protected_tmp_name(name, policy=None):
     if policy is None:
         raise Retained("local protection policy unavailable")
-    return (name == "wallet.key" or fnmatchcase(name, "*.keychain-db")
+    return (protected_wallet_name(name)
             or policy["protected_profile_substring"] in name
             or any(fnmatchcase(name, pattern) for pattern in (*PINNED_TMP_PATTERNS, *policy["pinned_patterns"])))
 
@@ -164,7 +293,9 @@ def tree_usage(path, cutoff, protect=False, policy=None):
         nonlocal blocks
         if entry.st_dev != top.st_dev or entry.st_uid != os.getuid():
             raise Retained("foreign mount or owner")
-        if protect and protected_tmp_name(name, policy):
+        # Every directory deletion checks wallets, including pools that do not
+        # use the optional temp profile/tool policy (Chrome and tool versions).
+        if protected_wallet_name(name) or (protect and protected_tmp_name(name, policy)):
             raise Retained(f"protected wallet/profile/tool entry: {name}")
         if entry.st_mtime >= cutoff:
             raise Retained("young directory or recently modified descendant")
@@ -515,6 +646,9 @@ class TestPostgres:
                "PGOPTIONS": "-c search_path=pg_catalog -c lock_timeout=1s -c statement_timeout=600000"}
         result = subprocess.run(self.command(name, database), input=sql,
                                 capture_output=True, text=True, timeout=timeout, env=env)
+        if result.returncode == 2 and name == "psql":
+            # psql exits 2 when it cannot connect: the test cluster is simply not running.
+            raise ClusterDown("test Postgres is not running; nothing to sweep")
         if result.returncode:
             # Avoid echoing ambient connection material from client diagnostics.
             raise Retained(f"test Postgres {name} failed (exit {result.returncode}); no forced retry")
@@ -560,7 +694,11 @@ def sweep_test_databases(root, now):
         return
     references = LiveReferences(root)
     references.snapshot()
-    rows = pg.snapshot()
+    try:
+        rows = pg.snapshot()
+    except ClusterDown as exc:
+        print(f"test-postgres: {exc}", flush=True)
+        return
     for row in rows:
         name = row["name"]
         if name == pg.database or row["connections"]:
@@ -1059,7 +1197,9 @@ def run_safe_sweep(root):
     result = subprocess.run(["bash", str(root / "bin/prune-board-worktrees.sh"),
                              "--apply", "--sweep-tmp"], cwd=root,
                             env={**os.environ, "VAULT_ROOT": str(root)})
-    return result.returncode or periodic_sweep(root)
+    # The later sweeps run even when the pruner reported a problem: one stuck
+    # folder must not stop chrome, scratch and test-database cleanup.
+    return periodic_sweep(root) or result.returncode
 
 
 def cleanup_plan(root, mode, now=None):
@@ -1136,8 +1276,11 @@ def periodic_sweep(root):
         for sweep in (sweep_rescued, sweep_chrome, sweep_test_tmp, sweep_test_databases):
             try:
                 sweep(root, now)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except Retained as exc:
+                # A guard that keeps something is the safe outcome, not a failure.
                 print(f"  RETAINED ({exc})", flush=True)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"  FAILED ({exc})", flush=True)
                 result = 1
         return result
 

@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -22,11 +22,11 @@ CLOSED_AT = "2026-09-23T09:12:43.959875+00:00"
 CLOSED_REASON = "terminal board receipt=complete rc=0"
 # Exact payload shared by queue lines 1378 and 1379 in the audit snapshot.
 REVIEW_SUMMARY = (
-    "claude specialist 'test-engineer' is held; controller-quarantined output "
+    "claude specialist 'build' is held; controller-quarantined output "
     "requires a distinct-family review lane"
 )
 REVIEW_NUDGE = (
-    f"REVIEW-REQUIRED: {REVIEW_TASK} (test-engineer, lane claude) cannot settle: "
+    f"REVIEW-REQUIRED: {REVIEW_TASK} (build, lane claude) cannot settle: "
     "controller-quarantined output requires a distinct-family review lane. "
     "Correct the packet contract and redispatch; this invalid entry cannot be review-settled."
 )
@@ -149,9 +149,7 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
                             self.assertTrue(result["coordination_requested"])
                             self.assertEqual(result["coordination_request_source"], "controller-transport-quarantine" if via_receipt else "legacy-needs_review-status")
                             self.assertNotIn("review_required_by", result)
-                            from chrono_state.notifications import NotificationStore
-                            notices = NotificationStore(self.root).list_pending()
-                            self.assertTrue(any(n['identity'] == ['task', task, 1, 'coordination-requested'] for n in notices))
+                            self.assertIn("Coordination requested; see queue.", self.nudge.call_args.args[0])
                         before = self.registry_path.read_bytes()
                         rr.reconcile(task, False)
                         self.assertEqual(self.registry_path.read_bytes(), before)
@@ -342,8 +340,9 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
                 self.nudge.return_value = sent
                 self.assertEqual(rr.deliver_notification_sweep(deliveries, registry, self.now), [sent])
                 self.nudge.assert_called_once_with(
-                    rr.compact_notice("AUTO-CLOSED", f"coding/{AUTO_TASK}", deliveries[0][3]),
+                    rr.compact_notice("AUTO-CLOSED", f"coding/{AUTO_TASK}", deliveries[0][3], registry[AUTO_TASK]),
                     rr.notification_event_key(f"coding/{AUTO_TASK}", "AUTO-CLOSED"),
+                    waited=timedelta(0),
                 )
 
     def test_failed_clean_auto_close_nudge_stays_pending_until_retry_succeeds(self):
@@ -372,12 +371,12 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
         self.assertEqual(self.nudge.call_count, 2)
         self.assertEqual(len(self.rows()), 1)
 
-    def test_clean_auto_close_notice_keeps_status_task_and_queue_pointer(self):
+    def test_clean_auto_close_notice_names_the_ending_task_and_queue_pointer(self):
         registry, deliveries = self.event(AUTO_TASK, "AUTO-CLOSED", entry=auto_closed_entry())
         rr.deliver_notification_sweep(deliveries, registry, self.now)
         self.nudge.assert_called_once()
         notice = self.nudge.call_args.args[0]
-        self.assertIn("auto-closed", notice)
+        self.assertIn(" complete: ", notice)
         self.assertIn(AUTO_TASK, notice)
         self.assertIn("_state/chrono-queue.md", notice)
         self.assertLess(len(notice), 300)
@@ -413,6 +412,33 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
         self.assertEqual(rr.deliver_notification_sweep(deliveries, registry, self.now), [True])
         self.nudge.assert_called_once()
 
+    def test_a_second_sweep_at_the_same_time_does_not_fail_on_two_owed_notices(self):
+        """Both sweeps read the same two notices; the faster one retires them first."""
+        task = "TASK-two-owed"
+        for sent_by_the_slower_one in (True, False):
+            with self.subTest(sent_by_the_slower_one=sent_by_the_slower_one):
+                owed = {f"{task}|{status}|1": {
+                    "state": status, "delivery_generation": 1, "created_at": self.now.isoformat(), "queue_recorded": True,
+                    "event": {"status": status, "task_ref": f"coding/{task}", "summary": "s", "nudge": "n"},
+                } for status in ("needs_human", "AUTO-CLOSED")}
+                self.write_registry({task: {"status": "closed", rr.NOTIFICATION_PENDING_EVENTS_FIELD: owed}})
+                faster = []
+
+                def nudge(*_args, **_kwargs):
+                    if not faster:  # the slower sweep is at its first notice: run the other one whole
+                        faster.append(True)
+                        rr.reconcile(None, dry_run=False)
+                        faster.append(rr.NOTIFICATION_PENDING_EVENTS_FIELD in self.registry_path.read_text())
+                        return sent_by_the_slower_one
+                    return sent_by_the_slower_one or len(faster) == 1
+
+                self.nudge.side_effect = nudge
+                rr.reconcile(None, dry_run=False)
+                self.assertEqual(faster, [True, False], "the faster sweep must have retired both")
+                entry = json.loads(self.registry_path.read_text())[task]
+                self.assertNotIn(rr.NOTIFICATION_PENDING_EVENTS_FIELD, entry)
+                self.assertEqual(entry["notification_key"], f"{task}|AUTO-CLOSED|1")
+
     def test_clean_auto_closes_enter_and_trigger_a_digest(self):
         registry, deliveries = {}, []
         for index in range(4):
@@ -428,8 +454,10 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
                 self.nudge.return_value = sent
                 self.assertEqual(rr.deliver_notification_sweep(deliveries, registry, self.now), [sent] * 5)
                 self.assertEqual(len(self.rows()), 5)
-                self.nudge.assert_called_once_with("", digest_events=tuple(deliveries))
-                self.assertIn("BOARD DIGEST: auto-closed=4, review-required=1", rr.notification_digest(deliveries))
+                endings = ["complete"] * 4 + ["review-required"]
+                members = tuple((*event, ending) for event, ending in zip(deliveries, endings))
+                self.nudge.assert_called_once_with("", digest_events=members, waited=timedelta(0))
+                self.assertIn("BOARD DIGEST: complete=4, review-required=1", rr.notification_digest(members))
 
     def test_failure_review_and_coordination_controls_still_nudge(self):
         controls = (
@@ -452,7 +480,7 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
                 self.assertEqual(rr.deliver_notification_sweep(deliveries, registry, self.now), [True])
                 self.nudge.assert_called_once()
 
-    def test_all_statuses_nudge_with_clean_auto_closed_entry(self):
+    def test_every_status_nudges_at_once_while_another_job_runs(self):
         statuses = (
             "AUTO-CLOSED", "auto_closed", "blocked", "BLOCKED", "needs_human",
             "NEEDS-HUMAN", "REVIEW-REQUIRED", "needs_review", "complete",
@@ -463,12 +491,13 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
                 registry, deliveries = self.event(
                     f"{AUTO_TASK}-{index}", status, entry=auto_closed_entry()
                 )
+                registry["TASK-still-running"] = {"status": "in-flight"}
                 self.nudge.reset_mock()
                 self.assertEqual(rr.deliver_notification_sweep(deliveries, registry, self.now), [True])
                 self.nudge.assert_called_once()
         self.assertEqual(len(self.rows()), len(statuses))
 
-    def test_auto_close_nudges_regardless_of_returncode(self):
+    def test_a_clean_auto_close_nudges_whether_the_returncode_is_absent_none_or_zero(self):
         for index, code in enumerate(("absent", None, 0)):
             with self.subTest(returncode=code):
                 entry = auto_closed_entry()
@@ -477,6 +506,7 @@ class CloseReplayAndQueueDedupTests(unittest.TestCase):
                 else:
                     entry["terminal_receipt_returncode"] = code
                 registry, deliveries = self.event(f"{AUTO_TASK}-{index}", "AUTO-CLOSED", entry=entry)
+                registry["TASK-still-running"] = {"status": "in-flight"}
                 self.nudge.reset_mock()
                 self.assertEqual(rr.deliver_notification_sweep(deliveries, registry, self.now), [True])
                 self.nudge.assert_called_once()

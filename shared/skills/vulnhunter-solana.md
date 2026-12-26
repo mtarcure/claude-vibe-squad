@@ -65,7 +65,7 @@ Grepping for missing owner checks in an Anchor program:
 # Pattern 1: find bare AccountInfo usages
 rg "AccountInfo<'info>" programs/ --type rust -n
 
-# Pattern 3: find unchecked arithmetic on u64 token amounts
+# Pattern 5: find unchecked arithmetic on u64 token amounts
 rg "[^a-z](\+|\*|/)[^=]" programs/ --type rust -n | grep -v "checked_"
 
 # Pattern 4: find invoke_signed calls
@@ -74,20 +74,19 @@ rg "invoke_signed" programs/ --type rust -n
 
 ## Recording (chrono-vault)
 
-The task packet's injected memory contract owns the exact call shape, sequence, and fields - see
-`wirework-reflect`. Do not copy a `record(...)` example or add fields (including `source_task`) from
+The task packet's injected memory contract owns the exact call shape, sequence, and fields. Do not copy a `record(...)` example or add fields (including `source_task`) from
 memory; the server binds them, and a baked example violates the run's authenticated schema. Memory is
 best-effort telemetry and never gates the work. What is worth recording here is the task-specific
 outcome: patterns checked, findings per pattern, AccountInfo/invoke_signed usage totals.
 
 ## Additional account / lifecycle / value classes
-These extend the patterns above; the checklist duplicated the owner/signer/discriminator/CPI/PDA/arithmetic/rent classes already covered, so only the genuinely-additive classes are folded here.
+These extend the patterns above.
 
 - **Account substitution / missing relationship constraint (HIGH).** Beyond owner+discriminator, verify the *relationships* between accounts are enforced: `has_one`, `constraint = x.authority == user.key()`, "this vault belongs to this config", "the mint matches". Without them an attacker swaps in *their* vault / *their* token account while every individual account still passes its own owner check.
 - **`close` / re-initialization revival (CRITICAL).** A closed account must have its lamports drained **and** its data zeroed / reassigned. Otherwise a closed account can be revived or re-initialized (reinit attack) into a privileged state.
 - **Sysvar spoofing on native programs (MEDIUM–HIGH).** On non-Anchor programs, clock/rent and other sysvars passed as `AccountInfo` can be spoofed; verify the account key against the real sysvar id before trusting its data.
 - **Duplicate mutable accounts / aliasing (HIGH).** The same account passed as two different `AccountInfo` params (aliasing) can defeat a balance/invariant check that assumes they are distinct. Reject or account for aliasing on mutable params.
-- **Invariant preservation across EVERY path (CRITICAL for vaults/DEX/lending).** The 1:1 backing / collateralization / k-invariant must hold across fees, refunds, AND gas/rent reimbursement. Historical: gas-reimbursement drawn from the vault broke a bridge's 1:1 backing.
+- **Invariant preservation across EVERY path (CRITICAL for vaults/DEX/lending).** The backing / collateralization / k-invariant must hold on every path that moves value.
 - **Swap direction / parity / slippage.** Can direction, price, or fee be manipulated (stale oracle, attacker-set rate, missing `min_out` slippage bound)?
 
 Extra tooling beyond the flow's defaults: `cargo-geiger` (unsafe census), `cargo-fuzz` / trident (fuzz instruction handlers), `cargo-audit` (dependency CVEs). Related: [[known-advisory-backport-check]].

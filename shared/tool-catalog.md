@@ -1,6 +1,6 @@
 # Tool Catalog
 
-Reference for specialist `required_tools` / `preferred_tools`. Organized by capability.
+Reference for the `required_tools` / `preferred_tools` of the work types. Organized by capability.
 
 > **Quick-reference index only.** The authoritative, citation-gating catalog is [`shared/api-catalog.md`](./api-catalog.md) — `bin/validate-specialists.sh` validates `required_tools` / `preferred_tools` against its `verified: yes` entries. This file groups the same tools by capability for quick lookup; **if the two disagree, `api-catalog.md` wins** and this index must be corrected to match. (github MCP and context7 are `verified: yes` in api-catalog as of 2026-07-12.)
 

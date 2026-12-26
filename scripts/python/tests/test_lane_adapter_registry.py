@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -107,7 +108,7 @@ class LaneAdapterRegistryTests(unittest.TestCase):
                 "gpt-codex": "subscription-drop-provider-keys",
                 "claude": "subscription-drop-provider-keys",
                 "gemini": "subscription-drop-provider-keys",
-                "grok": "xai-api-key-only",
+                "grok": "subscription-drop-provider-keys",
             },
         )
         self.assertIn("chrono-vault", registry["gpt-codex"].mcp_surface)
@@ -121,14 +122,14 @@ class LaneAdapterRegistryTests(unittest.TestCase):
             ROOT / "model-lanes" / "lane-capabilities.tsv"
         )
         with tempfile.TemporaryDirectory() as directory:
-            adapter = Path(directory) / "social-strategist.md"
+            adapter = Path(directory) / "light.md"
             adapter.write_text(
                 "---\n"
-                "name: social-strategist\n"
+                "name: light\n"
                 'tools: ["read_file", "imaginary_live_tool"]\n'
                 "---\n\n"
                 "Canonical specialist instructions live at "
-                "`departments/content/specialists/social-strategist.md`.\n",
+                "`shared/specialists/light.md`.\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(
@@ -142,21 +143,46 @@ class LaneAdapterRegistryTests(unittest.TestCase):
     def test_generated_adapters_are_exact_and_close_ranked_gaps(self) -> None:
         report = registry_module.repository_report(ROOT)
         self.assertEqual(report["generated_mismatches"], [])
-        self.assertEqual(report["ranked_gaps"]["gemini"], [])
-        self.assertEqual(report["ranked_gaps"]["grok"], [])
-        for role in registry_module.SWARM_CRITICAL_ROLES:
-            with self.subTest(role=role):
-                self.assertGreaterEqual(len(report["physical_lanes"][role]), 2)
+        self.assertEqual(report["ranked_gaps"], {lane: [] for lane in capability_source.LANES})
+        self.assertEqual(set(report["physical_lanes"]), set(capability_source.WORK_TYPES))
+        for name in capability_source.WORK_TYPES:
+            with self.subTest(work_type=name):
+                self.assertCountEqual(report["physical_lanes"][name], capability_source.LANES)
 
-
-    def test_grok_registry_points_at_smokey_native_adapter(self) -> None:
+    def test_grok_registry_points_at_each_native_adapter_exactly_once(self) -> None:
         main = (ROOT / "model-lanes/grok/main.yaml").read_text(encoding="utf-8")
-        self.assertIn(
-            "    smokey:\n      path: ./.grok/agents/smokey.yaml",
-            main,
-        )
-        adapter = ROOT / "model-lanes/grok/.grok/agents/smokey.yaml"
-        registry_module.validate_adapter_file(ROOT, "grok", adapter)
+        names = re.findall(r"(?m)^    ([\w-]+):$", main)
+        self.assertCountEqual(names, capability_source.WORK_TYPES)
+        for name in names:
+            with self.subTest(work_type=name):
+                self.assertIn(f"    {name}:\n      path: ./.grok/agents/{name}.yaml", main)
+                adapter = ROOT / "model-lanes/grok/.grok/agents" / f"{name}.yaml"
+                registry_module.validate_adapter_file(ROOT, "grok", adapter)
+
+    def test_sync_repairs_missing_and_unmarked_adapters_and_prompt_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copytree(ROOT / "model-lanes", root / "model-lanes")
+            (root / "shared").mkdir()
+            shutil.copyfile(ROOT / "shared/specialist-runtime-map.tsv",
+                            root / "shared/specialist-runtime-map.tsv")
+            missing = registry_module._target(root, "gpt-codex", "build")
+            missing.unlink()
+            unmarked = registry_module._target(root, "claude", "security")
+            unmarked.write_text(
+                unmarked.read_text().replace(registry_module.GENERATED_MARKER, "drift"),
+                encoding="utf-8",
+            )
+            prompt = root / "model-lanes/grok/.grok/prompts/media.md"
+            prompt.write_text(prompt.read_text() + "drift\n", encoding="utf-8")
+            report = registry_module.repository_report(root)
+            self.assertEqual(report["ranked_gaps"]["gpt-codex"], ["build"])
+            self.assertIn("projection:claude:security", report["generated_mismatches"])
+            self.assertIn("prompt:grok:media", report["generated_mismatches"])
+            self.assertEqual(registry_module.sync_derived_adapters(root),
+                             {"adapters_created": 1, "adapters_refreshed": 16})
+            for target in (missing, unmarked, prompt, root / "model-lanes/generated-specialist-capabilities.json"):
+                self.assertEqual(target.read_bytes(), (ROOT / target.relative_to(root)).read_bytes())
 
 
 if __name__ == "__main__":

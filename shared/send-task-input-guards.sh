@@ -83,3 +83,12 @@ print(json.dumps(
 ))
 PYEOF
 }
+
+# Paths typed with spaces between them become one path that matches nothing, and the
+# finished job is then thrown out. Refused here and not in parse_scope(), which must
+# still read jobs that were sent before this check.
+refuse_spaces_between_paths() {
+    if [[ "$2" =~ \"[^\"]*[[:space:]][^\"]*\" ]]; then
+        die "$1: put a comma between paths, like \"src/a.ts, docs/\". This entry holds a space: ${BASH_REMATCH[0]}. A file with a space in its name: give its folder."
+    fi
+}

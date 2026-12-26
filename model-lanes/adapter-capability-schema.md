@@ -1,218 +1,86 @@
-# Adapter Capability Home Schema
+# Work type and lane capabilities
 
-Status: canonical schema for per-role, per-lane capability declarations
+The routing map in `shared/specialist-runtime-map.tsv` selects a work type and
+ranks the lanes. The `specialist` field in that map and in
+`specialist-lane-capabilities/v1` names one of `light`, `build`, `media` or
+`security`. Each type has a brief in `shared/specialists/` and a native
+adapter on each of the four lanes.
 
-Schema: `specialist-lane-capabilities/v1`
+## Sources
 
-Authoring source: `model-lanes/specialist-lane-capabilities.v1.json`
-
-Validator: `scripts/python/validate_capability_homes.py`
-
-Policy: `model-lanes/adapter-capability-policy.json`
-
-Canonical specialist briefs own role, method, safety, input, and output behavior.
-Concrete runtime capabilities are authored once in the versioned specialist ×
-lane source. Adapters and `generated-specialist-capabilities.json` are derived
-projections and must never be edited as capability authorities.
-Lane-wide ceilings remain in `model-lanes/lane-capabilities.tsv`; they are not
-copied into every role. The cross-cutting index is generated from the source and
-must never be hand-authored.
-
-## Lane environment contract
-
-The existing `cli`, `auth_policy`, and `child_mcp_policy` columns are the lane
-environment authority. Provider keys are dropped for subscription/managed-login
-workers; the `gemini` routing identifier resolves to Antigravity's `agy` CLI and
-uses its OAuth session, not `GEMINI_API_KEY`. Any direct or lead-brokered
-`chrono-vault` surface requires `CHRONO_VAULT_ROOT`; its validity is defined only
-by `plugins/chrono-vault/vaultroot.py`, not by a second lane table.
-
-## Structured fields
-
-Each source entry declares `specialist`, `lane`, `coverage`, `limitations`, and
-the following capability fields. Every routed pair must have an entry; primary
-lanes require `full` coverage, while a `partial` lane requires at least one
-explicit limitation.
-
-| field | meaning |
+| File under `model-lanes/` | Responsibility |
 |---|---|
-| `skills` | Exact skill directory / registry identifiers available to this role on this lane. |
-| `tools` | Exact adapter-native tool or executable identifiers available to this role on this lane. |
-| `mcps` | Exact MCP server identifiers available to this role on this lane. |
+| `specialist-lane-capabilities.v1.json` | Assigns capabilities to each work type and lane. |
+| `lane-capabilities.tsv` | Declares the lane's tools, MCP inventory, CLI and authentication policy. |
+| `adapter-capability-policy.json` | Defines the approval paragraph required in every brief and records the private comparison baseline. |
+| `generated-specialist-capabilities.json` | Lists the derived assignments, unavailable capabilities, primary plans and digests. |
 
-Each capability is an object with `id`, `requirement` (`required` or
-`preferred`), `availability` (`available`, `installed-skill-root`,
-`harness-only`, `mcp-operation`, `pending-restart-activation`, `probe-failed`,
-or `uninstalled`), and non-empty `evidence`. Operation-level `tools` also
-declare `provided_by`. The source-level sorted `servers` array declares the
-reciprocal `provides` list. A provider used by an entry must also have a usable
-`mcps` assignment in that same specialist × lane entry.
+The runtime map's `required_tools` and `preferred_tools` are generated from
+the primary lane's server assignments. Operations contribute their provider,
+`lead:` aliases collapse to the server name and required wins over preferred.
+Standalone executables stay in the source and adapters.
 
-Availability has two usable evidence classes:
+## Assignments
 
-- **Tool-backed:** `available` means the tool or MCP resolves through its
-  lane-native inventory, verified registry/catalog entry, MCP surface, or a
-  live executable probe where the lane exposes a shell. `$PATH` probes apply to
-  tool identifiers, not knowledge skills.
-- **Knowledge:** `installed-skill-root` means a skill is usable because its
-  `SKILL.md` exists in a lane-reachable in-repo or installed skill root. This
-  state is valid only for `skills` with `installed-skill-root` evidence.
+Each source entry has a unique `specialist` and `lane` pair. The primary lane
+requires `full` coverage. A `partial` assignment records its limitations.
+Every `skills`, `tools` or `mcps` item declares an `id`, a `requirement`
+(`required` or `preferred`), an `availability` and supporting `evidence`.
 
-Both evidence classes are projected into adapter arrays and may satisfy a
-`required` primary execution plan. `mcp-operation` is an operation-level
-declaration whose usable transport is its assigned `provided_by` server; the
-operation remains visible in the generated index without pretending that its
-name is itself a server. Other states are unavailable and can never satisfy a
-required primary execution plan.
+The complete availability vocabulary lives in
+`scripts/python/specialist_capability_source.py`. Only `available` and, for
+skills, `installed-skill-root` flow to executable arrays. An operation with
+`provided_by` must appear in its provider's `provides` list and have a usable
+provider on that same lane. An `mcp-operation` travels through the server.
+The catalogue can include operations that no work type requests.
 
-The runtime map's `required_tools` and `preferred_tools` fields are generated
-server summaries, not an authoring surface. The generator reads the primary
-lane entry, projects usable MCP assignments plus operation-provider closure,
-normalizes lead-broker aliases, and lets `required` dominate `preferred`.
-Standalone CLI/tool assignments remain in capsource and adapters; they are not
-duplicated into the routing summary.
+The native adapter carries the source path and digest even when its arrays
+are empty. The Gemini adapter keeps its native tool allowlist in frontmatter
+and puts the work type's `capability_*` fields in the adjacent generated
+comment. Grok uses a YAML adapter and companion Markdown prompt. The Codex
+TOML leaves reasoning effort to the chosen profile at launch.
 
-Generated Gemini adapters use `tools` as the complete
-adapter-native allowlist. For adapters explicitly marked
-`generated_by: lane-capability-registry/v1`, or legacy Gemini adapters whose
-structured values are all exact subsets of the Gemini TSV surface, the native
-allowlist remains separate from role capabilities. Gemini role projections use
-`capability_skills`, `capability_tools`, and `capability_mcps`; this preserves
-native `tools` byte-for-byte during round trips.
+A declaration alone cannot prove a tool works or authorize its use.
+The worker must respect the packet's write scope and approval requirements
+and verify its actual tool list. The `gemini` lane uses the `agy` CLI.
+Subscription workers drop provider keys. The rules for a direct or
+brokered `chrono-vault` service live in `plugins/chrono-vault/vaultroot.py`.
 
-Codex TOML uses native arrays:
+## Regenerate and verify
 
-```toml
-skills = ["sandbox-provision-discipline"]
-tools = ["forge", "slither"]
-mcps = ["chrono-vault"]
-```
-
-Claude and Gemini Markdown frontmatter use one-line JSON-compatible arrays:
-
-```yaml
----
-name: security-analyst
-skills: ["security-threat-model", "supply-chain-audit"]
-tools: ["semgrep", "trivy"]
-mcps: ["chrono-vault"]
----
-```
-
-Transport declarations are not an installation inventory. The private source
-assigns `chrono-dedup` as `available`; its `prior_art_check` tools are `mcp-operation` records
-with reciprocal `provided_by` links. Direct and brokered provider catalogues retain
-`provides: ["prior_art_check"]` so public operation promises remain detectable.
-The exporter calls `model-lanes/project_public_capabilities.py` on the disposable candidate:
-policy-withheld assignments become `needs-operator-install`, their provider links are removed,
-and adapters, lane surfaces, the index, and runtime summaries are regenerated. The private input
-and provider catalogue stay intact. Candidate source metadata records `public_projection` with
-the policy-derived `withheld_providers`; no private-source availability is changed for export.
-
-## Validator contracts
-
-`base-boundary`
-
-- Scans the full current body of every canonical specialist brief.
-- Scans non-exempt frontmatter values; only the reviewed schema metadata keys
-  and `requires_approval` are exempt. `required_tools` and `preferred_tools`
-  remain scan-eligible.
-- Allows exactly one byte-exact generic adapter-pointer line from the policy
-  (`generic_pointer_line`), with no lane-specific exception.
-- Rejects reviewed identifiers plus extensible regex rules for command flags
-  and source-schema references such as `tool.py:16-22`.
-- Emits deterministic JSON diagnostics containing check, path, line, kind, and
-  identifier.
-
-`migration-parity`
-
-- Uses exact git commit
-  `073e9b75086ca08adb8179b4fa51dd6198864458` as the retirement baseline,
-  pinned by `baseline_ref` in the policy. This supersedes the pre-strip migration
-  baseline; parity now checks capabilities named at this newer reference. Existing
-  `migration_parity_retirements` remain the explicit historical retirement ledger.
-- Extracts reviewed skill identifiers and scans the full pinned body for the
-  explicit reviewed tool lexicon. Tool sections use the same lexicon and never
-  infer a bullet's first word, so prose labels such as `Process audit`, `Date`,
-  `amount`, and `draft` are not executables. Ambiguous words such as `find`,
-  `perf`, and `requests` require inline-code context outside a tool section.
-- Requires every baseline tool and skill to appear in the authored source on
-  at least one lane from that specialist's primary/backup/escalate/review/
-  throughput routes.
-- Does not treat lane-wide TSV entries as per-role migration evidence.
-
-`source-existence`
-
-- Available MCPs must exist in lane inventory or the verified shared registry.
-- Skills must exist in the lane registry or a lane-reachable installed skill
-  root (repo-owned lane roots plus that CLI's user plugin/skill roots).
-- Tools must exist in the lane's adapter-native inventory, a conservative exact
-  `verified: yes` API-catalog identifier scoped to that lane, or the current
-  `PATH` when that lane declares a shell surface.
-- Catalog headings are never split into arbitrary words, so generic tokens such
-  as `api`, `model`, `codex`, and `claude` cannot certify a declaration.
-- Missing, renamed, or invented declarations fail closed.
-
-`source-coverage`, `adapter-source-sync`, and `required-primary`
-
-- Prove exact coverage of all routed specialist × lane pairs.
-- Prove capability-bearing adapters match the source pointer, hash, and arrays.
-- Require runtime-map tool columns to byte-match their generated capsource
-  projection.
-- Require each projected requirement to close through a usable primary-lane
-  assignment, a typed provider relation, a verified registry record, and the
-  generated adapter. Backup lanes cannot silently satisfy it.
-
-`index-freshness`
-
-- Regenerates `model-lanes/generated-specialist-capabilities.json` from the
-  authored source and records its SHA-256.
-- Subtracts exact lane-wide TSV values from explicitly generated native mirrors
-  and legacy Gemini mirrors before emission; manually authored role
-  restrictions remain. Each row is therefore specialist × lane → per-role
-  skills/tools/MCPs, not a copy of native lane allowlists.
-- Compares the exact deterministic bytes; a missing or stale file fails.
-- Records the pinned baseline and policy SHA-256 so policy drift is visible.
-
-## Commands and honesty-gate wiring
-
-`python3 -B model-lanes/check_public_plugin_capabilities.py --repo-root "$PUBLIC_CANDIDATE"`
-checks published MCP declarations on the materialized public candidate
-against the export path policy, including source assignments, operation providers, hidden native
-adapters, lane inventories, generated plans, and runtime-map summaries. It rejects a server when
-its conventional `plugins/<server>/.claude-plugin/plugin.json` or `mcp_server.py` path is withheld;
-`lead:` aliases follow the same rule. It does not require private plugin files to be present.
-The public Python discovery suite runs this check from
-`scripts/python/tests/test_chrono_dedup_ssrf_security.py`, including controls for a differently
-named withheld component. History, templates, and explicitly unavailable assignments may remain.
-
-Generate the tracked index after an intentional adapter change:
+After editing assignments, regenerate from the root of the checkout.
 
 ```bash
-python3 scripts/python/validate_capability_homes.py --only index --write-index
+python3 -B scripts/python/gen_runtime_tool_summary.py --write
+python3 -B scripts/python/lane_adapter_registry.py
 ```
 
-Regenerate the runtime-map tool summary after an intentional capsource change:
+Run the checks without changing generated files.
 
 ```bash
-python3 scripts/python/gen_runtime_tool_summary.py --write
+python3 -B scripts/python/gen_runtime_tool_summary.py --check
+python3 -B scripts/python/lane_adapter_registry.py --check
+python3 -B model-lanes/generate-specialist-adapters.py light build media security
+bash bin/validate-specialists.sh
 ```
 
-Run the strict semantic gate:
+The registry checks every generated adapter and prompt byte for byte. The
+per-type command also checks the Grok profile and registration. The shell
+wrapper validates the routes, brief boundaries, assignments, provider
+requirements and derived index. Private checkouts also compare against the
+history pinned by `baseline_ref` and check local availability. The
+host-independent CI subset skips checks that depend on the local installation.
 
-```bash
-python3 scripts/python/validate_capability_homes.py
-```
+## Public projection
 
-`bin/validate-specialists.sh` runs the established specialist validator and
-then this semantic gate. There is no full bypass: the `SQUAD_SKIP_CAPABILITY_HOME_GATE`
-escape hatch was removed on 2026-08-13 because nothing set it and it disabled the
-whole gate. The narrower, purposeful escape remains — `SQUAD_CI_HOST_INDEPENDENT=1`
-runs a defined subset (`boundary,parity,index,source,required`) and announces which
-subset it used, so a host-independent CI run is never mistaken for a full pass.
+The exporter calls `model-lanes/project_public_capabilities.py` on a
+disposable candidate. It changes withheld assignments to
+`needs-operator-install`, removes their provider links, filters the lane
+inventories and regenerates adapters, prompts, the index and runtime
+summaries. It keeps the operation catalogue so
+`model-lanes/check_public_plugin_capabilities.py` can detect a promise of a
+withheld provider even when only its operation is named.
 
-During the all-specialist migration campaign the strict repository gate is
-expected to remain red until each historical capability is moved to a valid
-adapter and each base is reduced to the exact generic pointer. Unit tests prove
-the mechanisms independently; repository acceptance output proves the known
-rejected batch is caught.
+The public checkout omits the private skill and tool registry and its
+migration history. Validation reports those omissions and continues with
+the checks supported by the published files.

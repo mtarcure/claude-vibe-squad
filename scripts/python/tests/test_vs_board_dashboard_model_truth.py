@@ -211,10 +211,10 @@ class DetectorTest(_TempDirCase):
         self.assertIn("fell back", DASH._truth_line(fell, "", 46))
 
     def test_current_cheap_profiles_resolve_without_false_fallback(self) -> None:
-        for lane, profile_id in (("claude", "claude.sonnet55.high"),
+        for lane, profile_id in (("claude", "claude.sonnet56.high"),
                                  ("claude", "claude.haiku.default"),
                                  ("codex", "codex.terra.default"),
-                                 ("gemini", "gemini.flash.distill")):
+                                 ("gemini", "gemini.helium.medium")):
             with self.subTest(profile=profile_id):
                 profile = dcb._profile_row(REPO_ROOT, lane=lane, profile_id=profile_id)
                 spawn = {"lane": lane, "model": SELECTED, "profile": profile}
@@ -252,7 +252,7 @@ class ControlTest(_TempDirCase):
 
     def test_control_removing_the_attach_step_hides_it_from_the_card(self) -> None:
         log = self._log(FELL_BACK)
-        make = lambda: [{"task_id": "TASK-X", "lane": "claude", "specialist": "ui-engineer",
+        make = lambda: [{"task_id": "TASK-X", "lane": "claude", "specialist": "light",
                          "started": str(DASH.NOW - 60), "pid": "0", "log": str(log),
                          "summary": "s", "model": SELECTED,
                          "profile": {"model_id": SELECTED, "effort": "max"}, "effort": "max"}]
@@ -387,7 +387,7 @@ class IncrementalTest(_TempDirCase):
         self.assertNotIn("/gone.log", json.loads(DASH.MODEL_STATE.read_text()))
 
 
-def _card(module, *, effort="max", truth=None, cw=46, pid="0", specialist="ui-engineer"):
+def _card(module, *, effort="max", truth=None, cw=46, pid="0", specialist="light"):
     spawn = {"task_id": "TASK-X", "lane": "claude", "specialist": specialist,
              "started": str(module.NOW - 60), "pid": pid, "log": "/nonexistent",
              "summary": "a summary long enough that it wraps onto the second summary row",
@@ -429,8 +429,8 @@ class RenderTest(unittest.TestCase):
                             self.assertEqual({module._dwidth(r) for r in rows}, {cw + 2})
 
     def test_the_warning_takes_the_tagline_row_and_only_when_there_is_one(self) -> None:
-        spec = "backend-engineer"
-        tagline = DASH._card_meta(spec)[2]
+        spec = "build"
+        tagline = DASH._card_meta("claude")[2]
         self.assertTrue(tagline, "fixture needs a card with a tagline")
         clean = "\n".join(_card(DASH, truth=TRUTHS["clean"], specialist=spec))
         self.assertIn(tagline[:12], clean)
@@ -458,19 +458,21 @@ class RenderTest(unittest.TestCase):
                 self.assertFalse(bare("".join(_card(DASH, truth=truth, pid=str(dead.pid)))))
 
     def test_every_crew_avatar_is_exactly_the_avatar_width(self) -> None:
-        """53 of 73 cards had an emoji in a 13-character art row, so padding by
-        characters left rows 14-15 cells wide."""
         cards = sorted((REPO_ROOT / "shared" / "cards").glob("*.card"))
-        self.assertGreater(len(cards), 10)
-        by_chars = 0
+        self.assertEqual({p.stem for p in cards}, {"chrono", "claude", "codex", "gemini", "grok"})
         for path in cards:
-            name, _motif, _tag, frame = DASH._card_meta(path.stem)
+            frame = DASH._card_meta(path.stem)[3]
+            self.assertEqual(len(frame), 6)
+            self.assertTrue(any(row.strip() for row in frame), path.name)
             for row in frame:
                 self.assertEqual(DASH._dwidth(row), DASH.AVATAR_W, f"{path.stem}: {row!r}")
-            raw = [line for line in path.read_text(encoding="utf-8").splitlines()]
-            by_chars += any(DASH._dwidth(r[:DASH.AVATAR_W].ljust(DASH.AVATAR_W)) != DASH.AVATAR_W
-                            for r in raw)
-        self.assertGreater(by_chars, 0, "control: no card exercises the cell-width fit")
+
+    def test_custom_art_with_a_wide_glyph_stays_inside_the_frame(self) -> None:
+        raw = "   🕒".ljust(DASH.AVATAR_W)
+        self.assertGreater(DASH._dwidth(raw), DASH.AVATAR_W)
+        fitted = DASH._fit_art(raw, DASH.AVATAR_W)
+        self.assertIn("🕒", fitted)
+        self.assertEqual(DASH._dwidth(fitted), DASH.AVATAR_W)
 
 
 class EndToEndTest(unittest.TestCase):
@@ -486,6 +488,10 @@ class EndToEndTest(unittest.TestCase):
         board.mkdir(parents=True)
         (self.vault / "shared" / "registries").mkdir(parents=True)
         shutil.copy(REGISTRY, self.vault / "shared" / "registries" / "profiles.tsv")
+        # The captured stream is from claude-opus-5-5, a model the live table no longer carries
+        # (cut 2026-12-23), so the fixture registry keeps its row.
+        with (self.vault / "shared" / "registries" / "profiles.tsv").open("a", encoding="utf-8") as handle:
+            handle.write("claude.opus55.max\tclaude\tclaude-opus-5-5\tmax\tnone\tprimary\n")
         shutil.copytree(REPO_ROOT / "shared" / "cards", self.vault / "shared" / "cards")
         profile = dcb._profile_row(self.vault, lane="claude", profile_id="claude.opus55.max")  # noqa: SLF001
         digest = dcb._sha256_bytes(  # noqa: SLF001
@@ -502,7 +508,7 @@ class EndToEndTest(unittest.TestCase):
         stream = "".join(
             f"@SPAWN\t{task_id}\tclaude\t{spec}\t{started}\t0\t{self.logs[task_id]}\t{SELECTED}\n"
             f"@SUMMARY\t{task_id} summary\n"
-            for task_id, spec in ((self.FELL_ID, "ui-engineer"), (self.CLEAN_ID, "backend-engineer")))
+            for task_id, spec in ((self.FELL_ID, "light"), (self.CLEAN_ID, "build")))
         result = subprocess.run(
             [sys.executable, str(DASHBOARD), "--stdin"], input=stream, capture_output=True,
             text=True, timeout=60,

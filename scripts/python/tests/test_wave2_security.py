@@ -232,25 +232,19 @@ class Block1SymlinkedInbox(unittest.TestCase):
             (vault / "_state").mkdir()
             dept = vault / "departments" / "coding"
             dept.mkdir(parents=True)
-            for sub in ("active", "outbox", "archive", "specialists"):
+            for sub in ("active", "outbox", "archive"):
                 (dept / sub).mkdir()
-            # the specialist-existence gate reads departments/*/specialists/<name>.md
-            (dept / "specialists" / "code-reviewer.md").write_text(
-                "---\nname: code-reviewer\n---\nstub\n", encoding="utf-8")
             # THE attack: inbox is a symlink to a directory outside the vault
             (dept / "inbox").symlink_to(outside)
 
             task_id = "TASK-2026-07-16-0245-b1probe"
             pkt = root / f"{task_id}.md"
-            # specialist: none (direct-lane) skips the specialist/adapter/safety gauntlet
-            # so the test targets the containment check itself, not incidental validation.
-            # No `mode:` field means `modeless`, which derives a verification contract
-            # like any other mode, so `run_id` is required to reach the containment check.
             pkt.write_text(envelope({
-                "id": task_id, "to_model": "claude", "specialist": "none",
-                "source_namespace": "coding", "compatibility_namespace": "coding",
+                "id": task_id, "to_model": "claude", "specialist": "light",
+                "model_override_reason": "hermetic physical inbox fixture",
+                "source_namespace": "shared", "compatibility_namespace": "coding",
                 "run_id": "wave2-b1-symlinked-inbox",
-                "parallel_safe": "true", "direct_lane_work_allowed": "true",
+                "parallel_safe": "true", "direct_lane_work_allowed": "false",
                 "reviews": "none",
                 "write_scope": "[]",
                 "return_artifact": f"{dept}/outbox/{task_id}-response.md",
@@ -395,14 +389,14 @@ class Block1SymlinkedInbox(unittest.TestCase):
             artifact = f"departments/coding/outbox/{task_id}-response.md"
             pkt = root / f"{task_id}.md"
             pkt.write_text(envelope({
-                "id": task_id, "to_model": "claude", "specialist": "none",
-                "source_namespace": "coding", "compatibility_namespace": "coding",
-                "mode": "project", "run_id": "P1-7-PHYSICAL-INBOX",
+                "id": task_id, "to_model": "claude", "specialist": "light",
+                "model_override_reason": "hermetic physical inbox fixture",
+                "source_namespace": "shared", "compatibility_namespace": "coding",
+                "run_id": "P1-7-PHYSICAL-INBOX",
                 "result_type": "normal", "read_scope": "[]",
-                "parallel_safe": "true", "direct_lane_work_allowed": "true",
+                "parallel_safe": "true", "direct_lane_work_allowed": "false",
                 "mandatory_review": "false", "review_model": "none",
                 "reviews": "none",
-                "model_override_reason": "hermetic physical inbox fixture",
                 "write_scope": f"[{artifact}]", "return_artifact": artifact,
             }, "body"), encoding="utf-8")
             # vault is a plain tempdir, not a git checkout; see the sibling
@@ -464,15 +458,22 @@ class Block1SymlinkedInbox(unittest.TestCase):
         # the ones a real dispatch would use.
         root = Path(tempfile.mkdtemp(prefix="wave2-b1compat-"))
         try:
+            from scripts.python.tests.dispatch_checkout import install_dispatch_assets
+            from scripts.python.tests.ci_host_independence import hermetic_lane_cli_environment
+
+            for name in ("shared", "model-lanes"):
+                shutil.copytree(REPO / name, root / name)
+            install_dispatch_assets(root)
             task_id = "TASK-2026-07-16-0330-compatprobe"
             pkt = root / f"{task_id}.md"
             pkt.write_text(envelope({
-                "id": task_id, "to_model": "claude", "specialist": "none",
-                "source_namespace": "coding",
+                "id": task_id, "to_model": "claude", "specialist": "light",
+                "model_override_reason": "hermetic physical inbox fixture",
+                "source_namespace": "shared",
                 "compatibility_namespace": "../../escaped-compat",
-                "mode": "project", "run_id": "wave2-compat-pin",
+                "run_id": "wave2-compat-pin",
                 "result_type": "normal", "review_triggers": "[]",
-                "parallel_safe": "true", "direct_lane_work_allowed": "true",
+                "parallel_safe": "true", "direct_lane_work_allowed": "false",
                 "reviews": "none",
                 "write_scope": "[]",
                 "return_artifact":
@@ -480,7 +481,7 @@ class Block1SymlinkedInbox(unittest.TestCase):
             }, "body"), encoding="utf-8")
 
             env = {
-                **os.environ,
+                **hermetic_lane_cli_environment(self, ("claude",)),
                 "VAULT_ROOT": str(root),
                 "SKIP_NUDGE": "1",
                 "SQUAD_BASE_BRANCH": "v2",
@@ -509,6 +510,9 @@ class Block1SymlinkedInbox(unittest.TestCase):
                     outside = root / "outside"
                     vault.mkdir()
                     outside.mkdir()
+                    from scripts.python.tests.dispatch_checkout import install_dispatch_assets
+
+                    install_dispatch_assets(vault)
                     if component == "departments":
                         (vault / "departments").symlink_to(outside)
                     elif component == "mailbox":
@@ -522,13 +526,13 @@ class Block1SymlinkedInbox(unittest.TestCase):
                     task_id = f"TASK-2026-07-16-0330-{component}probe"
                     pkt = root / f"{task_id}.md"
                     pkt.write_text(envelope({
-                        "id": task_id, "to_model": "claude", "specialist": "none",
-                        "mode": "project",
+                        "id": task_id, "to_model": "claude", "specialist": "light",
+                        "model_override_reason": "hermetic physical inbox fixture",
                         "run_id": "wave2-static-symlink",
                         "result_type": "normal",
                         "review_triggers": "[]",
-                        "source_namespace": "coding", "compatibility_namespace": "coding",
-                        "parallel_safe": "true", "direct_lane_work_allowed": "true",
+                        "source_namespace": "shared", "compatibility_namespace": "coding",
+                        "parallel_safe": "true", "direct_lane_work_allowed": "false",
                         "reviews": "none",
                         "write_scope": f"[departments/coding/outbox/{task_id}-response.md]",
                         "return_artifact": f"departments/coding/outbox/{task_id}-response.md",
@@ -558,7 +562,7 @@ class Med5NulTaskId(unittest.TestCase):
         with tempfile.NamedTemporaryFile("wb", suffix=".md", delete=False) as fh:
             fh.write(
                 b"---\nid: TASK-2026-07-16-0245-a\x00b\nto_model: claude\n"
-                b"specialist: code-reviewer\nsource_namespace: coding\n"
+                b"specialist: build\nsource_namespace: shared\nrisk: []\n"
                 b"parallel_safe: true\ndirect_lane_work_allowed: true\n---\n\nbody\n"
             )
             path = fh.name

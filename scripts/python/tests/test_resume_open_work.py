@@ -2,7 +2,7 @@
 """Tests for the `## Open work` capsule section (V1.1.3 wave 1, w1b).
 
 `_state/chrono/OPEN-WORK.md` is documented as the single list of everything raised
-and not yet done, and `chrono/CLAUDE.md` instructs Chrono to read it at session
+and not yet done, and Chrono was told to read it at session
 start. The capsule — the one artifact a session is guaranteed to regenerate and
 read — projected seven other sources and not this one: `resume.py` named the path
 exactly once, inside a prose advice string. Owed work was therefore invisible to

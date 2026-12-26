@@ -58,9 +58,12 @@ class PublicPluginCapabilityTests(unittest.TestCase):
             source = published / "model-lanes/specialist-lane-capabilities.v1.json"
             payload = json.loads(source.read_text())
             entry = next(e for e in payload["entries"]
-                         if (e["specialist"], e["lane"]) == ("experimental-attacker", "gpt-codex"))
-            next(r for r in entry["mcps"] if r["id"] == "chrono-dedup").update(
-                availability="available", evidence="installed-or-shared-authored")
+                         if (e["specialist"], e["lane"]) == ("security", "gpt-codex"))
+            entry["mcps"].append({
+                "id": "chrono-dedup", "requirement": "preferred",
+                "availability": "available", "evidence": "installed-or-shared-authored",
+            })
+            entry["mcps"].sort(key=lambda record: record["id"])
             source.write_text(json.dumps(payload, indent=2) + "\n")
             poisoned = source.read_bytes()
             with mock.patch.dict(globals(), ROOT=published, PLUGIN_ROOT=published / "plugins/chrono-dedup"):
@@ -101,11 +104,11 @@ class PublicPluginCapabilityTests(unittest.TestCase):
             policy = json.loads((ROOT / "tools/export/policy/path-policy.json").read_text())
             # A real shipped plugin is the positive control; no component
             # spellings are baked into the checker itself.
-            policy["deny"].append("plugins/chrono-vault/**")
+            policy["deny"].append("plugins/chrono-research-arsenal/**")
             policy_path.write_text(json.dumps(policy))
             issues = self.check.audit(root, self.check.load_policy(policy_path))
             self.assertEqual({i["identifier"] for i in issues},
-                             {"chrono-vault"})
+                             {"chrono-research-arsenal"})
             paths = {i["path"] for i in issues}
             self.assertTrue({"model-lanes/specialist-lane-capabilities.v1.json",
                              "model-lanes/generated-specialist-capabilities.json",

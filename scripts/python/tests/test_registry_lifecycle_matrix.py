@@ -73,7 +73,7 @@ class RegistryLifecycleMatrixTests(unittest.TestCase):
         runtime_map.parent.mkdir(parents=True)
         runtime_map.write_text(
             "specialist\tc2\tc3\tc4\tc5\tc6\tprimary_lane\n"
-            "systems-engineer\tx\tx\tx\tx\tx\tclaude\n",
+            "build\tx\tx\tx\tx\tx\tclaude\n",
             encoding="utf-8",
         )
 
@@ -91,9 +91,6 @@ class RegistryLifecycleMatrixTests(unittest.TestCase):
                 rr,
                 "CHRONO_NOTIFY_RECEIPTS_DIR",
                 self.state / "chrono-notify-receipts",
-            ),
-            mock.patch.object(
-                rr, "LONG_RUNNING_NOTED_DIR", self.state / "long-running-noted"
             ),
             mock.patch.object(rr, "RUNTIME_MAP_PATH", runtime_map),
             mock.patch.object(rr, "RESPONSE_MIN_AGE", timedelta(0)),
@@ -152,7 +149,7 @@ class RegistryLifecycleMatrixTests(unittest.TestCase):
         dispatched = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
         entry: dict[str, object] = {
             "status": "in-flight",
-            "specialist": "systems-engineer",
+            "specialist": "build",
             "to_model": "claude",
             "review_model": "none",
             "mandatory_review": "false",

@@ -142,3 +142,10 @@ apps/
 /media/launch-video/
 /media/x-*/
 /media/x-*.jpg
+
+# Renders belong in the project archive; image size is checked by test_no_tracked_renders.py.
+*.[mM][pP]4
+*.[mM][oO][vV]
+*.[wW][aA][vV]
+*.[mM][pP]3
+*.[mM]4[aA]

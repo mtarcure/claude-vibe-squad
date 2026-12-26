@@ -24,22 +24,21 @@ A repo-only `git grep` is **not** exhaustive. Check all of these:
 | `crontab -l`, systemd units | same class as launchd on other platforms |
 | Operator documentation | a script a human runs on purpose is **live** with zero programmatic callers |
 
-**The launchd surface is the one that bites.** On 2026-08-06 an audit classified
-`bin/squad-monitor.sh` as dead on correct in-repo evidence — its only references
-were two tests. It runs **every 120 seconds** via `com.chrono.squad-monitor`,
-registered in `~/Library/LaunchAgents/`, where no `git grep` reaches. Several repo
-scripts are bound that way. `bin/doctor.sh` now reports the live mapping on every
+**The launchd surface is the one that bites.** A script can look dead on correct
+in-repo evidence, with tests as its only references, and still run **every two
+minutes** from a job registered in `~/Library/LaunchAgents/`, where no `git grep`
+reaches. Repo scripts such as `bin/squad-monitor.sh` are bound that way. `bin/doctor.sh` now reports the live mapping on every
 health run, computed from the main checkout; read that mapping (not any fixed count,
 which drifts) before calling anything dead.
 
 ## Matching, without fooling yourself
 
-Both failure directions are real and both happened in one session:
+Both failure directions are real:
 
-- **Too loose.** A bare basename search reported `capture.py` as having six
-  callers. Every hit was inside `autocapture.py`.
-- **Too strict.** Anchoring with `[^A-Za-z0-9_/-]` then excluded `/`, hiding
-  path-qualified references, so a file with a live caller looked orphaned.
+- **Too loose.** A bare basename search for `capture.py` also reports
+  every hit inside `autocapture.py` as a caller.
+- **Too strict.** Anchoring with `[^A-Za-z0-9_/-]` excludes `/` and hides
+  path-qualified references, so a file with a live caller looks orphaned.
 
 Use `(^|[^A-Za-z0-9_-])<basename>` — allow a path separator before the name,
 forbid word characters.
@@ -62,9 +61,9 @@ A reference is not always a call:
 - Prose documenting a removal necessarily names the thing removed. A regex
   counting "stale terminology" will score those as drift; they are the record of
   the change.
-- A parser may consume a literal string that *looks* like prose. Seven references
-  to `Expected Model Lane Tool Surface` were to a block name still emitted at
-  runtime; renaming them would have broken the parser.
+- A parser may consume a literal string that *looks* like prose. References
+  to `Expected Model Lane Tool Surface` are to a block name still emitted at
+  runtime; renaming them would break the parser.
 
 ## Buckets
 

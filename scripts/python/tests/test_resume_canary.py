@@ -43,13 +43,13 @@ OMITTED = re.compile(r"\(\+(\d+) more live")
 # rather than derived from the loader — a canary that computes its expectation with the
 # code under test can only prove the code agrees with itself.
 LIVE_FIXTURE = {
-    "TASK-2026-08-05-0001-alpha": {"status": "in-flight", "specialist": "planner"},
-    "TASK-2026-08-05-0002-bravo": {"status": "review-required", "specialist": "skeptic"},
-    "TASK-2026-08-05-0003-charlie": {"status": "queued", "specialist": "triage"},
-    "TASK-2026-08-05-0004-delta": {"status": "complete", "specialist": "planner"},
-    "TASK-2026-08-05-0005-echo": {"status": "closed", "specialist": "planner"},
-    "TASK-2026-08-05-0006-foxtrot": {"status": "blocked", "specialist": "planner"},
-    "TASK-2026-08-05-0007-golf": {"status": "superseded", "specialist": "planner"},
+    "TASK-2026-08-05-0001-alpha": {"status": "in-flight", "specialist": "light"},
+    "TASK-2026-08-05-0002-bravo": {"status": "review-required", "specialist": "security"},
+    "TASK-2026-08-05-0003-charlie": {"status": "queued", "specialist": "media"},
+    "TASK-2026-08-05-0004-delta": {"status": "complete", "specialist": "light"},
+    "TASK-2026-08-05-0005-echo": {"status": "closed", "specialist": "light"},
+    "TASK-2026-08-05-0006-foxtrot": {"status": "blocked", "specialist": "light"},
+    "TASK-2026-08-05-0007-golf": {"status": "superseded", "specialist": "light"},
 }
 EXPECTED_LIVE = {
     "TASK-2026-08-05-0001-alpha",
@@ -81,7 +81,7 @@ class TestResumeCanary(unittest.TestCase):
             )
             # the open task now comes from the registry the board actually feeds
             (base / "active-tasks.json").write_text(
-                json.dumps({"TASK-9": {"status": "in-flight", "specialist": "planner"}})
+                json.dumps({"TASK-9": {"status": "in-flight", "specialist": "light"}})
             )
 
             # confirm a decision, then supersede it (mirrors this very session)
@@ -361,7 +361,7 @@ class CapsuleFreshnessCanary(unittest.TestCase):
         """
         task_id = "TASK-2026-09-18-0839-fdc1b3f0"
         self.write_registry(
-            {task_id: {"status": "needs_human", "specialist": "research", "to_model": "gpt-codex"}}
+            {task_id: {"status": "needs_human", "specialist": "light", "to_model": "gpt-codex"}}
         )
         self.write_response(
             "coding",
@@ -380,7 +380,7 @@ class CapsuleFreshnessCanary(unittest.TestCase):
         line = self.attention_line(task_id)
         self.assertTrue(
             line.startswith(
-                '- NEEDS HUMAN: operator decision (research/gpt-codex) untrusted: "'
+                '- NEEDS HUMAN: operator decision (light/gpt-codex) untrusted: "'
             )
         )
         self.assertIn("A usable market study is complete; see TASK-2026-01-01-0000-decoy for", line)
@@ -392,13 +392,13 @@ class CapsuleFreshnessCanary(unittest.TestCase):
 
     def test_needs_human_line_without_a_decision_heading_has_no_flag(self):
         task_id = "TASK-2026-09-18-0926-f2e090f9"
-        self.write_registry({task_id: {"status": "needs_human", "specialist": "research"}})
+        self.write_registry({task_id: {"status": "needs_human", "specialist": "light"}})
         self.write_response(
             "research", task_id, "---\nid: x\n---\nArc has launchpads. **Operator decision required:** inline only.\n"
         )
         resume.write_capsule("sess-1")
         line = self.attention_line(task_id)
-        self.assertIn('(research/?) untrusted: "Arc has launchpads.', line)
+        self.assertIn('(light/?) untrusted: "Arc has launchpads.', line)
         self.assertNotIn(resume.DECISION_SECTION_NOTE, line)
 
     def test_needs_human_line_falls_back_when_the_response_is_unusable(self):
@@ -412,7 +412,7 @@ class CapsuleFreshnessCanary(unittest.TestCase):
             "TASK-2026-09-11-1438-huge": "---\nid: x\n---\nbig\n" + "y" * (resume.NEEDS_HUMAN_RESPONSE_MAX_BYTES + 1),
         }
         self.write_registry(
-            {tid: {"status": "needs_human", "specialist": "devops-engineer"} for tid in cases}
+            {tid: {"status": "needs_human", "specialist": "build"} for tid in cases}
         )
         for tid, body in cases.items():
             if body is not None:
@@ -612,7 +612,7 @@ class CapsuleFreshnessCanary(unittest.TestCase):
             {
                 "TASK-2026-10-20-0001-live": {
                     "status": "in-flight",
-                    "specialist": "planner",
+                    "specialist": "light",
                 },
                 "TASK-2026-10-20-0002-owed": {"status": "needs_rework"},
             }

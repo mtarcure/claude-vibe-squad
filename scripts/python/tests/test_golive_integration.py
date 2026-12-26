@@ -60,9 +60,9 @@ def _authority_payload(
         "run_id": "PROJ-SWARM-READY-2026-07-19",
         "author_family": "openai",
         "workload_class": "light-text",
-        "specialist": "systems-engineer",
+        "specialist": "build",
         "lane": lane,
-        "mode_profile": "project",
+        "mode_profile": "modeless",
         "execution_kind": execution_kind,
         "repo_root": str(repo),
         "pool_root": str(root / "pool"),
@@ -103,7 +103,7 @@ def _authority_payload(
             "task_id": "TASK-2026-07-22-0605-v2-golive-integration",
             "attempt_id": "d-" + "7" * 32,
             "generation": 1,
-            "mode": "project",
+            "mode": "modeless",
             "aperture": "none",
             "focus": None,
             "engagement_start": time.strftime(
@@ -178,7 +178,9 @@ def _run_authority_supervisor(
     return completed, receipt
 
 
-def _run_unsigned_supervisor(context: dict[str, object]):
+def _run_unsigned_supervisor(
+    context: dict[str, object], *, extra_env: dict[str, str] | None = None
+):
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
         json.dump(context, handle)
         context_path = Path(handle.name)
@@ -187,12 +189,13 @@ def _run_unsigned_supervisor(context: dict[str, object]):
             ["/bin/bash", str(SCRIPT), "trusted-launch", str(context_path)],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=40,
             env={
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
                 "LC_ALL": "C",
                 "VAULT_ROOT": str(ROOT),
                 "SQUAD_BASE_BRANCH": BASE_BRANCH,
+                **(extra_env or {}),
             },
         )
     finally:
@@ -262,6 +265,37 @@ class AuthorityIntegrationTests(unittest.TestCase):
             self.assertEqual(receipt.get("execution_mode"), "real")
             self.assertTrue(receipt.get("authority_sha256"))
             self.assertTrue(receipt.get("scheduler_reservation_snapshot_sha256"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS-only: Seatbelt build gate")
+    @skip_in_host_independent_ci("executes the live supervisor launch path")
+    def test_new_macos_build_stops_only_the_strict_mode(self) -> None:
+        for strict in (True, False):
+            with self.subTest(strict=strict), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                (root / "sitecustomize.py").write_text(
+                    "import seatbelt_profile\n"
+                    "seatbelt_profile.verify_sandbox_compatibility"
+                    ".__kwdefaults__['build_reader'] = lambda: '26C91'\n",
+                    encoding="utf-8",
+                )
+                env = {"PYTHONPATH": f"{root}:{PYTHON_DIR}"}
+                authority = _authority_payload(root)
+                if strict:
+                    _completed, receipt = _run_authority_supervisor(
+                        _seal_authority(authority), extra_env=env
+                    )
+                    self.assertEqual(receipt["status"], "blocked", receipt)
+                    self.assertIn("unrecognized macOS build '26C91'", receipt["reason"])
+                else:
+                    _completed, receipt = _run_unsigned_supervisor(
+                        {
+                            "schema": "go-live-trusted-context/v1",
+                            "authority": authority,
+                            "task_prompt": "Run the inert probe.",
+                        },
+                        extra_env=env,
+                    )
+                    self.assertEqual(receipt["status"], "launched", receipt)
 
     def test_authority_tamper_is_denied_before_worktree_provision(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

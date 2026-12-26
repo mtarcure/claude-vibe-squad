@@ -9,9 +9,11 @@ rather than rewriting history. Only an explicit operator statement is `confirmed
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,11 +109,72 @@ def record(statement, status, source_turn_ids, scope=None, supersedes=None, *, h
         "supersedes": supersedes or [],
         "timestamp": ts,
     }
+    _append(event)
+    return did
+
+
+def _append(event: dict) -> None:
     with open(DECISIONS_FILE, "a") as fh:
         fh.write(json.dumps(event) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
-    return did
+
+
+def current(ids) -> dict[str, dict]:
+    """The current decisions with these ids; ValueError names one that is not current."""
+    active = {event["decision_id"]: event for event in active_decisions()}
+    for decision_id in ids:
+        if decision_id not in active:
+            raise ValueError(
+                f"{decision_id} is not a current decision in decisions.jsonl "
+                "(unknown, or something already replaced it)"
+            )
+    return {decision_id: active[decision_id] for decision_id in ids}
+
+
+def mark_replaced(new_id: str, old_ids: list[str]) -> None:
+    """Say afterwards that a saved decision replaces older ones.
+
+    The newer decision is written down once more under its own id, now naming them;
+    the last line of an id counts, so nothing in the journal is rewritten.
+    """
+    if new_id in old_ids:
+        raise ValueError(f"{new_id} cannot replace itself")
+    event = current([new_id, *old_ids])[new_id]
+    _append({**event, "supersedes": [*event["supersedes"], *old_ids]})
+
+
+# Share of the score a text has against itself. Measured on 2026-12-24 with the 20 real
+# replacements in the journal: finds 14 of them and shows about one line per new decision.
+SIMILAR_FROM = 0.3
+
+
+def similar_current(decision_id: str, limit: int = 3) -> list[dict[str, str]]:
+    """Current decisions that read like this one, closest first: it may replace one of them."""
+    from memory_search import query_terms
+
+    active = active_decisions()
+    new = next(event for event in active if event["decision_id"] == decision_id)
+    words = " OR ".join(f'"{term}"' for term in query_terms(new["statement"]))
+    if not words:
+        return []
+    with contextlib.closing(sqlite3.connect(":memory:")) as table:
+        table.execute("create virtual table t using fts5(statement, n unindexed, tokenize='porter unicode61')")
+        table.executemany(
+            "insert into t values (?, ?)", ((event["statement"], n) for n, event in enumerate(active)))
+        scores = {active[n]["decision_id"]: (-score, active[n]) for n, score in table.execute(
+            "select n, bm25(t) from t where t match ?", (words,))}
+    own, _ = scores.pop(decision_id)
+    ranked = sorted(
+        ((score / own * (1.5 if set(event["scope"]) & set(new["scope"]) else 1), event)
+         for score, event in scores.values()),
+        key=lambda pair: -pair[0],
+    )
+    return [
+        {"decision_id": event["decision_id"], "date": str(event.get("timestamp", ""))[:10],
+         "statement": " ".join(event["statement"].split())[:200]}
+        for strength, event in ranked[:limit] if strength >= SIMILAR_FROM
+    ]
 
 
 def active_decisions() -> DecisionFold:

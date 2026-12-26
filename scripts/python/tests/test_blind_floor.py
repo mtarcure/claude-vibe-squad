@@ -1,7 +1,7 @@
 """Blindness must survive forgetfulness.
 
 After the dispatch default flipped from `cold` to `default` on 2026-08-17
-(memory-loop spec §4), a bounty rediscovery packet that simply omits an
+(memory-loop spec §4), a security rediscovery packet that simply omits an
 aperture would otherwise be silently contaminated: until that flip, an
 omitted field *was* the protection, by accident.
 
@@ -41,8 +41,8 @@ from dispatch_context_builder import enforce_blind_floor  # noqa: E402
 # `discover` would then run that whole 40-test suite a second time.
 import test_dispatch_context_builder as tdcb  # noqa: E402
 
-DISCOVERY_ROLE = "scout"
-VERIFY_ROLE = "impact-validator"
+DISCOVERY_ROLE = "security"
+VERIFY_ROLE = "light"
 RUNTIME_MAP = ROOT / "shared" / "specialist-runtime-map.tsv"
 
 
@@ -63,7 +63,7 @@ def _brief_repo(briefs: dict[str, str]) -> Path:
     """A repo holding nothing but specialist briefs -- all the floor reads."""
 
     root = Path(tempfile.mkdtemp())
-    directory = root / "departments" / "security" / "specialists"
+    directory = root / "shared" / "specialists"
     directory.mkdir(parents=True)
     for name, text in briefs.items():
         (directory / f"{name}.md").write_text(text, encoding="utf-8")
@@ -71,6 +71,9 @@ def _brief_repo(briefs: dict[str, str]) -> Path:
 
 
 class BlindFloorTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, {"VAULT_ROOT": str(ROOT)}))
+
     def test_discovery_role_on_blind_target_is_forced_cold(self):
         root = _vault_with_blind("acme")
         self.assertEqual(
@@ -98,7 +101,7 @@ class BlindFloorTests(unittest.TestCase):
     def test_a_packet_that_declares_no_target_cannot_be_floored(self):
         # Documented residual: the floor is target-scoped, so it has nothing
         # to key on without one. It stays open rather than flooring every
-        # discovery dispatch anywhere, which would make `scout` permanently
+        # discovery dispatch anywhere, which would make `security` permanently
         # memory-blind on every unrelated engagement.
         root = _vault_with_blind("acme")
         self.assertEqual(
@@ -164,7 +167,7 @@ class FlooredRoleVocabularyTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         rows = RUNTIME_MAP.read_text(encoding="utf-8").splitlines()
         cls.specialists = {line.split("\t", 1)[0] for line in rows[1:] if line.strip()}
-        cls.floored = dcb.blind_discovery_roles()
+        cls.floored = dcb.blind_discovery_roles(ROOT)
 
     def test_every_floored_role_is_a_real_specialist(self):
         self.assertTrue(
@@ -173,23 +176,21 @@ class FlooredRoleVocabularyTests(unittest.TestCase):
         )
 
     def test_later_stage_roles_are_real_and_deliberately_unfloored(self):
-        # Absent by design (spec §5): a skeptic, impact-validator, or
-        # technical-writer cannot do its job blind. Chrono opens their
-        # aperture deliberately, with a reason recorded in the packet.
-        later_stage = {"skeptic", "impact-validator", "technical-writer"}
+        # Other work on the same target may deliberately use prior context.
+        later_stage = {"build", "light", "media"}
         self.assertTrue(later_stage <= self.specialists)
         self.assertEqual(later_stage & self.floored, set())
 
     def test_the_shipped_briefs_actually_declare_a_floor(self):
         # A derivation that silently returned nothing would leave every
         # assertion above trivially true while the floor never fired.
-        self.assertTrue(self.floored)
+        self.assertEqual(self.floored, {"security"})
 
     def test_every_shipped_brief_parses(self):
         # An unparseable brief fails closed, which is safe but silent: the
         # role loses its memory and nothing says why. The pre-commit
         # validator is the loud half of this; this is the pin.
-        declarations = dcb.blind_discovery_declarations()
+        declarations = dcb.blind_discovery_declarations(ROOT)
         briefs = {
             path.stem
             for pattern in dcb._SPECIALIST_BRIEF_GLOBS
@@ -209,7 +210,7 @@ class BriefDerivedFloorTests(unittest.TestCase):
     and unmarking one unfloors it.
 
     Every failure direction is deliberately asymmetric. A brief that cannot
-    be read floors its role, because a contaminated rediscovery scout
+    be read floors its role, because contaminated discovery work
     destroys the work it was dispatched to do, while a needlessly blinded
     role merely does that work with less context.
     """
@@ -240,20 +241,20 @@ class BriefDerivedFloorTests(unittest.TestCase):
         )
         self.assertEqual(self._floor("ordinary-role", repo), "default")
 
-    def test_unmarking_the_shipped_scout_brief_unfloors_it(self):
+    def test_unmarking_the_shipped_security_brief_unfloors_it(self):
         # The other half of the property, and the one that proves the runtime
         # is genuinely reading the markdown rather than a hidden fallback:
         # take the real brief, delete the one line, and the floor lifts.
-        shipped = ROOT / "departments" / "security" / "specialists" / "scout.md"
+        shipped = ROOT / "shared" / "specialists" / "security.md"
         original = shipped.read_text(encoding="utf-8")
         self.assertIn("blind_discovery: true\n", original)
         repo = _brief_repo(
-            {"scout": original.replace("blind_discovery: true\n", "", 1)}
+            {"security": original.replace("blind_discovery: true\n", "", 1)}
         )
-        self.assertEqual(self._floor("scout", repo), "default")
+        self.assertEqual(self._floor("security", repo), "default")
         # ...and the untouched brief still floors, so the difference is the
         # marker and not the copying.
-        self.assertEqual(self._floor("scout", _brief_repo({"scout": original})), "cold")
+        self.assertEqual(self._floor("security", _brief_repo({"security": original})), "cold")
 
     def test_a_role_with_no_brief_at_all_is_floored(self):
         repo = _brief_repo({"someone-else": _brief(specialist="someone-else")})
@@ -263,16 +264,16 @@ class BriefDerivedFloorTests(unittest.TestCase):
         # The failure that would otherwise be worst: no briefs found, so no
         # role is "known blind", so every rediscovery lane reads freely.
         empty = Path(tempfile.mkdtemp())
-        for role in ("scout", "impact-validator", "anything-at-all"):
+        for role in ("security", "light", "anything-at-all"):
             with self.subTest(role=role):
                 self.assertEqual(self._floor(role, empty), "cold")
 
     def test_an_unreadable_brief_is_floored_not_permitted(self):
         # A directory where a file belongs: `read_text` raises, and the
         # naive implementation of this feature treats the raise as "no
-        # declaration found" and lets the scout read everything.
+        # declaration found" and lets a security worker read everything.
         repo = _brief_repo({})
-        (repo / "departments" / "security" / "specialists" / "broken.md").mkdir()
+        (repo / "shared" / "specialists" / "broken.md").mkdir()
         self.assertEqual(self._floor("broken", repo), "cold")
 
     def test_malformed_frontmatter_is_floored_not_permitted(self):
@@ -369,7 +370,7 @@ class BlindFloorAdmissionTests(unittest.TestCase):
         vault = _vault_with_blind("acme")
         with (
             mock.patch.dict(dcb.LANE_CLI_PATHS, {"codex": Path("/bin/sh")}, clear=True),
-            mock.patch.dict(os.environ, {"CHRONO_VAULT_ROOT": str(vault)}),
+            mock.patch.dict(os.environ, {"CHRONO_VAULT_ROOT": str(vault), "VAULT_ROOT": str(ROOT)}),
         ):
             return dcb.build_context(
                 root,
@@ -380,15 +381,23 @@ class BlindFloorAdmissionTests(unittest.TestCase):
                 nonce="8" * 64,
             )
 
-    def test_omitted_aperture_on_a_blind_target_is_floored_in_the_envelope(self):
+    def test_omitted_aperture_is_none_which_is_already_blinder_than_the_floor(self):
+        # 2026-12-23: an omitted aperture is `none`. The floor leaves `none` alone
+        # because it already denies more than `cold` does.
         context = self._context(
             aperture=None, target="acme", specialist=DISCOVERY_ROLE
+        )
+        self.assertEqual(context["authority"]["memory_context"]["aperture"], "none")
+
+    def test_explicit_default_on_a_blind_target_is_floored_in_the_envelope(self):
+        context = self._context(
+            aperture="default", target="acme", specialist=DISCOVERY_ROLE
         )
         self.assertEqual(context["authority"]["memory_context"]["aperture"], "cold")
 
     def test_the_launch_prompt_forbids_recall_for_a_floored_dispatch(self):
         context = self._context(
-            aperture=None, target="acme", specialist=DISCOVERY_ROLE
+            aperture="default", target="acme", specialist=DISCOVERY_ROLE
         )
         self.assertIn("Do not call recall or get_note", context["task_prompt"])
         self.assertNotIn("Recall prior context ONCE", context["task_prompt"])
@@ -401,14 +410,14 @@ class BlindFloorAdmissionTests(unittest.TestCase):
 
     def test_a_later_stage_role_on_the_same_blind_target_keeps_its_memory(self):
         context = self._context(
-            aperture=None, target="acme", specialist=VERIFY_ROLE
+            aperture="default", target="acme", specialist=VERIFY_ROLE
         )
         self.assertEqual(context["authority"]["memory_context"]["aperture"], "default")
         self.assertIn("Recall prior context ONCE", context["task_prompt"])
 
     def test_a_discovery_role_on_an_unblinded_target_keeps_its_memory(self):
         context = self._context(
-            aperture=None, target="not-under-blind-work", specialist=DISCOVERY_ROLE
+            aperture="default", target="not-under-blind-work", specialist=DISCOVERY_ROLE
         )
         self.assertEqual(context["authority"]["memory_context"]["aperture"], "default")
 
@@ -436,15 +445,14 @@ class BlindFloorAdmissionTests(unittest.TestCase):
         refuses engagement targets and dated campaign paths by shape.
         """
         for live in (
-            "examplechain/example-gateway-contracts"
-            "@80f7a208bcd484601a86d55e5a3891727e7f0ef9",
-            "shared/specialists/ (8 files)",
-            "contracts/example-gateway @ 5a23518e934cae186c3929f5e5bb736e7e11b574",
-            "workspace/example/repo @ 5a23518e934cae186c",
+            "examplechain/example-gateway-contracts@" + "0000aaaa" * 5,
+            "shared/specialists/ (4 files)",
+            "contracts/example-gateway @ " + "1111bbbb" * 5,
+            "workspace/example/repo @ 1111bbbb1111bbbb11",
         ):
             with self.subTest(target=live):
                 context = self._context(
-                    aperture=None, target=live, specialist=DISCOVERY_ROLE
+                    aperture="default", target=live, specialist=DISCOVERY_ROLE
                 )
                 self.assertEqual(
                     context["authority"]["memory_context"]["aperture"], "default"
@@ -460,13 +468,13 @@ class BlindFloorAdmissionTests(unittest.TestCase):
         for shaped in (
             "acme",
             "Acme",
-            "acme @ 0648551",
+            "acme @ 2222ccc",
             "acme / example-chain-node @ 1111bbbb",
             "examplechain/acme@0000aaaa",
         ):
             with self.subTest(target=shaped):
                 context = self._context(
-                    aperture=None, target=shaped, specialist=DISCOVERY_ROLE
+                    aperture="default", target=shaped, specialist=DISCOVERY_ROLE
                 )
                 self.assertEqual(
                     context["authority"]["memory_context"]["aperture"], "cold"

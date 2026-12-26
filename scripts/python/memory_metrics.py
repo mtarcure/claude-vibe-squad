@@ -13,6 +13,7 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -157,43 +158,43 @@ def promotion_events(repo_root: Path | None = None, days: int = 30) -> int:
 
 
 def autocapture_write_failures(repo_root: Path | None = None, days: int = 7) -> int:
-    """Captures that produced NO semantic note in the window.
+    """Write-path failure events in the window, including mechanical fallbacks.
 
-    The write path now depends on a live model lane: `autocapture.distill()`
-    shells out to the agy-backed `gemini` lane, and a `DistillationFailed` means the raw
-    capture is spooled to the episodic tier but no note is written. Memory
-    stops growing, and none of spec §11's four measurements moves --
-    `reachability` and `utilisation_breadth` describe the notes that exist,
-    not the ones that were never written.
-
-    This repo's recorded history with lane-CLI auth fragility is exactly why
-    that matters: "gemini is unauthenticated for three weeks and memory
-    quietly stops growing" is the 2026-07-25 failure shape, reintroduced by
-    the fix for it. A shorter default window than the promotion metric's,
-    because a broken lane is a now-problem, not a trend.
-
-    An absent log is 0: nothing has failed, or nothing has run.
+    `vault_unavailable` means no note was written. `distillation_failed:` and
+    `spool_graduation_failed:` flag a distiller outage with a mechanical-note
+    fallback. Count every logged event (including replays), not distinct notes,
+    so the fallback never hides an outage. An absent log is 0: nothing has
+    failed, or nothing has run.
     """
+    return sum(autocapture_failure_reasons(repo_root, days).values())
+
+
+def autocapture_failure_reasons(
+    repo_root: Path | None = None, days: int = 7
+) -> dict[str, int]:
+    """Failure-event counts by recorded reason, in the same window as the total."""
     path = Path(repo_root or REPO_ROOT) / "_state" / "autocapture-failures.jsonl"
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, UnicodeError):
-        return 0
+        return {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
-    count = 0
+    counts: Counter[str] = Counter()
     for line in text.splitlines():
         if not line.strip():
             continue
         try:
             row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
             stamped = datetime.strptime(
                 str(row["at"]), "%Y-%m-%dT%H:%M:%SZ"
             ).replace(tzinfo=timezone.utc)
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
             continue
         if stamped >= cutoff:
-            count += 1
-    return count
+            counts[str(row.get("reason", "unknown"))] += 1
+    return dict(counts)
 
 
 def promotion_throughput(root: Path, days: int = 30) -> int:

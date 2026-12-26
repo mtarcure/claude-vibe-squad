@@ -42,6 +42,24 @@ QUEUE_HEADING = "## Pending completions (specialist returns awaiting a decision)
 ARCHIVED_DEBT_HEADING = "## Archived with unfinished business"
 OPEN_WORK_HEADING = "## Open work (raised and not yet done)"
 OPEN_WORK_REL = workboard_state.WORKBOARD_REL
+RECENT_PRODUCT_HEADING = "## Recent product decisions (newest first)"
+FINISHED_HEADING = "## Finished lately (do not propose these again)"
+# The product decisions are the owner's own words with a date; only the newest
+# few bear on what a fresh session does next. The rest stay in the journal.
+RECENT_PRODUCT_DECISIONS = 15
+PRODUCT_DECISION_CLIP = 150
+FINISHED_DAYS = 3
+MAX_FINISHED = 10
+FINISHED_CLIP = 100
+# `--stdout` feeds the SessionStart(compact) hook. Claude Code caps hook
+# context at 10,000 characters (code.claude.com/docs/en/hooks.md), so that
+# render uses a smaller bound than the on-disk capsule: 2400 tokens ~ 9,600 chars.
+HOOK_MAX_TOKENS = 2400
+DAILY_CHECK_HEADING = "## From the nightly check"
+DAILY_CHECK_REL = Path("_state/daily-check.txt")  # written by scripts/python/daily_check.py
+DAILY_CHECK_MAX_AGE = timedelta(hours=36)
+MAX_BROKEN = 5
+BROKEN_CLIP = 150
 
 # Pending completion rows are parked work, but their raw lifecycle statuses do
 # not all name the same action. Keep the four operator-facing causes stable.
@@ -77,8 +95,8 @@ HANDLED_PENDING_STATUSES = frozenset(
 ACTIVE_DECISION_MAX_AGE_DAYS = 30
 
 # Loud markers. A read that failed must never render as a read that found
-# nothing owed -- root CLAUDE.md § Session Resume: "nothing owed is ever
-# silently absent". Each of these is the failure's own line in the capsule.
+# nothing owed: Chrono would take the gap for "all clear". Each of these is the
+# failure's own line in the capsule.
 ARCHIVED_DEBT_SCAN_FAILED = "- archived-charter debt scan failed"
 QUEUE_UNREADABLE_LINE = (
     "- pending completion count unavailable (_state/chrono-queue.md exists but "
@@ -187,6 +205,110 @@ def _open_work_lines(items, show_detail):
     return workboard_state.render_resume_rows(items, show_detail)
 
 
+def recent_product_decisions(decisions, limit=RECENT_PRODUCT_DECISIONS):
+    """Newest ``limit`` product decisions the owner has stated, newest first.
+
+    ``proposed`` rows are not the owner's word yet, so they are left out. A
+    missing or unparseable stamp sorts as oldest.
+    """
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    owned = [
+        d
+        for d in decisions
+        if decision_home(d) == "product" and d.get("status") in ("confirmed", "active")
+    ]
+    owned.sort(
+        key=lambda d: _parse_decision_timestamp(d.get("timestamp")) or oldest,
+        reverse=True,
+    )
+    return owned[:limit]
+
+
+def _product_decision_line(decision) -> str:
+    stamp = str(decision.get("timestamp") or "")[:10] or "undated"
+    statement = clip(str(decision["statement"]), PRODUCT_DECISION_CLIP)
+    return f"- {stamp} {statement} [{decision['decision_id']}]"
+
+
+def finished_lately(path=None, now=None, days=FINISHED_DAYS, limit=MAX_FINISHED):
+    """Work-list items completed in the last ``days`` days, newest first.
+
+    Returns (date, alias, summary) rows. ``complete`` and ``archive`` events
+    carry only the item's identity, so the summary comes from the item's own
+    earlier events.
+    """
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    dest = Path(path) if path else CAPSULE_PATH.parent / OPEN_WORK_REL.name
+    # The weekly compaction moves finished items into OPEN-WORK-archive-<date>.md
+    # beside the ledger. An archive dated before the window cannot hold a
+    # completion inside it, so only newer ones are read, oldest first.
+    earliest = cutoff.date().isoformat()
+    archives = sorted(
+        archive
+        for archive in dest.parent.glob(f"{dest.stem}-archive-*{dest.suffix}")
+        if archive.stem[len(dest.stem) + len("-archive-"):] >= earliest
+    )
+    records = [
+        record
+        for source in (*archives, dest)
+        for record in workboard_state.parse_workboard(source).records
+    ]
+    names = {}
+    done = {}
+    for record in records:
+        if not isinstance(record, workboard_state.WorkEvent):
+            continue
+        key = record.fields.get("work_id") or record.fields.get("item_id")
+        if key is None:
+            continue
+        if record.kind in ("complete", "archive"):
+            stamp = _parse_decision_timestamp(record.at)
+            if stamp is not None and stamp >= cutoff:
+                done[key] = (record.at, stamp)
+            continue
+        alias, summary = names.get(key, (None, None))
+        names[key] = (
+            record.fields.get("alias") or record.fields.get("item_id") or alias,
+            record.fields.get("summary") or summary,
+        )
+    rows = []
+    for key, (at, stamp) in sorted(done.items(), key=lambda kv: kv[1][1], reverse=True):
+        alias, summary = names.get(key, (None, None))
+        rows.append((at[:10], alias or key, summary or "(no summary)"))
+    return rows[:limit]
+
+
+def _finished_line(row) -> str:
+    day, alias, summary = row
+    return f"- {day} {alias}: {clip(summary, FINISHED_CLIP)} [OPEN-WORK-{alias}]"
+
+
+def _daily_check_lines(now) -> list[str]:
+    """What the nightly check found, or that it did not run; [] when all is well."""
+    path = CAPSULE_PATH.parent.parent / DAILY_CHECK_REL.name
+    try:
+        checked_at, *problems = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return ["The nightly check has not run yet."]
+    except (OSError, ValueError):  # unreadable, not text, or empty
+        checked_at, problems = "", []
+    when = _parse_decision_timestamp(checked_at)
+    if when is None:
+        return [f"The nightly check's list {DAILY_CHECK_REL} could not be read."]
+    if now - when > DAILY_CHECK_MAX_AGE:
+        return [f"The nightly check has not run since {checked_at}."]
+    if not problems:
+        return []
+    # The list is made once, early in the night, so say when: something fixed since is
+    # still in it, and a job that failed the night before may have run again after it.
+    lines = [f"{DAILY_CHECK_HEADING} ({checked_at})",
+             *(f"- {clip(p, BROKEN_CLIP)}" for p in problems[:MAX_BROKEN])]
+    if len(problems) > MAX_BROKEN:
+        lines.append(f"- (+{len(problems) - MAX_BROKEN} more in {DAILY_CHECK_REL})")
+    return lines
+
+
 def _status_token(status) -> str:
     """Normalize one typed lifecycle status to the capsule's cause spelling."""
     if not isinstance(status, str):
@@ -252,7 +374,7 @@ def pending_completion_groups(pending):
 def pending_completions(path=None):
     """Group `_state/chrono-queue.md` lines by `(namespace, status)`, counted.
 
-    chrono/CLAUDE.md step 7 tells Chrono to read this file directly, but nothing
+    Chrono was once told to read this file directly, but nothing
     ever did — 3,722 lines, zero handled (`shared/protocol.md:339`: "with no
     later reader it is durable storage, not a notification"). The capsule is the
     only path Chrono actually reads at session start, so this makes the queue
@@ -307,8 +429,9 @@ def pending_completions(path=None):
         if len(fields) < 3:
             continue
         status = fields[1].strip()
-        if _status_token(status) in HANDLED_PENDING_STATUSES:
-            # Already settled by the board; not owed work. See the docstring.
+        if _status_token(status) in HANDLED_PENDING_STATUSES or status.startswith("long-running:"):
+            # Settled by the board, or an old note about a job that was still running
+            # (written until 2026-12-24): neither is a result somebody waits for.
             continue
         namespace = fields[2].strip().split("/", 1)[0]
         key = (namespace, status)
@@ -549,7 +672,9 @@ def partition_decisions_by_age(decisions, now):
 def _render(view, max_tokens=3000, now=None):
     """Build a token-bounded capsule from an already-classified registry view.
 
-    Under pressure the archived-debt and open-work blocks collapse to one-line
+    Under pressure the recent product decisions go first, oldest first, then the
+    finished list; the lines from the nightly check are never dropped. After that
+    the archived-debt and open-work blocks collapse to one-line
     declared omissions, then live task lines are trimmed, then the
     pending-completions section collapses to a
     one-line declared omission, then deferred lines are trimmed, and only then
@@ -596,6 +721,13 @@ def _render(view, max_tokens=3000, now=None):
         harness_decs, now
     )
     product_count = sum(decision_home(d) == "product" for d in decs)
+    recent_product = recent_product_decisions(decs)
+    try:
+        finished = finished_lately(now=now)
+        finished_failed = False
+    except Exception:  # noqa: BLE001 — a failed read must not look like "nothing finished"
+        finished, finished_failed = [], True
+    daily_check_lines = _daily_check_lines(now)
     diagnostics = getattr(decs, "diagnostics", ())
     diagnostic_lines = []
     normalizations = {}
@@ -660,8 +792,13 @@ def _render(view, max_tokens=3000, now=None):
         show_debt,
         show_open_work,
         thread_mode,
+        show_recent=True,
+        shown_product=len(recent_product),
     ):
-        lines = ["# Chrono resume capsule", "", "## Active decisions"]
+        lines = ["# Chrono resume capsule", ""]
+        if daily_check_lines:
+            lines += [*daily_check_lines, ""]
+        lines += ["## Active decisions"]
         if recent_harness_decs:
             lines += [
                 f"- {d['statement']} [{d['decision_id']}]"
@@ -681,6 +818,38 @@ def _render(view, max_tokens=3000, now=None):
             lines += [
                 f"- {product_count} active product decision(s) excluded from the harness list; "
                 "see _state/chrono/decisions.jsonl (product home)."
+            ]
+        if show_recent:
+            lines += ["", RECENT_PRODUCT_HEADING]
+            lines += [
+                _product_decision_line(d) for d in recent_product[:shown_product]
+            ]
+            dropped_product = len(recent_product) - shown_product
+            if dropped_product:
+                lines += [
+                    f"- (+{dropped_product} older, omitted for the token bound — read "
+                    "_state/chrono/decisions.jsonl)"
+                ]
+            elif not recent_product:
+                lines += ["- (none)"]
+            lines += ["", FINISHED_HEADING]
+            if finished_failed:
+                lines += [
+                    "- finished list unavailable (_state/chrono/OPEN-WORK.md could not "
+                    "be read — do not assume nothing was finished)"
+                ]
+            else:
+                lines += [_finished_line(r) for r in finished] or [
+                    f"- (none in the last {FINISHED_DAYS} days)"
+                ]
+        elif recent_product or finished or finished_failed:
+            # Collapsed under the token bound: one declared line, no headings,
+            # and nothing at all when there is nothing to hide.
+            lines += [
+                f"- (+{len(recent_product)} recent product decision(s), "
+                f"+{len(finished)} finished item(s) omitted for the token bound"
+                + (", finished list unreadable" if finished_failed else "")
+                + " — read _state/chrono/decisions.jsonl and _state/chrono/OPEN-WORK.md)"
             ]
         if diagnostic_lines:
             lines += ["", "## Decision diagnostics", *diagnostic_lines]
@@ -780,6 +949,8 @@ def _render(view, max_tokens=3000, now=None):
     show_pending = True
     show_debt = True
     show_open_work = True
+    show_recent = True
+    shown_product = len(recent_product)
     thread_mode = 2
     cap = build(
         shown_live,
@@ -788,8 +959,12 @@ def _render(view, max_tokens=3000, now=None):
         show_debt,
         show_open_work,
         thread_mode,
+        show_recent,
+        shown_product,
     )
-    # hard token bound (~4 chars/token): collapse
+    # hard token bound (~4 chars/token): shed recent product decisions one by
+    # one (a few lines too many must not cost all fifteen), then collapse what is
+    # left of that block with the finished list, then
     # the two pointer blocks (archived debt, then open work) to declared
     # omissions, then trim live task lines, then collapse the
     # pending-completions section to a declared omission, then trim deferred,
@@ -798,14 +973,19 @@ def _render(view, max_tokens=3000, now=None):
     # pending only collapses once trimming live has failed to free enough
     # room on its own.
     while len(cap) // 4 > max_tokens and (
-        show_debt
+        show_recent
+        or show_debt
         or show_open_work
         or shown_live
         or show_pending
         or shown_deferred
         or (charters and thread_mode > 0)
     ):
-        if show_debt:
+        if show_recent and shown_product:
+            shown_product -= 1
+        elif show_recent:
+            show_recent = False
+        elif show_debt:
             show_debt = False
         elif show_open_work:
             show_open_work = False
@@ -824,6 +1004,8 @@ def _render(view, max_tokens=3000, now=None):
             show_debt,
             show_open_work,
             thread_mode,
+            show_recent,
+            shown_product,
         )
     return cap
 

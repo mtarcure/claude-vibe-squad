@@ -9,7 +9,7 @@ Each gate here previously reported success without proving anything:
   * ``mcp-audit.sh`` declared credentials for ``chrono-research-arsenal`` that no
     tool reads, and omitted the one three of its six tools require.
   * ``vs-board-dashboard.py`` ignored the snapshot's exit status, so a crashed
-    snapshot rendered the byte-identical "awaiting dispatch" hourglass as a
+    snapshot rendered the byte-identical idle hourglass as a
     genuinely quiet squad.
 
 Every assertion below is on observed behaviour -- a process's stdout, a shell
@@ -368,7 +368,7 @@ class McpAuditDeclaredCredentialsTest(unittest.TestCase):
 class DashboardSnapshotFailureTest(unittest.TestCase):
     """A dashboard that cannot read the board must not draw a calm idle board."""
 
-    IDLE_MARKER = "awaiting dispatch"
+    IDLE_MARKER = "No workers running"
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

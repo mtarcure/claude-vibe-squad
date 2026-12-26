@@ -131,7 +131,8 @@ class StatusBarEmissionTests(unittest.TestCase):
 
     def test_status_bar_is_one_row(self) -> None:
         """The second row was a permanent terminal row of never-changing text."""
-        self.assertEqual(option_value(self.calls, "status"), "1")
+        # tmux knows on, off and 2 to 5; "1" printed "unknown value: 1" at every start.
+        self.assertEqual(option_value(self.calls, "status"), "on")
 
     def test_second_row_is_unset_not_merely_unrendered(self) -> None:
         """A server configured by an older launch still carries the old value."""

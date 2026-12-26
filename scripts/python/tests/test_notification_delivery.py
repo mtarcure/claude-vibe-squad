@@ -47,7 +47,7 @@ class NotificationDeliveryRetryTest(unittest.TestCase):
                 {
                     self.task_id: {
                         "status": "in-flight",
-                        "specialist": "systems-engineer",
+                        "specialist": "build",
                         "to_model": "gpt-codex",
                         "compatibility_namespace": "coding",
                         "delivery_generation": 1,
@@ -80,6 +80,9 @@ class NotificationDeliveryRetryTest(unittest.TestCase):
             ),
             mock.patch.object(rr, "RESPONSE_MIN_AGE", timedelta(seconds=0)),
             mock.patch.object(rr, "registered_in_canonical_registry", return_value=True),
+            # These tests exercise delivery, retry and crash recovery for one
+            # completion. The routine-finish wait has its own tests in
+            # test_notification_batching.py.
         ):
             self.stack.enter_context(patcher)
 
@@ -88,33 +91,24 @@ class NotificationDeliveryRetryTest(unittest.TestCase):
             self.task_id
         ]
 
-    def test_completion_enqueue_is_independent_of_transport_and_exact_ack(self):
-        from chrono_state.notifications import NotificationStore
-        with mock.patch.object(rr, "nudge_chrono", return_value=True):
-            rr.reconcile(self.task_id, False)
-            store = NotificationStore(self.root)
-            pending = store.list_pending()
-            self.assertEqual(len(pending), 1)
-            self.assertEqual(pending[0]["state"], "pending")
-            rr.reconcile(self.task_id, False)
-            self.assertEqual(store.list_pending(), pending)
-            store.acknowledge([pending[0]["id"]])
-            rr.reconcile(self.task_id, False)
-            self.assertEqual(store.list_pending(), [])
+    def test_a_leftover_of_the_old_message_box_changes_nothing(self):
+        """`notice_pending_events` waited for a box that is gone. It must not cost a notice."""
+        for leftover in ({"old": {"kind": "complete"}}, {}, None, ["old"], "old"):
+            with self.subTest(leftover=leftover):
+                self.registry_path.write_text(json.dumps({self.task_id: {
+                    "status": "in-flight", "delivery_generation": 1,
+                    "notice_pending_events": leftover}}))
+                with mock.patch.object(rr, "nudge_chrono", return_value=True) as nudge:
+                    rr.reconcile(self.task_id, False)
+                    settled = self.registry_path.read_bytes()
+                    changed, messages = rr.reconcile(self.task_id, False)
+                nudge.assert_called_once()
+                self.assertEqual((self.entry()["status"], self.entry()["notification_key"]),
+                                 ("complete", self.event_key))
+                self.assertEqual((changed, self.registry_path.read_bytes()), (0, settled), messages)
+        self.assertFalse((self.state / "notifications").exists())
 
-    def test_store_failure_retains_intent_after_legacy_transport_success(self):
-        from chrono_state.notifications import NotificationStore
-        with mock.patch.object(rr, "nudge_chrono", return_value=True):
-            with mock.patch.object(NotificationStore, "enqueue_task", side_effect=OSError("store full")):
-                rr.reconcile(self.task_id, False)
-            self.assertIn("notice_pending_events", self.entry())
-            self.assertEqual(self.entry()["notification_key"], self.event_key)
-            rr.reconcile(self.task_id, False)
-            self.assertNotIn("notice_pending_events", self.entry())
-            self.assertEqual(len(NotificationStore(self.root).list_pending()), 1)
-
-    def test_clean_auto_close_and_coordination_each_enqueue_without_ack(self):
-        from chrono_state.notifications import NotificationStore
+    def test_clean_auto_close_and_coordination_each_nudge_once(self):
         from test_reconciler_close_replay_and_queue_dedup import auto_closed_entry
         entry = auto_closed_entry()
         events = []
@@ -127,33 +121,30 @@ class NotificationDeliveryRetryTest(unittest.TestCase):
         with mock.patch.object(rr, "nudge_chrono", return_value=True) as nudge:
             rr.reconcile(self.task_id, False)
             nudge.assert_called_once()
-        store = NotificationStore(self.root)
-        self.assertEqual(store.list_pending()[0]["identity"], ['task', self.task_id, 1, 'auto-closed'])
-        self.assertEqual(store.list_pending()[0]["state"], 'pending')
         self.assertEqual(self.entry()["notification_key"], f"{self.task_id}|AUTO-CLOSED|1")
         entry = {"status": "in-flight", "delivery_generation": 2}
         self.registry_path.write_text(json.dumps({self.task_id: entry}))
         (self.outbox / f"{self.task_id}-response.md").write_text("---\nstatus: complete\n---\nDone.\n\n## COORDINATION REQUESTED\nRoute follow-up.\n")
-        with mock.patch.object(rr, "nudge_chrono", return_value=True):
+        with mock.patch.object(rr, "nudge_chrono", return_value=True) as nudge:
             rr.reconcile(self.task_id, False)
-        self.assertEqual({n['identity'][3] for n in store.list_pending()},
-                         {'auto-closed', 'complete', 'coordination-requested'})
+            nudge.assert_called_once()
+        self.assertIn("Coordination requested", nudge.call_args.args[0])
+        queue = self.queue_path.read_text()
+        for status in ("AUTO-CLOSED", "complete", "COORDINATION-REQUESTED"):
+            self.assertEqual(queue.count(f" | {status} | coding/{self.task_id} | "), 1, queue)
 
-    def test_explicit_close_is_audit_only_and_never_enqueued(self):
-        from chrono_state.notifications import NotificationStore
-        store = NotificationStore(self.root)
-        store.initialize()
+    def test_explicit_close_is_audit_only_and_never_nudged(self):
         rr.close_task(self.task_id, 'operator superseded work', 'superseded')
-        with mock.patch.object(rr, "nudge_chrono", return_value=True):
+        with mock.patch.object(rr, "nudge_chrono", return_value=True) as nudge:
             rr.reconcile(self.task_id, False)
-        self.assertEqual(store.list_pending(), [])
+            nudge.assert_not_called()
         self.assertIn('operator superseded work', self.queue_path.read_text())
         # Positive control: a newly completed generation is a real obligation.
         self.registry_path.write_text(json.dumps({self.task_id: {
             'status': 'in-flight', 'delivery_generation': 2}}))
-        with mock.patch.object(rr, "nudge_chrono", return_value=True):
+        with mock.patch.object(rr, "nudge_chrono", return_value=True) as nudge:
             rr.reconcile(self.task_id, False)
-        self.assertEqual(len(store.list_pending()), 1)
+            nudge.assert_called_once()
 
     def test_failed_nudge_is_retried_by_next_reconcile(self) -> None:
         nudge = self.stack.enter_context(
@@ -214,7 +205,7 @@ class NotificationDeliveryRetryTest(unittest.TestCase):
         receipts: set[str] = set()
         operator_sends: list[str] = []
 
-        def receipt_backed_nudge(_message: str, event_key: str) -> bool:
+        def receipt_backed_nudge(_message: str, event_key: str, **_waited: object) -> bool:
             if event_key not in receipts:
                 receipts.add(event_key)
                 operator_sends.append(event_key)
@@ -269,12 +260,10 @@ class NotificationDeliveryRetryTest(unittest.TestCase):
 
 
 class WatcherNoticeTagTests(unittest.TestCase):
-    def test_shell_notices_enqueue_once_and_require_exact_ack(self):
+    def test_shell_notices_are_typed_once_with_one_tag(self):
         fixture = watcher_fixtures.WatcherPaneTargetTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        from chrono_state.notifications import NotificationStore
-        store = NotificationStore(fixture.root)
         for index, message in enumerate((
             "ok: TASK-fixture", "blocked: TASK-fixture", "REVIEW-REQUIRED: TASK-fixture",
             "needs_human: TASK-fixture", "BOARD DIGEST: complete=4",
@@ -286,16 +275,12 @@ class WatcherNoticeTagTests(unittest.TestCase):
                 before = fixture.log.read_text() if fixture.log.exists() else ""
                 result = fixture.notify(event, message)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                pending = store.list_pending()
-                self.assertEqual(len(pending), index + 1)
-                self.assertEqual({notice["state"] for notice in pending}, {"pending"})
                 self.assertIn("message_sha256=" + hashlib.sha256(expected.encode()).hexdigest(),
                               fixture.receipt(event).read_text())
                 sent = fixture.log.read_text()
                 self.assertEqual(fixture.notify(event, message).returncode, 0)
                 self.assertEqual(fixture.log.read_text(), sent)
-        store.acknowledge([notice["id"] for notice in store.list_pending()])
-        self.assertEqual(store.list_pending(), [])
+        self.assertFalse((fixture.root / "_state/notifications").exists())
 
 
 if __name__ == "__main__":

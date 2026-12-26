@@ -120,18 +120,17 @@ class SendTaskFrontmatterInjectionTests(unittest.TestCase):
             (self.vault / "departments" / "coding" / mailbox).mkdir(parents=True)
 
     def fields(self, **overrides: str) -> dict[str, str]:
-        # No `mode:` field means `modeless`, which derives a verification
-        # contract like any other mode, so `run_id` is required to get past
-        # admission and reach the frontmatter boundaries this suite is about.
+        # Ordinary dispatches require run_id to derive the verification contract.
         fields = {
             "id": "TASK-2026-07-27-0400-cc04fixture",
             "to_model": "claude",
-            "specialist": "none",
-            "source_namespace": "coding",
+            "specialist": "light",
+            "model_override_reason": "exercise the Claude admission path",
+            "source_namespace": "shared",
             "compatibility_namespace": "coding",
             "run_id": "CC04-FRONTMATTER-INJECTION",
             "parallel_safe": "true",
-            "direct_lane_work_allowed": "true",
+            "direct_lane_work_allowed": "false",
             "reviews": "none",
             "write_scope": "[_state/cc04/out.md]",
             "return_artifact": "_state/cc04/out.md",
@@ -200,6 +199,45 @@ class SendTaskFrontmatterInjectionTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0, msg=output)
         self.assertIn("invalid write_scope", output)
         self.assertFalse(marker.exists(), msg=output)
+
+    def assert_spaces_refused(self, completed, shown: str, entry: str, before: list) -> None:
+        output = self.output(completed)
+        self.assertNotEqual(completed.returncode, 0, msg=output)
+        self.assertEqual(
+            completed.stderr.splitlines()[-1],
+            f'ERROR: {shown}: put a comma between paths, like "src/a.ts, docs/". '
+            f'This entry holds a space: "{entry}". '
+            "A file with a space in its name: give its folder.",
+        )
+        self.assertEqual(before, self.vault_files())
+
+    def vault_files(self) -> list:
+        return sorted(str(path) for path in self.vault.rglob("*"))
+
+    def test_a_ready_packet_with_spaces_between_paths_is_refused(self) -> None:
+        before = self.vault_files()
+        for raw, entry in (("[_state/cc04/out.md, a.ts b.ts c/]", "a.ts b.ts c/"),
+                           ('["_state/cc04/out.md", "a.ts b.ts"]', "a.ts b.ts")):
+            with self.subTest(raw=raw):
+                self.assert_spaces_refused(
+                    self.dispatch(packet_bytes(self.fields(write_scope=raw))), "WRITE_SCOPE", entry, before)
+        self.assert_spaces_refused(
+            self.dispatch(packet_bytes(self.fields(authorized_delete_paths="[old.ts older.ts]"))),
+            "AUTHORIZED_DELETE_PATHS", "old.ts older.ts", before)
+
+    def test_the_send_command_with_spaces_between_paths_is_refused(self) -> None:
+        body = self.root / "brief.md"
+        body.write_text("Change three files.\n", encoding="utf-8")
+        before = self.vault_files()
+        for name in ("WRITE_SCOPE", "AUTHORIZED_DELETE_PATHS"):
+            for dry_run in ([], ["--dry-run"]):
+                with self.subTest(name=name, dry_run=dry_run):
+                    completed = subprocess.run(  # nosec B603
+                        [str(REPO / "scripts/send-task.sh"), "coding", str(body), "light", "gemini", *dry_run],
+                        env={**os.environ, "VAULT_ROOT": str(self.vault), "SQUAD_BASE_BRANCH": "v2",
+                             "REVIEWS": "none", "SPEED": "normal", name: "a.ts b.ts c/"},
+                        capture_output=True, text=True, timeout=60)
+                    self.assert_spaces_refused(completed, name, "a.ts b.ts c/", before)
 
     def test_other_frontmatter_metacharacters_remain_registry_data(self) -> None:
         marker = self.root / "metadata-code-executed"

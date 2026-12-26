@@ -73,8 +73,7 @@ index; the diff against the anchor is how it is queried.
 What *is* worth recording is the lesson, not the contents:
 
 the anchor commit, files changed, inferred intent, and how the plan was adjusted. The exact `record`
-call shape, sequence, and fields are owned by the task packet's injected memory contract — see
-`wirework-reflect`; do not copy a `record(...)` example or add fields such as `source_task`, which the
+call shape, sequence, and fields are owned by the task packet's injected memory contract; do not copy a `record(...)` example or add fields such as `source_task`, which the
 server binds.
 
 Best-effort only — a memory error is logged in one line and never blocks the resume.

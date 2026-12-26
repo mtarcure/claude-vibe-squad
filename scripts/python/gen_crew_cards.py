@@ -1,192 +1,123 @@
 #!/usr/bin/env python3
-"""Generate clean, width-safe ASCII crew avatars into shared/cards/*.card.
+"""Draw and verify the five public dashboard cards."""
+from __future__ import annotations
 
-House style ("terminal bust"): pure ASCII only (no emoji in the art body — emoji
-are variable-width and drift terminal alignment; the motif emoji lives in the card
-header), a 5-row bust framed to a fixed inner width, idle vs active differing only
-in the eyes/spark so a running spawn reads as "awake". Every emitted frame line is
-padded to the SAME width and is <= 24 columns, satisfying the dashboard renderer.
-
-Data-driven so the remaining ~65 cards can be added by extending FACES. Preserves
-each card's existing frontmatter (name/anime/department/motif); replaces only the
----idle--- and ---active--- frames.
-"""
-import sys
+import argparse
 import difflib
+import os
 from pathlib import Path
+import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-CARDS = ROOT / "shared" / "cards"
-FRAME_W = 11  # inner content width of the bust (<= 24 with borders)
-
-# Per-specialist bust: (top, eyes_idle, eyes_active, mouth, base). Each string is
-# centered into FRAME_W, so authoring stays readable and widths stay exact.
-FACES = {
-    "systems-engineer": {  # Reiner — armored AoT soldier
-        "top": "___[##]___", "eyes_i": "|-.  .-|", "eyes_a": "|o.  .o|",
-        "mouth": "|_ == _|", "base": "\\__||__/",
-    },
-    "security-analyst": {  # Kento Nanami — glasses, precise sorcerer
-        "top": ".--~~~~--.", "eyes_i": "[=]--[=]", "eyes_a": "[o]--[o]",
-        "mouth": " |  --  |", "base": " '--||--'",
-    },
-    "large-context-analyst": {  # Kurapika — hooded, chain accent
-        "top": "/^^^^^^^^\\", "eyes_i": "( -    - )", "eyes_a": "( 0    0 )",
-        "mouth": " \\  ~~  /", "base": "o=+=[]=+=o",
-    },
-    "social-strategist": {  # quill / strategist
-        "top": "._.--.__.", "eyes_i": "( o  o )", "eyes_a": "( ^  ^ )",
-        "mouth": " \\ -- /", "base": "~<[ /// ]>~",
-    },
-    "summarizer": {  # Gon — spiky hair, bright
-        "top": "\\|/\\|/\\|/", "eyes_i": "( O  O )", "eyes_a": "( *  * )",
-        "mouth": "  \\__/", "base": " <[ /\\ ]>",
-    },
-    "backend-engineer": {  # Roy Mustang — flame alchemist, sharp
-        "top": "~\\\\/\\//~", "eyes_i": "( >  < )", "eyes_a": "( >!!< )",
-        "mouth": "  |==|", "base": " [<()>] ",
-    },
-    "technical-artist": {  # Deidara — explosive clay art, hair over one eye
-        "top": "~<[oo]>~", "eyes_i": "(-  .>)", "eyes_a": "(*  !>)",
-        "mouth": "<katsu>", "base": "\\_(><)_/",
-    },
-    "scout": {  # Killua — lightning assassin, spiky hair
-        "top": "/\\/\\/\\", "eyes_i": "( zZz )", "eyes_a": "( o  o )",
-        "mouth": "  --  ", "base": "-=[/\\]=-",
-    },
-    "exploit-developer": {  # Sukuna — king of curses, tattoos, extra eye
-        "top": "=#=#=#=", "eyes_i": "(o'.'o)", "eyes_a": "(O'!'O)",
-        "mouth": " wwww ", "base": "]<##>[",
-    },
-    "code-reviewer": {  # meticulous reviewer, checkmarks
-        "top": ".-===-.", "eyes_i": "( o  o )", "eyes_a": "( +  + )",
-        "mouth": " [ok] ", "base": "-<[==]>-",
-    },
-    "exodia": {  # persona-blank advisor
-        "top": "   ___   ", "eyes_i": "( -  - )", "eyes_a": "( o  o )",
-        "mouth": "  ---  ", "base": "  [ ? ]  ",
-    },
-    "ichigo": {  # persona-blank advisor
-        "top": "   ___   ", "eyes_i": "( -  - )", "eyes_a": "( o  o )",
-        "mouth": "  ---  ", "base": "  [ ? ]  ",
-    },
+FRAME_W = 11
+# Motif, tagline and four rows. Paired rows show idle and active states.
+CARDS = {
+    "claude": ("[v]", "Check every angle", (
+        ".__/^\\__.",
+        ("|     / |", "| *   / |"),
+        r"\  \/ /",
+        "'._.'",
+    )),
+    "codex": ("</>", "One line at a time", (
+        ".::-----.",
+        "|       |",
+        ("|  </>  |", "|  </>_ |"),
+        "'-------'",
+    )),
+    "gemini": ("[^]", "Frame by frame", (
+        "+-------+",
+        (r"| o  /\ |", r"| *  /\ |"),
+        r"| /\/  \|",
+        "+-------+",
+    )),
+    "grok": ("(...)", "Ask another question", (
+        ".-------.",
+        ("( . . . )", "( o O o )"),
+        "'-. .---'",
+        "|/    ",
+    )),
+    "chrono": ("(L)", "Keep time together", (
+        ".---------.",
+        (r"|(|_) (_|)|", r"|(/_) (_\)|"),
+        r"|   \_/   |",
+        "'---------'",
+    )),
 }
 
 
-# Short anime-flavored role taglines shown under the specialist name on the card.
-TAGLINES = {
-    "systems-engineer": "hardened systems titan",
-    "security-analyst": "by-the-book threat sorcerer",
-    "large-context-analyst": "scarlet-eyed context hunter",
-    "social-strategist": "narrative growth tactician",
-    "summarizer": "relentless signal seeker",
-    "backend-engineer": "flame-alchemy pipeline colonel",
-    "technical-artist": "advanced design jutsu master",
-    "scout": "lightning-fast recon assassin",
-    "exploit-developer": "king of curse exploits",
-    "code-reviewer": "meticulous severity arbiter",
-    "exodia": "unbiased second opinion",
-    "ichigo": "unbiased second opinion",
-}
+def card_directory(root: Path) -> Path:
+    """The export installs just the public set under shared/cards."""
+    source = root / "tools/export/public-cards"
+    return source if source.is_dir() else root / "shared/cards"
 
 
-def _center(text, width):
-    text = text[:width]
-    pad = width - len(text)
-    left = pad // 2
-    return " " * left + text + " " * (pad - left)
+def render(lane: str) -> str:
+    motif, tagline, art = CARDS[lane]
+    name = lane.title()
+    lines = [f"name: {name}", f"short: {name}", f"motif: {motif}", f"tagline: {tagline}"]
+    for state, section in enumerate(("idle", "active")):
+        lines += [f"---{section}---", "." + "-" * FRAME_W + "."]
+        for row in art:
+            text = row[state] if isinstance(row, tuple) else row
+            if len(text) > FRAME_W or not text.isascii() or not text.isprintable():
+                raise ValueError(f"{lane}: invalid art row {text!r}")
+            lines.append("|" + text.center(FRAME_W) + "|")
+        lines.append("'" + "-" * FRAME_W + "'")
+    return "\n".join(lines) + "\n"
 
 
-def _frame(face, active):
-    rows = [face["top"], face["eyes_a"] if active else face["eyes_i"], face["mouth"], face["base"]]
-    body = [_center(r, FRAME_W) for r in rows]
-    bar = "." + "-" * FRAME_W + "."
-    end = "'" + "-" * FRAME_W + "'"
-    lines = [bar] + ["|" + r + "|" for r in body] + [end]
-    return lines  # 6 lines, each FRAME_W+2 == 13 cols
+def write_card(path: Path, text: str) -> None:
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="ascii", delete=False)
+    try:
+        with tmp:
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
-def _read_frontmatter(path):
-    keep = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip() in ("---idle---", "---active---"):
-            break
-        keep.append(line)
-    return keep
-
-
-def build(specialist, write=True):
-    path = CARDS / f"{specialist}.card"
-    if not path.is_file() or specialist not in FACES:
-        return None
-    front = _read_frontmatter(path)
-    # ensure a single tagline line (from TAGLINES), inserted right after motif
-    front = [line for line in front if not line.startswith("tagline:")]
-    tag = TAGLINES.get(specialist)
-    if tag:
-        rebuilt = []
-        for line in front:
-            rebuilt.append(line)
-            if line.startswith("motif:"):
-                rebuilt.append(f"tagline: {tag}")
-        front = rebuilt
-    face = FACES[specialist]
-    out = list(front)
-    out.append("---idle---")
-    out.extend(_frame(face, active=False))
-    out.append("---active---")
-    out.extend(_frame(face, active=True))
-    text = "\n".join(out) + "\n"
-    # width invariant: every art line <= 24 and frames internally consistent
-    for line in _frame(face, True) + _frame(face, False):
-        assert len(line) <= 24, f"{specialist}: line >24 cols: {line!r}"
-    if write:
-        path.write_text(text, encoding="utf-8")
-    return text
-
-
-def check_cards():
-    """Return false when any generator-owned card differs from its rendering."""
+def update(directory: Path, *, check: bool) -> bool:
+    # If the source set is missing, never regenerate over hand-drawn cards.
+    style = directory / "STYLE.md"
+    if not style.is_file() or "<!-- crew-cards: generated -->" not in style.read_text(encoding="utf-8"):
+        print(f"FAIL crew-card: {directory} has no generated set marker", file=sys.stderr)
+        return False
     clean = True
-    for specialist in FACES:
-        path = CARDS / f"{specialist}.card"
-        display_path = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
-        result = build(specialist, write=False)
-        if result is None:
-            print(f"FAIL crew-card: missing generator-owned card: {path}", file=sys.stderr)
+    for path in sorted(directory.glob("*.card")):
+        if path.stem not in CARDS:
+            print(f"FAIL crew-card: unexpected {path}", file=sys.stderr)
             clean = False
+    for lane in CARDS:
+        path = directory / f"{lane}.card"
+        expected = render(lane)
+        actual = path.read_bytes() if path.is_file() else None
+        if actual == expected.encode("ascii"):
             continue
-        actual = path.read_text(encoding="utf-8")
-        if actual == result:
-            print(f"  {specialist}: ok")
-            continue
-        clean = False
-        print(
-            f"FAIL crew-card: {display_path} is stale; "
-            "run scripts/python/gen_crew_cards.py",
-            file=sys.stderr,
-        )
-        sys.stderr.writelines(
-            difflib.unified_diff(
-                actual.splitlines(keepends=True),
-                result.splitlines(keepends=True),
-                fromfile=str(display_path),
-                tofile=f"generated:{display_path}",
-            )
-        )
+        if not check:
+            write_card(path, expected)
+        elif actual is None:
+            print(f"FAIL crew-card: missing {path}", file=sys.stderr)
+            clean = False
+        else:
+            clean = False
+            print(f"FAIL crew-card: {path} is stale. Run scripts/python/gen_crew_cards.py", file=sys.stderr)
+            sys.stderr.writelines(difflib.unified_diff(
+                actual.decode("utf-8", errors="replace").splitlines(keepends=True),
+                expected.splitlines(keepends=True), fromfile=path.name, tofile=f"generated:{path.name}",
+            ))
     if clean:
-        print("PASS crew-card")
+        print("PASS crew-card" if check else f"Wrote {len(CARDS)} cards in {directory}")
     return clean
 
 
-def main():
-    if "--check" in sys.argv:
-        return 0 if check_cards() else 1
-    for specialist in FACES:
-        result = build(specialist, write=True)
-        status = "ok" if result else "SKIP (missing card/face)"
-        print(f"  {specialist}: {status}")
-    return 0
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="report missing or stale cards without writing")
+    args = parser.parse_args()
+    return 0 if update(card_directory(ROOT), check=args.check) else 1
 
 
 if __name__ == "__main__":

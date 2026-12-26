@@ -74,10 +74,20 @@ class ExplainHintTests(unittest.TestCase):
             self.assertNotIn("\n", error["hint"])
 
     def test_skill_md_promotion_without_invokable_row_gets_specific_code(self) -> None:
-        validator = validate_capabilities.Validator(REPO_ROOT)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        registry = root / validate_capabilities.REGISTRY_RELATIVE
+        registry.parent.mkdir(parents=True)
+        registry.write_text(
+            "name\trecord_kind\ttype\tpath_or_source\n"
+            "accessible-media-authoring\tskill\tauthored-pattern-doc\tshared/skills/example.md\n"
+        )
+        (root / "shared/specialist-runtime-map.tsv").write_text("specialist\nbuild\n")
+        validator = validate_capabilities.Validator(root)
         fixture = """---
-id: project/skill-promotion-fixture
-mode: project
+id: modeless/skill-promotion-fixture
+mode: modeless
 title: Skill promotion fixture
 capability_state: live
 state_reason: Exercise the promotion diagnostic.
@@ -95,7 +105,7 @@ cost_note: —
         result = validator.validate_text(
             fixture,
             "skill-promotion-fixture.md",
-            REPO_ROOT / "skill-promotion-fixture.md",
+            root / "shared/capabilities/modeless/skill-promotion-fixture.md",
         )
 
         self.assertIn(

@@ -59,7 +59,7 @@ def review(
 
 
 class TypedReviewContractTests(unittest.TestCase):
-    roles = ("code-reviewer", "security-analyst", "skeptic", "architect")
+    roles = ("build", "security", "light", "media")
 
     def test_review_verification_forgery_matrix_at_both_response_statuses(self) -> None:
         for specialist in self.roles:
@@ -90,12 +90,12 @@ class TypedReviewContractTests(unittest.TestCase):
 
     @staticmethod
     def entry(specialist: str, *, typed: bool = True, **evidence: object) -> dict:
-        lane = "claude" if specialist == "skeptic" else "gpt-codex"
+        lane = "claude" if specialist == "light" else "gpt-codex"
         family = "claude" if lane == "claude" else "openai"
         subject_family = "openai" if family == "claude" else "claude"
         admission = {
             "task_id": "TASK-2026-09-07-0001-typed-review",
-            "run_id": "RUN-TEST", "mode": "project",
+            "run_id": "RUN-TEST", "mode": "modeless",
             "result_type": "review" if typed else "normal",
             "to_model": lane, "review_required": True,
         }
@@ -827,6 +827,38 @@ class ReviewEnforcementTest(unittest.TestCase):
         self.assertNotIn("review_disposition", entry)
         self.assertNotIn("REVIEW-REQUIRED", queue)
 
+    def test_d3_needs_human_stays_held_after_its_work_is_merged(self):
+        """The owner must decide; a commit that is on main already decides nothing."""
+        t = "TASK-2026-12-23-0001-merged"
+        root, state, env = self.fixture({}, {})
+        repo = root / "work"
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                cwd=repo, env={**env, "GIT_CONFIG_GLOBAL": os.devnull},
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+
+        repo.mkdir()
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "the work, merged")
+        held = self._entry(
+            mandatory_review="false", review_model="none", review_triggers=[], status="needs_human",
+            work_repo_root=str(repo), work_base_branch="main",
+            terminal_receipt_evidence_commit=git("rev-parse", "HEAD"),
+        )
+        (state / "active-tasks.json").write_text(json.dumps({t: held}), encoding="utf-8")
+        for _sweep in range(2):
+            swept = subprocess.run(
+                [sys.executable, str(RECONCILER)], env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(swept.returncode, 0, swept.stderr)
+        entry, queue = self.result(state, t)
+        self.assertEqual(entry["status"], "needs_human")
+        self.assertNotIn("closure_history", entry)
+        self.assertNotIn("AUTO-CLOSED", queue)
+
     def test_e_unrelated_reviewer_response_stays_open(self):
         t = "TASK-2026-07-15-0007-9999"
         responses = self._own_response(t, "claude", "needs_review")
@@ -1029,7 +1061,7 @@ class ReviewEnforcementTest(unittest.TestCase):
     def test_p_read_only_reviewer_roles_do_not_require_review_of_review(self):
         # Drive actual reconciliation with pinned typed evidence, and then
         # remove the evidence as the control for the former role-only exemption.
-        for specialist in ("code-reviewer", "security-analyst", "skeptic"):
+        for specialist in TypedReviewContractTests.roles:
             for response_status in ("complete", "needs_review"):
                 for typed in (True, False):
                     with self.subTest(specialist=specialist, status=response_status, typed=typed):
@@ -1050,13 +1082,13 @@ class ReviewEnforcementTest(unittest.TestCase):
     def test_q_review_of_review_exemption_is_narrow(self):
         cases = {
             "reviewer-with-write": self._entry(
-                specialist="code-reviewer", write_scope=["scripts/python/example.py"]
+                specialist="build", write_scope=["scripts/python/example.py"]
             ),
             "non-review-empty": self._entry(specialist="claude-spec", write_scope=[]),
-            "string-empty": self._entry(specialist="security-analyst", write_scope="[]"),
-            "missing-scope": self._entry(specialist="security-analyst"),
+            "string-empty": self._entry(specialist="security", write_scope="[]"),
+            "missing-scope": self._entry(specialist="security"),
             "unknown-reviewer-lane": self._entry(
-                specialist="code-reviewer", write_scope=[], to_model=""
+                specialist="build", write_scope=[], to_model=""
             ),
         }
         for label, task_entry in cases.items():

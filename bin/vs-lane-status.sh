@@ -9,6 +9,10 @@
 #   fetches ONCE per second and writes cached files, so tmux does zero
 #   network work on each render.
 set -u
+if (( $# )); then
+    echo "vs-lane-status.sh takes no options: it runs until it is stopped (VS_STATUS_ONCE=1 draws once)" >&2
+    exit 64
+fi
 
 # shellcheck source-path=SCRIPTDIR source=../shared/repo-root.sh disable=SC1091
 source "$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/shared/repo-root.sh"
@@ -28,13 +32,16 @@ fi
 PANEL_ACTIVITY_DIR="${PANEL_ACTIVITY_DIR:-${VAULT_ROOT}/_state/runtime/lane-activity}"
 VIBESQUAD_STATUS_DIR="${VIBESQUAD_STATUS_DIR:-/tmp}"
 VS_DAEMON_TASKS_FILE="${VS_DAEMON_TASKS_FILE:-}"
+# The local web server is hidden (2026-12-23): it only ever answered an empty task
+# list. Polling it is off unless VS_DAEMON_POLL=1; with it off the status bar shows
+# no daemon segment at all instead of a red "daemon offline".
+VS_DAEMON_POLL="${VS_DAEMON_POLL:-0}"
 VS_STATUS_ONCE="${VS_STATUS_ONCE:-0}"
 VS_STATUS_INTERVAL="${VS_STATUS_INTERVAL:-1}"
 VS_STATUS_NOW="${VS_STATUS_NOW:-}"
 VS_ORPHAN_GRACE_SECONDS="${VS_ORPHAN_GRACE_SECONDS:-30}"
-ROSTER_FILE="${VAULT_ROOT}/model-lanes/ROSTER.md"
 
-if [[ -z "$VS_DAEMON_TASKS_FILE" ]]; then
+if [[ -z "$VS_DAEMON_TASKS_FILE" && "$VS_DAEMON_POLL" == "1" ]]; then
     : "${VIBESQUAD_DAEMON_TOKEN:?VIBESQUAD_DAEMON_TOKEN must be exported}"
 fi
 
@@ -49,7 +56,10 @@ while :; do
     spin="${FRAMES:$i:1}"
 
     daemon_online=1
-    if [[ -n "$VS_DAEMON_TASKS_FILE" ]]; then
+    if [[ "$VS_DAEMON_POLL" != "1" && -z "$VS_DAEMON_TASKS_FILE" ]]; then
+        json='{"tasks":[]}'
+        daemon_online=0
+    elif [[ -n "$VS_DAEMON_TASKS_FILE" ]]; then
         json="$(timeout 3 /bin/cat "$VS_DAEMON_TASKS_FILE" 2>/dev/null)" || {
             json='{"tasks":[]}'
             daemon_online=0
@@ -69,9 +79,11 @@ while :; do
         VS_PROJECT_SPIN="$spin" \
         VS_PROJECT_TICK="$tick" \
         VS_DAEMON_ONLINE="$daemon_online" \
+        VS_DAEMON_SHOW="$([[ "$VS_DAEMON_POLL" == "1" || ( -n "$VS_DAEMON_TASKS_FILE" && -e "$VS_DAEMON_TASKS_FILE" ) ]] && echo 1 || echo 0)" \
         PANEL_ACTIVITY_DIR="$PANEL_ACTIVITY_DIR" \
         VIBESQUAD_STATUS_DIR="$VIBESQUAD_STATUS_DIR" \
-        ROSTER_FILE="$ROSTER_FILE" \
+        RUNTIME_MAP="${VAULT_ROOT}/shared/specialist-runtime-map.tsv" \
+        CARDS_DIR="${VAULT_ROOT}/shared/cards" \
         VS_ORPHAN_GRACE_SECONDS="$VS_ORPHAN_GRACE_SECONDS" \
         CHRONO_DOCTOR_LOG_DIR="${CHRONO_DOCTOR_LOG_DIR:-}" \
         /usr/bin/python3 - <<'PY'
@@ -80,6 +92,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -97,7 +110,6 @@ tick = int(os.environ["VS_PROJECT_TICK"])
 daemon_online = os.environ.get("VS_DAEMON_ONLINE") == "1"
 activity_root = Path(os.environ["PANEL_ACTIVITY_DIR"])
 status_root = Path(os.environ["VIBESQUAD_STATUS_DIR"])
-roster_path = Path(os.environ["ROSTER_FILE"])
 orphan_grace = int(os.environ["VS_ORPHAN_GRACE_SECONDS"])
 
 
@@ -130,40 +142,33 @@ def atomic_json(path: Path, value: dict) -> None:
             os.unlink(temporary)
 
 
-def roster_names() -> set[str]:
+def work_types() -> set[str]:
+    """Only plain labels from the first column may enter tmux markup."""
     try:
-        text = roster_path.read_text(errors="replace")
+        with Path(os.environ["RUNTIME_MAP"]).open(encoding="utf-8", errors="replace") as rows:
+            if next(rows, "").partition("\t")[0] != "specialist":
+                return set()
+            names = (row.partition("\t")[0] for row in rows)
+            return {name for name in names if re.fullmatch(r"[a-z][a-z0-9-]*", name)}
     except OSError:
         return set()
-    return set(re.findall(r"^- `([a-z0-9][a-z0-9-]*)` ", text, re.MULTILINE))
 
 
-allowed = roster_names()
-control_re = re.compile(r"[\x00-\x1f\x7f]")
-tmux_re = re.compile(r"#\[[^\]]*\]")
+allowed = work_types()
 
 
-def safe_specialist(raw: object) -> str:
-    if not isinstance(raw, str):
-        return ""
-    cleaned = control_re.sub("", tmux_re.sub("", raw)).strip()
-    return cleaned if cleaned in allowed else ""
+def safe_work_type(raw: object) -> str:
+    return raw if isinstance(raw, str) and raw in allowed else ""
 
 
-ALIASES = {
-    "ai-engineer": "ai",
-    "backend-engineer": "backend",
-    "code-reviewer": "review",
-    "devops-engineer": "devops",
-    "frontend-engineer": "frontend",
-    "security-analyst": "security",
-    "systems-engineer": "systems",
-    "test-engineer": "test",
-}
-
-
-def compact_name(name: str) -> str:
-    return ALIASES.get(name, name[:12])
+def card_label(lane: str) -> str:
+    """Use the short label on the installed card when available."""
+    card = Path(os.environ["CARDS_DIR"]) / f"{lane.removeprefix('gpt-')}.card"
+    try:
+        match = re.search(r"^short:[ \t]*([A-Za-z0-9_-]+)[ \t]*$", card.read_text(encoding="utf-8"), re.MULTILINE)
+    except OSError:
+        match = None
+    return match[1] if match else lane
 
 
 def mmss(started: object) -> str:
@@ -224,7 +229,7 @@ for path in sorted(activity_root.glob("*.json")) if activity_root.exists() else 
         continue
     raw_members = record.get("members", [])
     if not isinstance(raw_members, list) or not any(
-        isinstance(member, dict) and safe_specialist(member.get("specialist"))
+        isinstance(member, dict) and safe_work_type(member.get("specialist"))
         for member in raw_members
     ):
         continue
@@ -279,7 +284,7 @@ def allowed_members(record: dict) -> list[dict]:
     for member in members:
         if not isinstance(member, dict):
             continue
-        name = safe_specialist(member.get("specialist"))
+        name = safe_work_type(member.get("specialist"))
         if name:
             result.append({**member, "specialist": name})
     return result
@@ -333,7 +338,7 @@ for lane in LANES:
         atomic_text(status_root / f"vs-lane-{lane}.status", stale_detail)
         stale_tokens.append(f"{AMBER}{lane} stale{RESET}")
         continue
-    if not daemon_online:
+    if not daemon_online and os.environ.get("VS_DAEMON_SHOW") == "1":
         # Preserve the last daemon-derived lane capsule exactly as the original
         # poller did during an outage. Local panel/stale projections above still
         # render because their source of truth does not depend on the daemon.
@@ -351,10 +356,10 @@ for lane in LANES:
         atomic_text(status_root / f"vs-lane-{lane}.status", f"{DIM}· idle{RESET}")
 
     if daemon_state == "running":
-        specialist = safe_specialist(daemon_task.get("specialist"))
-        suffix = f" {compact_name(specialist)}" if specialist else ""
+        work_type = safe_work_type(daemon_task.get("specialist"))
+        suffix = f" · {work_type}" if work_type else ""
         active_tokens.append(
-            f"{TEXT}{lane} {CYAN}{spin} {TEXT}{mmss(daemon_task.get('started_at_epoch'))}{suffix}{RESET}"
+            f"{TEXT}{card_label(lane)}{suffix} {CYAN}{spin} {TEXT}{mmss(daemon_task.get('started_at_epoch'))}{RESET}"
         )
     elif daemon_state == "queued":
         active_tokens.append(f"{AMBER}{lane} queued{RESET}")
@@ -369,8 +374,19 @@ else:
     breathe = (240, 245, 74, 245)[clock_index]
     swarm = f"#[fg=colour{breathe}]{clocks[clock_index]} chrono{RESET}"
 
-atomic_text(status_root / "vs-swarm.status", swarm)
+# bin/vs-board-dashboard.py writes this file too, once a second, with the lanes
+# at work. Board jobs are invisible here, so an idle clock must not replace its line
+# while the board is being drawn.
+swarm_path = status_root / "vs-swarm.status"
+try:
+    board_is_fresh = time.time() - swarm_path.stat().st_mtime < 5
+except OSError:
+    board_is_fresh = False
+if active_tokens or stale_tokens or not board_is_fresh:
+    atomic_text(swarm_path, swarm)
 daemon_status = f"{CYAN}● daemon{RESET}" if daemon_online else f"{RED}● daemon offline{RESET}"
+if os.environ.get("VS_DAEMON_SHOW") != "1":
+    daemon_status = ""  # the local web server is hidden: no segment, not a red "offline"
 atomic_text(status_root / "vs-daemon.status", daemon_status)
 
 

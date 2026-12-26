@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -68,12 +69,8 @@ def _task_date(task_id: str):
 def _has_pending_events(entry: dict) -> bool:
     # Retry consumers only scan the active registry. Unknown shapes must stay
     # visible for repair; only an absent queue or an empty object is drained.
-    for field in ("notice_pending_events", "notification_pending_events"):
-        if field in entry:
-            pending = entry[field]
-            if not isinstance(pending, dict) or pending:
-                return True
-    return False
+    pending = entry.get("notification_pending_events", {})
+    return not isinstance(pending, dict) or bool(pending)
 
 
 def _atomic_write_json(path: Path, data) -> None:
@@ -97,7 +94,23 @@ def _alive(pid) -> bool:
     return True
 
 
-def archive_registry(cutoff: dt.date, apply: bool) -> tuple[int, int, dict]:
+def _tasks_with_folders() -> set[str]:
+    """Tasks whose job folder is still on disk.
+
+    The nightly pruner finds a folder's owner through the live job record, so a
+    record archived first would strand its folder: it is then kept forever."""
+    roots = (STATE / "board-worktrees", STATE / "board-codex-homes",
+             Path(os.environ.get("BOARD_SCRATCH_ROOT") or "/tmp/vs"))
+    held = set()
+    for path in DISPATCH.glob("TASK-*.dispatch.json"):
+        match = re.fullmatch(r"(TASK-.+?)\.(d-[0-9a-f]+)\.dispatch\.json", path.name)
+        if match and any(os.path.lexists(root / match[2]) for root in roots):
+            held.add(match[1])
+    return held
+
+
+def archive_registry(cutoff: dt.date, apply: bool,
+                     held: frozenset = frozenset()) -> tuple[int, int, dict]:
     """Returns (moved, kept, merged-status-map) under the registry lock."""
     with REGISTRY_LOCK.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -108,7 +121,7 @@ def archive_registry(cutoff: dt.date, apply: bool) -> tuple[int, int, dict]:
         move = {
             k: v for k, v in live.items()
             if _status(v) in SETTLED and (_task_date(k) or cutoff) < cutoff
-            and not _has_pending_events(v)
+            and not _has_pending_events(v) and k not in held
         }
         statuses = {k: _status(v) for k, v in archived.items()}
         statuses.update({k: _status(v) for k, v in live.items()})
@@ -121,7 +134,8 @@ def archive_registry(cutoff: dt.date, apply: bool) -> tuple[int, int, dict]:
         return len(move), len(live) - len(move), statuses
 
 
-def archive_dispatch(cutoff: dt.date, statuses: dict, apply: bool) -> tuple[int, int, int]:
+def archive_dispatch(cutoff: dt.date, statuses: dict, apply: bool,
+                     held: frozenset = frozenset()) -> tuple[int, int, int]:
     """Returns (files moved, tasks moved, tasks kept)."""
     groups: dict[str, list[Path]] = {}
     for path in DISPATCH.iterdir():
@@ -134,7 +148,7 @@ def archive_dispatch(cutoff: dt.date, statuses: dict, apply: bool) -> tuple[int,
         DISPATCH_ARCHIVE.mkdir(exist_ok=True)
     for task, files in groups.items():
         date = _task_date(task)
-        if date is None or date >= cutoff or statuses.get(task) not in SETTLED:
+        if date is None or date >= cutoff or statuses.get(task) not in SETTLED or task in held:
             kept += 1
             continue
         live = False
@@ -159,6 +173,113 @@ def archive_dispatch(cutoff: dt.date, statuses: dict, apply: bool) -> tuple[int,
                     # Another sweep removed it first; nothing left to move.
                     moved_files -= 1
     return moved_files, moved_tasks, kept
+
+
+COMPRESS_LOGS_AFTER_DAYS = 3
+JOB_LOG = re.compile(r"^TASK-[^/]+\.d-[0-9a-f]+\.log$")
+
+
+def _settled_statuses(state: Path) -> dict:
+    """Task -> status from the live registry and the registry archive."""
+    statuses: dict = {}
+    for name in ("active-tasks-archive.json", "active-tasks.json"):  # live wins
+        try:
+            data = json.loads((state / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if name == "active-tasks.json":
+                return {}
+            continue
+        if not isinstance(data, dict):
+            raise ValueError(f"invalid task registry: {name}")
+        statuses.update({k: _status(v) for k, v in data.items()})
+    return statuses
+
+
+def _fingerprint(path: Path) -> tuple:
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _same_bytes(log: Path, packed: Path) -> bool:
+    try:
+        with log.open("rb") as left, gzip.open(packed, "rb") as right:
+            while True:
+                a, b = left.read(1 << 20), right.read(1 << 20)
+                if a != b:
+                    return False
+                if not a:
+                    return True
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return False
+
+
+def compress_job_logs(state: Path, apply: bool, *, now: float | None = None) -> tuple[int, int]:
+    """Gzip settled worker job logs older than COMPRESS_LOGS_AFTER_DAYS, in place.
+
+    Both _state/board-dispatch and _state/board-dispatch-archive. Only a real
+    file named TASK-*.d-<id>.log whose task is settled and whose descriptor shows
+    no live process; `<log>.gz` keeps the mtime of the original so every age
+    rule still reads the same date. The gz is verified against the original
+    before the original is removed. Returns (files, bytes saved)."""
+    cutoff = (time.time() if now is None else now) - COMPRESS_LOGS_AFTER_DAYS * 86400
+    statuses = _settled_statuses(state)
+    count = saved = 0
+    for pool in ("board-dispatch", "board-dispatch-archive"):
+        root = state / pool
+        if root.is_symlink() or not root.is_dir():
+            continue
+        for log in sorted(root.iterdir()):
+            if not JOB_LOG.match(log.name):
+                continue
+            info = log.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
+                continue
+            if statuses.get(log.name.split(".", 1)[0]) not in SETTLED:
+                continue
+            path = log.with_suffix(".dispatch.json")
+            if path.is_symlink():
+                continue
+            try:
+                descriptor = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                descriptor = {}
+            except (OSError, ValueError):
+                continue
+            if not isinstance(descriptor, dict) or _alive(descriptor.get("pid")):
+                continue
+            packed = Path(f"{log}.gz")
+            if packed.is_symlink() or (packed.exists() and not packed.is_file()):
+                continue
+            if not apply:
+                count += 1
+                continue
+            before = _fingerprint(log)
+            if packed.exists() and not _same_bytes(log, packed):
+                continue  # something else is there: keep both, say nothing is lost
+            if not packed.exists():
+                fd, name = tempfile.mkstemp(prefix=f".{packed.name}.tmp-", dir=root)
+                temporary = Path(name)
+                try:
+                    with os.fdopen(fd, "wb") as stream, log.open("rb") as source, \
+                            gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=6) as target:
+                        while chunk := source.read(1 << 20):
+                            target.write(chunk)
+                    with open(temporary, "rb") as stream:
+                        os.fsync(stream.fileno())
+                    if not _same_bytes(log, temporary):
+                        raise OSError("verification failed")
+                    os.utime(temporary, (info.st_atime, info.st_mtime))
+                    os.replace(temporary, packed)
+                    _sync_directory(root)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            if _fingerprint(log) != before:
+                continue  # written to while compressing: keep it, retry next night
+            new_size = packed.stat().st_size
+            log.unlink()
+            count += 1
+            saved += max(info.st_size - new_size, 0)
+    return count, saved
 
 
 def _identity(path: Path) -> tuple:
@@ -203,7 +324,8 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _pack_month(state: Path, pool: str, month: str, files: list[Path]) -> int:
+def _pack_month(state: Path, pool: str, month: str, files: list[Path], *,
+                before_publish=None) -> int:
     """Merge, verify, publish durably, recheck sources, then remove originals."""
     destination = state / f"_archive-{pool}-{month}.tar.zst"
     previous = _identity(destination) if destination.exists() or destination.is_symlink() else None
@@ -253,6 +375,8 @@ def _pack_month(state: Path, pool: str, month: str, files: list[Path]) -> int:
         for path in files:
             if _identity(path) != snapshots[path]:
                 raise ValueError(f"source changed before publication: {path}")
+        if before_publish is not None:
+            before_publish()
         os.replace(packed, destination)
         _sync_directory(state)
         for path in files:
@@ -262,6 +386,69 @@ def _pack_month(state: Path, pool: str, month: str, files: list[Path]) -> int:
         for parent in {p.parent for p in files}:
             _sync_directory(parent)
     return len(files)
+
+
+def pack_gemini_conversations(root: Path, apply: bool = False, *, running_ids, now=None) -> int:
+    """Manually pack idle Gemini pairs under an explicit Antigravity CLI root.
+
+    running_ids() must return a fresh set of active conversation IDs. Unknown
+    activity, SQLite sidecars, links and incomplete pairs all retain the pair.
+    No CLI or scheduled caller until the owner approves this retention policy.
+    """
+    from disk_hygiene import check_wallet_entries, process_idle
+
+    cutoff = (time.time() if now is None else now) - 14 * 86400
+    root = root.resolve(strict=True)
+    conversations, brain = root / "conversations", root / "brain"
+    if any(p.is_symlink() or not p.is_dir() for p in (conversations, brain)):
+        return 0
+
+    def inventory(key):
+        active = running_ids()
+        if active is None or key in active or list(conversations.glob(key + ".db-*")):
+            return None
+        db, folder = conversations / (key + ".db"), brain / key
+        if db.is_symlink() or not db.is_file() or folder.is_symlink() or not folder.is_dir():
+            return None
+        if db.stat().st_mtime >= cutoff or folder.stat().st_mtime >= cutoff:
+            return None
+        if not process_idle(db) or not process_idle(folder):
+            return None
+        try:
+            check_wallet_entries(folder)
+        except OSError:  # a wallet inside, or unreadable: leave this one, do the rest
+            return None
+        files, dirs = [db], [folder]
+        for path in sorted(folder.rglob("*")):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                return None
+            (dirs if path.is_dir() else files).append(path)
+        if any(p.lstat().st_mtime >= cutoff for p in files + dirs):
+            return None
+        return {p: _identity(p) for p in files}, dirs
+
+    count = 0
+    for db in sorted(conversations.glob("*.db")):
+        key = db.stem
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
+            continue
+        snapshot = inventory(key)
+        if snapshot is None:
+            continue
+        files, dirs = snapshot
+        if apply:
+            def recheck():
+                if inventory(key) != snapshot:
+                    raise ValueError("Gemini conversation changed or became active")
+            _pack_month(root, "gemini", key, list(files), before_publish=recheck)
+            # Only remove empty directories. A late addition stays in place.
+            for directory in reversed(dirs):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    break
+        count += 1
+    return count
 
 
 def pack_history(state: Path, apply: bool, *, now: float | None = None) -> int:
@@ -316,10 +503,24 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--registry-days", type=int, default=2)
     ap.add_argument("--dispatch-days", type=int, default=1)
+    ap.add_argument("--compress-logs", action="store_true",
+                    help="only gzip settled job logs older than three days (nightly)")
     args = ap.parse_args()
+    if args.compress_logs:
+        files, saved = compress_job_logs(STATE, args.apply)
+        verb = "compressed" if args.apply else "would compress"
+        print(f"job logs: {verb} {files} settled log(s) older than "
+              f"{COMPRESS_LOGS_AFTER_DAYS} days, {saved / 2**20:.1f} MiB saved")
+        return 0
+    if not REGISTRY.exists() or not DISPATCH.is_dir():
+        print("nothing to archive: no job has run here yet")
+        return 0
     today = dt.date.today()
-    r_moved, r_kept, statuses = archive_registry(today - dt.timedelta(days=args.registry_days), args.apply)
-    d_files, d_tasks, d_kept = archive_dispatch(today - dt.timedelta(days=args.dispatch_days), statuses, args.apply)
+    held = frozenset(_tasks_with_folders())
+    r_moved, r_kept, statuses = archive_registry(
+        today - dt.timedelta(days=args.registry_days), args.apply, held)
+    d_files, d_tasks, d_kept = archive_dispatch(
+        today - dt.timedelta(days=args.dispatch_days), statuses, args.apply, held)
     verb = "moved" if args.apply else "would move"
     print(f"registry: {verb} {r_moved} settled entries, {r_kept} remain")
     print(f"board-dispatch: {verb} {d_files} files from {d_tasks} settled tasks, {d_kept} tasks remain")

@@ -32,12 +32,9 @@ Map a finding to the target program's accepted vulnerability classes, severity l
   (repo@commit, deployed address, host or build, binary hash); the PoC forms the program's own text
   accepts; and the forms it explicitly forbids, each tied to the clause that says so.
 - **Where the program is silent, write "not stated" — never infer a restriction.** A generic or
-  internal grading heuristic is not a program rule. Do not conclude from one that a live-chain
-  transaction, a particular tool, or a production crash is required when the program's published
-  text asks only for a working proof of concept. Inferring such a requirement has already sent a
-  campaign chasing evidence nobody asked for.
+  internal grading heuristic is not a program rule.
 
-## Payout topology (AUD-11)
+## Payout topology
 
 There is **no universal severity-to-dollar table** — rewards are program-specific. Record, alongside
 the rubric:
@@ -51,19 +48,12 @@ marginal_reward_notes: duplicate handling, pool dilution/uniqueness rules, PoC e
 **Payout topology is an operator SELECTION fact, never a pre-hunt kill list.** It informs which
 program to enter; it never prunes what may be hunted, chained, or banked inside one.
 
-### `critical_only` programs — the disqualifier checklist (AUD-12)
+### `critical_only` programs — the disqualifier checklist
 
-On a `critical_only` program the grader closes a genuine sub-Critical finding as *Informative*, not
-out-of-scope, when “the trigger is not attacker-controlled, impact is off-chain/liveness/MEV, PoC
-exercises out-of-scope contracts, or the finding requires developer error as proximate cause.”
-Produce this checklist at Phase 1, so the hunt aims at the step function rather than discovering it at
-submission time. The finding must survive all four:
+A `critical_only` program pays nothing for a real bug below Critical. Read its own text for what does
+not count, and make a checklist before the hunt starts, not at submission time. Write one line per exclusion that the
+program itself lists, and test the finding against every line. Two questions fit any program: does an
+unprivileged attacker trigger it, and does the loss the program pays for really happen in the PoC?
 
-- **Attacker-controlled trigger** — not a privileged, accidental, or operator-only one.
-- **Direct user fund loss or permanent lock** — not liveness, not MEV, not off-chain, and not a
-  protocol-insolvency abstraction.
-- **In-scope-only PoC surface** — the PoC exercises no out-of-scope contract.
-- **No dependence on an assumed developer or configuration error** as proximate cause.
-
-This is `impact-validator`'s G1 applied with the program's own words. It sets what a hunt aims at; it
-is not a fifth exclusion ground and it never removes a banked primitive.
+This is G1 of the impact bar in `systematic-attacking`, applied with the program's own
+words. It sets what a hunt aims at; it never removes a banked primitive.

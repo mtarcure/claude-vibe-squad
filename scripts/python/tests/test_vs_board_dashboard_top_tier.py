@@ -25,12 +25,14 @@ import importlib.util
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DASHBOARD = REPO_ROOT / "bin" / "vs-board-dashboard.py"
@@ -75,13 +77,13 @@ TRUE = _load(VS_DASH_COLOR="1", VS_DASH_TRUECOLOR="1")
 C256 = _load(VS_DASH_COLOR="1", VS_DASH_TRUECOLOR="0")
 PLAIN = _load(NO_COLOR="1")
 
-MAX_PROFILE = {"profile_id": "claude.opus55.max", "lane": "claude",
+MAX_PROFILE = {"profile_id": "claude.opus56.max", "lane": "claude",
                "model_id": "claude-opus-5-5", "effort": "max", "flags": "none",
                "usage": "primary"}
 ULTRA_PROFILE = {"profile_id": "codex.sol.ultra", "lane": "codex",
                  "model_id": "gpt-5.6-sol", "effort": "max", "flags": "ultra",
                  "usage": "escalation"}
-NORMAL_PROFILE = {"profile_id": "claude.opus55.high", "lane": "claude",
+NORMAL_PROFILE = {"profile_id": "claude.opus56.high", "lane": "claude",
                   "model_id": "claude-opus-5-5", "effort": "high", "flags": "none",
                   "usage": "primary"}
 
@@ -90,7 +92,7 @@ def _card(module, profile, phase=0, cw=46):
     """One rendered card. Every input is pinned, so two renders of the same
     (profile, phase) are byte-identical and only the cue can move."""
     spawn = {
-        "task_id": "TASK-TEST-0001", "lane": "claude", "specialist": "ui-engineer",
+        "task_id": "TASK-TEST-0001", "lane": "claude", "specialist": "light",
         "started": str(module.NOW - 90), "pid": "0",
         "log": "/nonexistent/vs-dash-top-tier.log",
         "summary": "a task", "model": "claude-opus-5-5", "profile": profile,
@@ -103,26 +105,25 @@ def _plainify(module, rows):
 
 
 class TopTierSelectionTest(unittest.TestCase):
-    def test_operator_approved_model_upgrades_and_advisor_routes(self) -> None:
+    def test_operator_approved_model_upgrades_and_work_type_routes(self) -> None:
         with REGISTRY.open(newline="") as stream:
             profiles = {row["profile_id"]: row for row in csv.DictReader(stream, delimiter="\t")}
         self.assertEqual(profiles["codex.terra.default"]["model_id"], "gpt-6.1-terra")
         self.assertEqual(profiles["claude.haiku.default"]["model_id"], "claude-haiku-5-5")
         fable = [row for name, row in profiles.items() if name.startswith("claude.fable.")]
-        self.assertEqual(len(fable), 3)
-        self.assertEqual({row["model_id"] for row in fable}, {"claude-fable-5-1"})
+        self.assertEqual({row["effort"] for row in fable}, {"high", "xhigh", "max"})
+        self.assertEqual({row["model_id"] for row in fable}, {"claude-fable-5-2"})
         self.assertEqual({row["lane"] for row in profiles.values()},
                          {"codex", "claude", "gemini", "grok"})
         with (REGISTRY.parents[1] / "specialist-runtime-map.tsv").open(newline="") as stream:
             routes = {row["specialist"]: row for row in csv.DictReader(stream, delimiter="\t")}
-        for role, field, expected in (
-            ("exodia", "backup_profile", "claude.opus55.high"),
-            ("exodia", "review_profile", "claude.opus55.max"),
-            ("kestrel", "primary_profile", "claude.opus55.high"),
-            ("kestrel", "escalate_profile", "claude.opus55.max"),
-            ("vega", "backup_profile", "claude.opus55.high"),
+        for work_type, field in (
+            ("build", "escalate_profile"),
+            ("light", "backup_profile"),
+            ("media", "review_profile"),
+            ("security", "review_profile"),
         ):
-            self.assertEqual(routes[role][field], expected)
+            self.assertEqual(routes[work_type][field], "claude.opus56.high")
 
     """Effort and flags decide, never the profile name."""
 
@@ -139,15 +140,15 @@ class TopTierSelectionTest(unittest.TestCase):
             self.assertTrue(
                 row["effort"] == "max" or "ultra" in row["flags"], row["profile_id"]
             )
-        self.assertIn("claude.opus55.max", [r["profile_id"] for r in top])
+        self.assertIn("claude.opus56.max", [r["profile_id"] for r in top])
         self.assertIn("codex.sol.ultra", [r["profile_id"] for r in top])
-        self.assertIn("claude.opus55.xhigh", [r["profile_id"] for r in rest])
-        self.assertIn("gemini.argon.high", [r["profile_id"] for r in rest])
+        self.assertIn("claude.opus56.xhigh", [r["profile_id"] for r in rest])
+        self.assertIn("gemini.carbon.high", [r["profile_id"] for r in rest])
 
     def test_profiles_that_do_not_exist_yet_are_classified_by_their_columns(self) -> None:
         """The stated requirement: a later *.opus55.max / *.sol6.ultra must light
         up with no edit to the dashboard."""
-        future_max = {"profile_id": "claude.opus55.max", "effort": "max", "flags": "none"}
+        future_max = {"profile_id": "claude.opus56.max", "effort": "max", "flags": "none"}
         future_ultra = {"profile_id": "codex.sol6.ultra", "effort": "max", "flags": "ultra"}
         self.assertTrue(TRUE._is_top_tier(future_max))
         self.assertTrue(TRUE._is_top_tier(future_ultra))
@@ -207,8 +208,8 @@ class ProfileResolutionTest(unittest.TestCase):
         return row["profile_id"] if row else None
 
     def test_a_dispatched_profile_resolves_to_its_exact_registry_row(self) -> None:
-        for profile_id, lane in (("claude.opus55.max", "claude"),
-                                 ("claude.opus55.high", "claude"),
+        for profile_id, lane in (("claude.opus56.max", "claude"),
+                                 ("claude.opus56.high", "claude"),
                                  ("codex.sol.ultra", "codex")):
             with self.subTest(profile_id=profile_id):
                 task_id = f"TASK-2026-09-23-{profile_id.replace('.', '')}"
@@ -216,10 +217,10 @@ class ProfileResolutionTest(unittest.TestCase):
                 self.assertEqual(self._resolve(task_id), profile_id)
 
     def test_same_lane_and_model_still_separates_the_effort_tiers(self) -> None:
-        """claude.opus55.max and claude.opus55.high pin the same model. The model
+        """claude.opus56.max and claude.opus56.high pin the same model. The model
         name can never tell them apart -- only the profile digest can."""
-        self._write_context("TASK-A", "d-1", self._digest_for("claude.opus55.max", "claude"))
-        self._write_context("TASK-B", "d-1", self._digest_for("claude.opus55.high", "claude"))
+        self._write_context("TASK-A", "d-1", self._digest_for("claude.opus56.max", "claude"))
+        self._write_context("TASK-B", "d-1", self._digest_for("claude.opus56.high", "claude"))
         table = self.module._profile_by_bundle()
         digests = self.module._selected_model_digests(["TASK-A", "TASK-B"])
         self.assertTrue(self.module._is_top_tier(table[digests["TASK-A"]]))
@@ -233,10 +234,10 @@ class ProfileResolutionTest(unittest.TestCase):
 
     def test_the_newest_attempt_wins(self) -> None:
         self._write_context("TASK-RETRY", "d-old",
-                            self._digest_for("claude.opus55.high", "claude"), mtime=1_000_000)
+                            self._digest_for("claude.opus56.high", "claude"), mtime=1_000_000)
         self._write_context("TASK-RETRY", "d-new",
-                            self._digest_for("claude.opus55.max", "claude"), mtime=2_000_000)
-        self.assertEqual(self._resolve("TASK-RETRY"), "claude.opus55.max")
+                            self._digest_for("claude.opus56.max", "claude"), mtime=2_000_000)
+        self.assertEqual(self._resolve("TASK-RETRY"), "claude.opus56.max")
 
     def test_a_missing_registry_disables_the_cue_instead_of_crashing(self) -> None:
         (self.vault / "shared" / "registries" / "profiles.tsv").unlink()
@@ -371,9 +372,9 @@ class EndToEndPlainTest(unittest.TestCase):
         (self.vault / "shared" / "registries" / "profiles.tsv").write_bytes(
             REGISTRY.read_bytes()
         )
-        profile = dcb._profile_row(self.vault, lane="claude", profile_id="claude.opus55.max")  # noqa: SLF001
+        profile = dcb._profile_row(self.vault, lane="claude", profile_id="claude.opus56.max")  # noqa: SLF001
         digest = dcb._sha256_bytes(  # noqa: SLF001
-            dcb._canonical_json({"profile_id": "claude.opus55.max", "profile": profile})  # noqa: SLF001
+            dcb._canonical_json({"profile_id": "claude.opus56.max", "profile": profile})  # noqa: SLF001
         )
         (self.vault / "_state" / "board-dispatch" / f"{self.SPAWN}.d-1.context.json").write_text(
             json.dumps({"authority": {"selected_model_sha256": digest}}), encoding="utf-8"
@@ -382,9 +383,9 @@ class EndToEndPlainTest(unittest.TestCase):
     def _render(self, **env):
         started = int(time.time()) - 60
         stream = (
-            f"@SPAWN\t{self.SPAWN}\tclaude\tui-engineer\t{started}\t0\t/nonexistent\tclaude-opus-5\n"
+            f"@SPAWN\t{self.SPAWN}\tclaude\tlight\t{started}\t0\t/nonexistent\tclaude-opus-5\n"
             "@SUMMARY\ta top-tier task\n"
-            "@SPAWN\tTASK-2026-09-23-0002-normal\tclaude\tbackend-engineer\t"
+            "@SPAWN\tTASK-2026-09-23-0002-normal\tclaude\tbuild\t"
             f"{started}\t0\t/nonexistent\tclaude-opus-5\n"
             "@SUMMARY\tan ordinary task\n"
         )
@@ -411,7 +412,7 @@ class EndToEndPlainTest(unittest.TestCase):
                 out = self._render(**env)
                 self.assertNotIn("\033", out)
                 self.assertIn("◆ MAX", out)          # the cue survives as text
-                self.assertIn("ui-engineer", out)
+                self.assertIn("light", out)
 
     def test_control_the_escape_check_can_see_escape_codes(self) -> None:
         """Without this, "no escape codes" would pass on an empty frame."""
@@ -422,6 +423,217 @@ class EndToEndPlainTest(unittest.TestCase):
     def test_only_the_top_tier_card_carries_the_marker(self) -> None:
         out = self._render()
         self.assertEqual(out.count("◆ MAX"), 1)
+
+
+class LaneCardsTest(unittest.TestCase):
+    """A worker's lane selects its card independently of the work type."""
+
+    POLLER = REPO_ROOT / "bin" / "vs-lane-status.sh"
+    LANES = ("codex", "gpt-codex", "claude", "gemini", "grok")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.vault = Path(self.tmp.name) / "vault"
+        (self.vault / "_state" / "chrono").mkdir(parents=True)
+        (self.vault / "shared").mkdir()
+        (self.vault / "shared" / "cards").symlink_to(REPO_ROOT / "shared" / "cards")
+        (self.vault / "shared/specialist-runtime-map.tsv").write_bytes(
+            (REPO_ROOT / "shared/specialist-runtime-map.tsv").read_bytes())
+        self.swarm = Path(self.tmp.name) / "vs-swarm.status"
+
+    def _labels(self, lane):
+        card = self.vault / "shared/cards" / f"{lane.removeprefix('gpt-')}.card"
+        header, _ = card.read_text(encoding="utf-8").split("---idle---")
+        return dict(line.split(": ", 1) for line in header.splitlines())
+
+    def _job(self, lane, specialist, cw=46):
+        spawn = {"task_id": "TASK-X", "lane": lane, "specialist": specialist,
+                 "started": str(PLAIN.NOW - 60), "pid": "0", "log": "/nonexistent",
+                 "summary": "a task", "model": "a-model"}
+        return PLAIN._render_card(spawn, cw)
+
+    def _frame(self, *jobs, **env):
+        stream = "".join(
+            f"@SPAWN\tTASK-{i}\t{lane}\t{specialist}\t{int(time.time()) - 60}\t0\t/nonexistent\tm\n"
+            f"@SUMMARY\tjob {i}\n" for i, (lane, specialist) in enumerate(jobs))
+        stream += f"@DONE\t{int(time.time())}\tTASK-OLD\tcodex\tbuild\tcomplete\t5\t-\n"
+        result = subprocess.run(
+            [sys.executable, str(DASHBOARD), "--stdin"],
+            input=stream, capture_output=True, text=True, timeout=60,
+            env={**os.environ, "NO_COLOR": "1", "VAULT_ROOT": str(self.vault),
+                 "VS_DASH_WIDTH": "50", "VS_DASH_HEIGHT": "40", "VS_DASH_CAPACITY": "10",
+                 "VS_DASH_HITMAP": str(self.vault / "hitmap.tsv"),
+                 "VS_SWARM_STATUS": str(self.swarm),
+                 "VS_DASH_HISTSTATE": str(self.vault / "hist.state"),
+                 "VS_DASH_MODELSTATE": str(self.vault / "model.json"), **env},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def _ask_the_owner(self, count):
+        (self.vault / "_state" / "chrono" / "awaiting-operator.md").write_text(
+            "# Open questions\n" + "".join(
+                f"- 2026-12-23T10:0{i}:00Z | Question {i}? | chat\n" for i in range(count)),
+            encoding="utf-8")
+
+    def test_every_lane_shows_its_installed_card_and_the_type(self) -> None:
+        for lane in self.LANES:
+            labels = self._labels(lane)
+            for work_type in ("light", "build", "media", "security"):
+                with self.subTest(lane=lane, type=work_type):
+                    rows = self._job(lane, work_type)
+                    self.assertIn(f"{labels['motif']} {labels['name']}", rows[1])
+                    self.assertTrue(rows[7].startswith(f"│{work_type} "), rows[7])
+
+    def test_a_name_too_long_for_the_card_becomes_the_short_one(self) -> None:
+        (self.vault / "codex.card").write_text("name: A long display name\nshort: Code\n")
+        with mock.patch.object(PLAIN, "CARDS", self.vault):
+            row = self._job("gpt-codex", "build", cw=26)[1]
+            self.assertIn("Code", row)
+            self.assertNotIn("A long", row)
+            self.assertNotIn("…", row)
+
+    def test_public_drawings_reach_the_board_intact(self) -> None:
+        public = REPO_ROOT / "tools/export/public-cards"
+        cards = public if public.is_dir() else REPO_ROOT / "shared/cards"
+        with mock.patch.object(PLAIN, "CARDS", cards):
+            for lane in self.LANES:
+                with self.subTest(lane=lane):
+                    slug = lane.removeprefix("gpt-")
+                    art = (cards / f"{slug}.card").read_text().split("---active---\n")[1]
+                    rows = self._job(lane, "build")
+                    self.assertEqual({PLAIN._dwidth(row) for row in rows}, {48})
+                    self.assertIn(slug.title(), rows[1])
+                    self.assertEqual([row[1:14] for row in rows[1:7]], art.splitlines())
+                    self.assertIn("build", rows[7])
+
+    def test_there_is_no_robot_on_the_board(self) -> None:
+        """Owner, 2026-12-23: robot pictures are overused. Codex builds, so it gets a laptop."""
+        rows = self._job("codex", "build")
+        self.assertNotIn("\N{ROBOT FACE}", "".join(rows))
+        self.assertIn("\N{PERSONAL COMPUTER} codex", "".join(rows))
+        self.assertEqual({PLAIN._dwidth(row) for row in rows}, {48})
+
+    def test_an_unknown_lane_shows_its_plain_name(self) -> None:
+        rows = self._job("newlane", "build")
+        self.assertEqual({PLAIN._dwidth(row) for row in rows}, {48})
+        self.assertIn("• newlane", rows[1])
+
+    def test_the_head_counts_and_chrono_is_not_on_the_board(self) -> None:
+        """Chrono sits in the window beside the board."""
+        self._ask_the_owner(3)
+        for label, jobs, running in (("busy", [("gpt-codex", "build"), ("grok", "light")], "2 running / 10"),
+                                     ("idle", [], "0 running / 10")):
+            with self.subTest(board=label):
+                out = self._frame(*jobs)
+                self.assertIn(f"{running} · ◆ 3 waiting for you", out.splitlines()[0])
+                self.assertNotIn("chrono", out.replace(" ", "").lower())
+        self.assertIn("No workers running", out)
+        self.assertIn("10 slots free", out)
+        self._ask_the_owner(0)
+        self.assertIn("nothing waiting for you", self._frame().splitlines()[0])
+
+    def test_a_question_noted_without_seconds_is_counted_too(self) -> None:
+        """The status bar said 11 and the board 10: one line had only hours and minutes."""
+        path = self.vault / "_state" / "chrono" / "awaiting-operator.md"
+        path.write_text("- 2026-12-23T01:17Z | One? | chat\n- 2026-12-23T07:13:52Z | Two? | chat\n", encoding="utf-8")
+        self.assertIn("2 waiting for you", self._frame())
+
+    def test_the_waiting_count_agrees_with_the_status_bar(self) -> None:
+        """bin/vs-needs-you-segment.sh counts the same file; two answers would confuse."""
+        for directory in ("bin", "shared"):
+            (self.vault / directory).mkdir(exist_ok=True)
+        self._ask_the_owner(2)
+        questions = self.vault / "_state" / "chrono" / "awaiting-operator.md"
+        questions.write_text(questions.read_text() + (
+            "- 2026-12-23T10:00:00.25+00:00 | Fraction and offset? | chat\n"
+            "- 2026-99-99T10:00:00Z | No such day? | chat\n"
+            "- 2026-12-23T10:00:00Z | No place |  \n- not an entry\n"), encoding="utf-8")
+        for name in ("bin/vs-needs-you-segment.sh", "shared/repo-root.sh"):
+            (self.vault / name).write_bytes((REPO_ROOT / name).read_bytes())
+        bar = subprocess.run(["/bin/bash", str(self.vault / "bin/vs-needs-you-segment.sh")],
+                             env={**os.environ, "VAULT_ROOT": str(self.vault)},
+                             capture_output=True, text=True, timeout=30).stdout
+        self.assertIn("needs you: 3 ", bar)
+        self.assertIn("3 waiting for you", self._frame())
+
+    def test_the_head_never_scrolls_off_the_pane(self) -> None:
+        """A frame taller than the pane scrolls it, and the head goes first. What gives
+        way is the oldest cards: the newest job and the recent line must stay."""
+        self._ask_the_owner(1)
+        for width, height, fit in ((50, 27, 2), (32, 27, 2), (50, 26, 1), (50, 14, 0), (50, 40, 3)):
+            for count in (0, 1, 2, 3, 6):
+                with self.subTest(width=width, height=height, jobs=count):
+                    out = self._frame(*[("claude", "build")] * count, VS_DASH_INPLACE="1",
+                                      VS_DASH_WIDTH=str(width), VS_DASH_HEIGHT=str(height))
+                    self.assertLess(out.count("\n"), height)
+                    self.assertLessEqual(max(PLAIN._dwidth(re.sub(r"\033\[[HJK]", "", row))
+                                             for row in out.split("\n")), width)
+                    self.assertIn(f"{count} running / 10", out)
+                    self.assertIn("1 waiting", out)
+                    self.assertIn("recent spawns (1)", out)
+                    shown = [i for i in range(count) if f"job {i}" in out]
+                    self.assertEqual(shown, list(range(max(0, count - fit), count)))
+                    self.assertEqual(out.count("╭"), out.count("╰"))
+                    if count > fit:
+                        self.assertIn(f"{count - fit} not shown", out)
+                    else:
+                        self.assertNotIn("not shown", out)
+
+    def test_the_head_fits_a_narrow_pane(self) -> None:
+        self._ask_the_owner(4)
+        head = self._frame(*[("claude", "build")] * 2, VS_DASH_WIDTH="32").splitlines()[:2]
+        self.assertLessEqual(max(PLAIN._dwidth(row) for row in head), 32)
+        self.assertIn("2 running", head[0])
+        self.assertIn("4 waiting", head[0])
+
+    def test_a_click_still_lands_on_the_right_card(self) -> None:
+        for height, tasks in (("27", ["TASK-1", "TASK-2"]), ("60", ["TASK-0", "TASK-1", "TASK-2"])):
+            with self.subTest(height=height):
+                rows = self._frame(("claude", "build"), ("grok", "light"), ("gemini", "media"),
+                                   VS_DASH_HEIGHT=height).splitlines()
+                hits = [line.split("\t") for line in (self.vault / "hitmap.tsv").read_text().splitlines()]
+                self.assertEqual([hit[4] for hit in hits], tasks + ["@HISTORY"])
+                for y0, y1, _x0, _x1, task, _log in hits[:-1]:
+                    card = rows[int(y0):int(y1)]
+                    self.assertTrue(card[0].startswith("╭") and card[-1].startswith("╰"), card)
+                    self.assertIn(f"job {task[-1]}", "\n".join(card))
+                self.assertIn("recent spawns", rows[int(hits[-1][0])])
+
+    def _poll(self, tasks=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("VS_")}
+        if tasks is not None:
+            listing = Path(self.tmp.name) / "tasks.json"
+            listing.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+            env["VS_DAEMON_TASKS_FILE"] = str(listing)
+        subprocess.run(["/bin/bash", str(self.POLLER)], check=True, capture_output=True, timeout=30,
+                       env={**env, "VAULT_ROOT": str(self.vault), "VS_STATUS_ONCE": "1",
+                            "VIBESQUAD_STATUS_DIR": self.tmp.name,
+                            "PANEL_ACTIVITY_DIR": str(self.vault / "none"),
+                            "CHRONO_DOCTOR_LOG_DIR": str(self.vault / "none")})
+        return self.swarm.read_text(encoding="utf-8")
+
+    def test_the_status_bar_shows_the_card_label_and_type(self) -> None:
+        self._frame(("gpt-codex", "build"), ("claude", "security"), ("newlane", "light"))
+        bar = self.swarm.read_text(encoding="utf-8")
+        codex = self._labels("codex")["short"]
+        claude = self._labels("claude")["short"]
+        for tag in (f"{codex} · build", f"{claude} · security", "newlane · light"):
+            self.assertIn(tag, bar)
+        polled = self._poll([{"lane": "gpt-codex", "state": "running", "specialist": "build",
+                              "started_at_epoch": 1}])
+        self.assertIn(f"{codex} · build", polled)
+
+    def test_the_poller_leaves_a_fresh_board_line_alone(self) -> None:
+        """Both write vs-swarm.status every second. The poller cannot see board jobs,
+        so its idle clock used to replace the names half of the time."""
+        self._frame(("gpt-codex", "build"))
+        label = self._labels("codex")["short"]
+        self.assertIn(f"{label} · build", self._poll())
+        # Control: nobody is drawing the board, so the old line must not stay.
+        os.utime(self.swarm, (time.time() - 60,) * 2)
+        self.assertNotIn(label, self._poll())
 
 
 if __name__ == "__main__":

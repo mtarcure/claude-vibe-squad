@@ -10,7 +10,7 @@ Break a broad goal into shippable slices, each with its own pass/fail check, its
 
 ## When to use
 - An ask is too large to verify in one pass, or its edges are fuzzy ("improve X", "add support for Y").
-- A task will be split across specialists or dispatches and each piece needs an enforceable write scope.
+- A task will be split across workers or dispatches and each piece needs an enforceable write scope.
 - A packet's success criteria read as activities ("investigate", "refactor") rather than observable outcomes.
 
 ## Inputs

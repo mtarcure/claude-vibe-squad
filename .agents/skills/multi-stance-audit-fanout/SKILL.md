@@ -1,21 +1,21 @@
 ---
 name: multi-stance-audit-fanout
 audience: specialist
-description: "Use after automated EVM review has left a small Solidity target needing human-style logic coverage—prepare one source bundle for eight isolated audit stances, then, as the appointed coordinator, deduplicate their returned leads and detect composite chains. Specialists package and consolidate; Chrono alone dispatches the stance packets."
+description: "Use after automated EVM review has left a small Solidity target needing human-style logic coverage—prepare one source bundle for eight isolated audit stances, then, as the appointed coordinator, deduplicate their returned leads and detect composite chains. Workers package and consolidate; Chrono alone dispatches the stance packets."
 ---
 
 <!-- inspired by pashov/skills:solidity-auditor (MIT); recast Chrono-orchestrated -->
 
 # multi-stance-audit-fanout
 
-Stance-based audit fan-out. Eight specialist personas read the same Solidity source through
+Stance-based audit fan-out. Eight reader personas read the same Solidity source through
 different mental models; findings are then deduplicated by group key with composite-chain
 detection. Distinct from `evm-audit-flow` (tool pipeline) — this fans out *human-style review*
 across audit lenses to catch logic bugs no detector finds.
 
 **Orchestration model (read first).** This is a **Chrono-orchestrated** fan-out. Workers
 NEVER self-spawn, launch a model CLI, or dispatch sub-agents — that is Chrono's job. A
-security-analyst worker does NOT run the eight stances itself. Instead this skill defines (a)
+`security` worker does NOT run the eight stances itself. Instead this skill defines (a)
 the stance roster + briefs, (b) the source bundle, and (c) the dedup/promotion method, so a
 worker can either **surface the fan-out as a need** (`## NEEDS FROM CHRONO: dispatch the 8
 stance packets over <bundle>`) or, when acting AS the Chrono-appointed coordinator, dedup the
@@ -80,7 +80,7 @@ Each stance gets the SAME source bundle plus its own role brief. The eight stanc
    chain is traced in source, OR (b) `[stances: 2+]` agree even when one stance demoted. Never
    promote on stance-count alone without source-level confirmation.
 7. **Hand off.** Send the deduplicated finding set to the multi-model FP-filter and then
-   `impact-validator` (G1–G4) before recording — stance diversity catches different bugs than
+   a separate `security` worker who did not write it (G1–G4) before recording — stance diversity catches different bugs than
    model diversity does, and reachability alone does not pay.
 
 ## Anti-patterns
@@ -94,8 +94,7 @@ Each stance gets the SAME source bundle plus its own role brief. The eight stanc
 
 ## Recording (chrono-vault)
 
-The task packet's injected memory contract owns the exact call shape, sequence, and fields - see
-`wirework-reflect`. Do not copy a `record(...)` example or add fields (including `source_task`) from
+The task packet's injected memory contract owns the exact call shape, sequence, and fields. Do not copy a `record(...)` example or add fields (including `source_task`) from
 memory; the server binds them, and a baked example violates the run's authenticated schema. Memory is
 best-effort telemetry and never gates the work. What is worth recording here is the task-specific
 outcome: stance count, raw/merged finding counts, chains, leads promoted, bundle path.

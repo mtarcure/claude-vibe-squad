@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,13 +12,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 PYTHON_DIR = ROOT / "scripts" / "python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
-from chrono_state import thread_charters, workboard  # noqa: E402
+from chrono_state import decisions, thread_charters, workboard  # noqa: E402
 
 
 CHARTER_APPEND = ROOT / "bin" / "charter-append.sh"
@@ -88,6 +91,85 @@ class CharterAppendWrapperTests(WrapperFixture):
         self.assertEqual((event["status"], event["home"], event["scope"]), ("confirmed", "product", ["atlas"]))
         self.assertEqual(event["statement"], "Keep Atlas")
         self.assertIn(f"| FOLD | {text}", self.charter.read_text(encoding="utf-8"))
+
+    def test_decision_can_name_the_decision_it_replaces(self) -> None:
+        first = self.payload(self.run_wrapper(CHARTER_APPEND, "atlas", "DECISION", "Ship Friday — why: a; resume: b"))
+        second = self.run_wrapper(
+            CHARTER_APPEND, "atlas", "DECISION", "Ship Monday — why: c; resume: d",
+            "--replaces", str(first["decision_id"]),
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.payload(second)["replaces"], [first["decision_id"]])
+        lines = [json.loads(line) for line in self.journal.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(lines[1]["supersedes"], [first["decision_id"]])
+
+    def _older_decisions(self) -> None:
+        """A dozen decisions about other things, so that shared words carry some weight."""
+        things = ("ovens", "napkins", "parking", "music", "opening hours", "coupons",
+                  "delivery bikes", "uniforms", "chairs", "newsletter", "gift cards", "recycling")
+        with self.journal.open("a", encoding="utf-8") as journal:
+            for number, thing in enumerate(things):
+                journal.write(json.dumps({
+                    "decision_id": f"DEC-other-{number}", "status": "confirmed", "home": "product",
+                    "statement": f"Owner picked a new supplier for the {thing}.", "scope": ["atlas"],
+                    "source_turn_ids": [], "supersedes": [], "timestamp": "2026-12-01T10:00:00Z",
+                }) + "\n")
+
+    def _decide(self, text: str) -> dict[str, object]:
+        result = self.run_wrapper(CHARTER_APPEND, "atlas", "DECISION", f"{text} — why: owner said so; resume: build it")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.payload(result)
+
+    def _current(self) -> set[str]:
+        with mock.patch.object(decisions, "DECISIONS_FILE", self.journal):
+            return {event["decision_id"] for event in decisions.active_decisions()}
+
+    def test_a_changed_mind_is_shown_the_older_decision_and_can_mark_it(self) -> None:
+        """1,295 decisions were saved and 48 marked as replaced; nobody was shown the older one."""
+        self._older_decisions()
+        first = self._decide("The main feature of release 1.4 is the loyalty card")
+        self.assertNotIn("similar_current_decisions", first)
+        second = self._decide("The main feature of release 1.4 is the weekend menu")
+        shown = second["similar_current_decisions"]
+        self.assertEqual([item["decision_id"] for item in shown], [first["decision_id"]])
+        self.assertEqual(shown[0]["statement"], "The main feature of release 1.4 is the loyalty card")
+        self.assertRegex(shown[0]["date"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(second["if_this_replaces_one"],
+                         f"../bin/charter-append.sh replaces {second['decision_id']} <older DEC-id>")
+        # Nothing changes until Chrono says so.
+        self.assertIn(first["decision_id"], self._current())
+        done = self.run_wrapper(CHARTER_APPEND, "replaces", str(second["decision_id"]), str(first["decision_id"]))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.payload(done)["replaces"], [first["decision_id"]])
+        current = self._current()
+        self.assertNotIn(first["decision_id"], current)
+        self.assertIn(second["decision_id"], current)
+
+    def test_a_decision_about_something_else_shows_nothing(self) -> None:
+        self._older_decisions()
+        self._decide("The main feature of release 1.4 is the loyalty card")
+        report = self._decide("Refunds above fifty dollars need a phone call")
+        self.assertNotIn("similar_current_decisions", report)
+        self.assertNotIn("if_this_replaces_one", report)
+
+    def test_replaces_refuses_what_is_not_current(self) -> None:
+        self._older_decisions()
+        new = str(self._decide("The main feature of release 1.4 is the weekend menu")["decision_id"])
+        before = self.journal.read_text(encoding="utf-8")
+        for ids in ((new, "DEC-nobody"), ("DEC-nobody", "DEC-other-1"), (new, new)):
+            result = self.run_wrapper(CHARTER_APPEND, "replaces", *ids)
+            self.assertEqual(result.returncode, 3, ids)
+            self.assertIn("ERROR", result.stderr)
+        self.assertEqual(self.journal.read_text(encoding="utf-8"), before)
+
+    def test_a_broken_hint_never_costs_the_decision(self) -> None:
+        output = io.StringIO()
+        with mock.patch.object(decisions, "DECISIONS_FILE", self.journal), \
+                mock.patch.object(decisions, "similar_current", side_effect=RuntimeError("no full text search here")), \
+                contextlib.redirect_stdout(output):
+            code = thread_charters.main(["append", "--root", str(self.root), "atlas", "DECISION", RECEIPT])
+        self.assertEqual(code, 0)
+        self.assertIn(json.loads(output.getvalue())["decision_id"], self._current())
 
     def test_queue_kind_is_one_quoted_argument(self) -> None:
         result = self.run_wrapper(CHARTER_APPEND, "atlas", "QUEUE Q-003", RECEIPT)

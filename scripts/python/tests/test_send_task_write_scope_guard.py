@@ -30,6 +30,8 @@ class WriteScopeGuardTests(unittest.TestCase):
             'is_compatibility_namespace() { [[ "$1" == coding ]]; }\n',
             encoding="utf-8",
         )
+        table = "shared/specialist-runtime-map.tsv"
+        (root / table).write_bytes((ROOT / table).read_bytes())
         body = root / "body.md"
         body.write_text(body_text, encoding="utf-8")
         executables = {
@@ -43,6 +45,7 @@ class WriteScopeGuardTests(unittest.TestCase):
             executable.chmod(0o755)
         wrapper = WRAPPER
         if source is not None:
+            (root / "python").symlink_to(ROOT / "scripts/python", target_is_directory=True)
             wrapper = root / "send-task.sh"
             wrapper.write_text(source, encoding="utf-8")
         environment = {
@@ -50,14 +53,15 @@ class WriteScopeGuardTests(unittest.TestCase):
             "VAULT_ROOT": str(root),
             "TMPDIR": str(root / "tmp"),
             "REVIEWS": "none",
+            "RISK": "[]",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         if scope is not None:
             environment["WRITE_SCOPE"] = scope
         if override is not None:
             environment["WRITE_SCOPE_BODY_ONLY_OK"] = override
-        command = ["bash", str(wrapper), "coding", str(body), "backend-engineer",
-                   "gpt-codex", "--mode", "modeless"]
+        command = ["bash", str(wrapper), "coding", str(body), "build",
+                   "gpt-codex"]
         if dry_run:
             command.append("--dry-run")
         result = subprocess.run(command, env=environment, capture_output=True,

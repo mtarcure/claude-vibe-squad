@@ -10,9 +10,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / "scripts/python"))
+import disk_hygiene as hygiene
+
 TASK = "TASK-disk-fixture"
 ATTEMPT = "d-00000000000000000000000000000001"
 # Execute the real helper, replacing only the filesystem's free-byte reading.
@@ -29,6 +33,114 @@ def fixture_usage(root):
 shutil.disk_usage = fixture_usage
 exec(compile(source, sys.argv[0], "exec"))
 '''
+
+
+class WalletProtectionTests(unittest.TestCase):
+    """Wallet contents must veto deletion of the whole candidate tree."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="disk-wallets-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        from test_disk_hygiene_local_config import provision_config
+        provision_config(self.root)
+        (self.root / "_state/board-dispatch").mkdir()
+        (self.root / "_state/active-tasks.json").write_text("{}")
+        self.pool = self.root / "tmp"
+        self.pool.mkdir()
+        self.now = time.time()
+        for patch in (
+            mock.patch.dict(os.environ, SQUAD_TEST_ISOLATION="1",
+                            BOARD_TMP_ROOT=str(self.pool)),
+            mock.patch.object(hygiene, "idle_path", return_value=True),
+            mock.patch.object(hygiene, "process_idle", return_value=True),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def age(self, path):
+        for item in [*path.rglob("*"), path]:
+            os.utime(item, (self.now - 3 * 86400,) * 2)
+
+    def sweep_with_control(self):
+        control = self.pool / "vs-worker-control"
+        control.mkdir()
+        payload = control / "unrelated.tmp"
+        payload.write_text("disposable fixture")
+        self.age(control)
+        hygiene.sweep_test_tmp(self.root, self.now)
+        self.assertFalse(payload.exists())
+        self.assertFalse(control.exists())
+
+    def test_each_wallet_file_survives_at_top_and_three_levels_deep(self):
+        for index, name in enumerate(("wallet.enc", "wallet-key-fixture", "test.gloam.enc",
+                                      "login.keychain-db", "wallet.key")):
+            for depth in (0, 3):
+                with self.subTest(name=name, depth=depth):
+                    candidate = self.pool / f"vs-worker-wallet-{index}-{depth}"
+                    parent = candidate.joinpath(*[f"level-{n}" for n in range(depth)])
+                    parent.mkdir(parents=True)
+                    key = parent / name
+                    key.write_text("fixture key material only")
+                    self.age(candidate)
+                    self.sweep_with_control()
+                    self.assertEqual(key.read_text(), "fixture key material only")
+                    self.assertTrue(candidate.is_dir())
+
+    def test_empty_wallet_home_preserves_its_ancestors(self):
+        for depth in (0, 3):
+            with self.subTest(depth=depth):
+                candidate = self.pool / f"vs-worker-home-{depth}"
+                wallet_home = candidate.joinpath(*[f"level-{n}" for n in range(depth)], ".oak")
+                wallet_home.mkdir(parents=True)
+                self.age(candidate)
+                self.sweep_with_control()
+                self.assertTrue(candidate.is_dir())
+                self.assertTrue(wallet_home.is_dir())
+                self.assertEqual(list(wallet_home.iterdir()), [])
+
+    def test_chrome_pool_cannot_bypass_wallet_guard(self):
+        protected_paths = []
+        for index, name in enumerate(("wallet.enc", "wallet-key-fixture", "test.gloam.enc",
+                                      "login.keychain-db", "wallet.key", ".oak")):
+            with self.subTest(name=name):
+                candidate = self.pool / f"code_sign_clone.fixture-{index}"
+                parent = candidate / "one/two/three"
+                parent.mkdir(parents=True)
+                protected = parent / name
+                protected_paths.append(protected)
+                if name == ".oak":
+                    protected.mkdir()
+                else:
+                    protected.write_text("fixture only")
+                self.age(candidate)
+        control = self.pool / "code_sign_clone.control"
+        control.mkdir()
+        (control / "unrelated.tmp").write_text("disposable fixture")
+        self.age(control)
+        with mock.patch.dict(os.environ, BOARD_CHROME_CLONE_ROOT=str(self.pool)):
+            hygiene.sweep_chrome(self.root, self.now)
+        self.assertFalse(control.exists())
+        for protected in protected_paths:
+            self.assertTrue(protected.exists())
+        self.assertEqual(len(list(self.pool.iterdir())), 6)
+
+    def test_wallet_created_during_idle_census_is_rechecked(self):
+        candidate = self.pool / "vs-worker-late-wallet"
+        candidate.mkdir()
+        self.age(candidate)
+        key = candidate / "one/two/three/wallet.enc"
+
+        def idle(path):
+            key.parent.mkdir(parents=True)
+            key.write_text("fixture only")
+            self.age(candidate)  # isolate the wallet guard from the age guard
+            return True
+
+        with mock.patch.object(hygiene, "idle_path", side_effect=idle):
+            removed, _ = hygiene.remove_old(candidate, self.now - 3600)
+        self.assertEqual(removed, 0)
+        self.assertEqual(key.read_text(), "fixture only")
 
 
 class DiskHygieneTests(unittest.TestCase):
@@ -105,7 +217,7 @@ class DiskHygieneTests(unittest.TestCase):
                               cwd=self.root, env=env or self.env,
                               capture_output=True, text=True, timeout=40)
 
-    def disk(self, *args, free=20_000_000_000, env=None):
+    def disk(self, *args, free=100 * 2**30, env=None):
         return subprocess.run([sys.executable, "-B", "-c", DISK_DRIVER,
                                str(REPO / "bin/disk-hygiene.sh"), *args],
                               cwd=self.root, env=dict(env or self.env, FIXTURE_FREE_BYTES=str(free)),
@@ -214,7 +326,7 @@ class DiskHygieneTests(unittest.TestCase):
         with (scratch / "sentinel").open() as held:
             self.assertTrue(held.read())
             result = self.run_prune("--apply")
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 0)  # kept for safety is not a failure
             self.assertIn("lsof", result.stdout)
             self.assertTrue(scratch.exists())
         self.assert_ok(self.run_prune("--apply"))
@@ -367,7 +479,7 @@ class DiskHygieneTests(unittest.TestCase):
             path = self.tmp / name
             path.mkdir()
             (path / "data").write_bytes(b"x" * size * 128 * 1024)
-        low = self.disk("--check", free=15 * 2**30 - 1)
+        low = self.disk("--check", free=40 * 2**30 - 1)
         self.assertEqual(low.returncode, 3, low.stdout + low.stderr)
         self.assertIn("[vibesquad] DISK WARNING", low.stdout)
         self.assertIn("top 5 temp allocations", low.stdout)
@@ -378,10 +490,33 @@ class DiskHygieneTests(unittest.TestCase):
         self.assertNotIn(names[0], low.stdout)
         positions = [low.stdout.index(name) for name in reversed(names[1:])]
         self.assertEqual(positions, sorted(positions))
-        for free in (15 * 2**30, 15 * 2**30 + 1, 20_000_000_000):
+        for free in (40 * 2**30, 40 * 2**30 + 1, 100 * 2**30):
             result = self.disk("--check", free=free)
             self.assert_ok(result)
             self.assertNotIn("WARNING", result.stdout)
+
+    def test_under_forty_gib_cleans_and_under_twenty_five_pauses_new_work_and_says_so(self):
+        cleaning = self.disk("--check", free=30 * 2**30)
+        self.assertEqual(cleaning.returncode, 3, cleaning.stdout)
+        self.assertIn("below 40 GiB", cleaning.stdout)
+        self.assertIn("cleaning", cleaning.stdout)
+        self.assertNotIn("PAUSED", cleaning.stdout)
+        edge = self.disk("--check", free=25 * 2**30)
+        self.assertNotIn("PAUSED", edge.stdout)
+        paused = self.disk("--check", free=25 * 2**30 - 1)
+        self.assertEqual(paused.returncode, 3, paused.stdout)
+        self.assertIn("NEW WORK IS PAUSED", paused.stdout)
+        self.assertIn("25 GiB", paused.stdout)
+
+    def test_under_forty_gib_the_sweep_ignores_its_thirty_minute_cooldown(self):
+        (self.state / "disk-hygiene.json").write_text(json.dumps({"last_success": time.time()}))
+        swept_when_low = self.old_scratch("vs-review-low-disk")
+        self.assert_ok(self.disk("--periodic", free=30 * 2**30))
+        self.assertFalse(swept_when_low.exists())
+        (self.state / "disk-hygiene.json").write_text(json.dumps({"last_success": time.time()}))
+        kept_when_fine = self.old_scratch("vs-review-plenty-of-disk")
+        self.assert_ok(self.disk("--periodic", free=100 * 2**30))
+        self.assertTrue(kept_when_fine.exists())
 
     def test_periodic_notice_and_thirty_minute_cadence(self):
         notifier = self.root / "bin/outbox-watcher.sh"
@@ -391,7 +526,7 @@ class DiskHygieneTests(unittest.TestCase):
         self.assertFalse(first.exists())
         notice = (self.root / "notice.log").read_text()
         self.assertIn("--notify-once", notice)
-        self.assertIn("[vibesquad] DISK WARNING", notice)
+        self.assertIn("[vibesquad] Disk: 13.0 GB free", notice)
         second = self.old_scratch("vs-review-second")
         self.assert_ok(self.disk("--periodic"))
         self.assertTrue(second.exists())
@@ -402,6 +537,45 @@ class DiskHygieneTests(unittest.TestCase):
         self.assert_ok(self.disk("--periodic", "--now"))
         self.assertFalse(immediate.exists())
         self.assertNotEqual(self.disk("--check", "--now").returncode, 0)
+
+    def notices_for(self, *free_gib, notifier_exit=0):
+        """What Chrono's window gets when each tick finds this much free space."""
+        (self.root / "bin/outbox-watcher.sh").write_text(
+            '#!/bin/sh\necho "$2" >> "$VAULT_ROOT/keys.log"\necho "$3" >> "$VAULT_ROOT/notice.log"\n'
+            f"exit {notifier_exit}\n")
+        log = self.root / "notice.log"
+        log.write_text("")
+        for free in free_gib:
+            result = self.disk("--periodic", free=int(free * 2**30))
+            self.assert_ok(result)
+            self.assertEqual("top 5 temp allocations" in result.stdout, free < 40)
+        return log.read_text().splitlines()
+
+    def test_the_notice_is_one_short_line_and_the_long_report_stays_in_the_log(self):
+        self.assertEqual(self.notices_for(39.3), [
+            "[vibesquad] Disk: 39.3 GB free. The cleaner has started, nothing for you to do."])
+        paused = self.notices_for(24)
+        self.assertEqual(paused, [
+            "[vibesquad] Disk: 24.0 GB free. New work waits until more than 25 GB are free. The cleaner has started."])
+        self.assertLessEqual(len(paused[0]), 120)
+
+    def test_the_notice_comes_again_after_five_more_gb_or_a_recovery_to_the_goal(self):
+        self.assertEqual(len(self.notices_for(39, 41, 38, 44, 36, 34.5)), 1)
+        self.assertEqual(len(self.notices_for(34, 39, 30)), 1)
+        self.assertEqual(len(self.notices_for(59, 35)), 0)
+        self.assertEqual(len(self.notices_for(60, 39, 38)), 1)
+        keys = (self.root / "keys.log").read_text().splitlines()
+        self.assertEqual(len(keys), len(set(keys)), "a key used twice is never typed")
+
+    def test_falling_under_the_pause_line_always_says_so_once(self):
+        self.assertEqual(len(self.notices_for(26, 24, 23, 24.5)), 2)
+        again = self.notices_for(27, 24, 23)
+        self.assertEqual(len(again), 1)
+        self.assertIn("New work waits", again[0])
+
+    def test_a_notice_that_did_not_arrive_is_tried_again(self):
+        self.assertEqual(len(self.notices_for(39, 39, notifier_exit=3)), 2)
+        self.assertEqual(len(self.notices_for(39, 39)), 1)
 
     def test_periodic_default_sweeps_approved_pools(self):
         # Operator 2026-09-30: no environment flag is needed for idle clones.
@@ -415,13 +589,13 @@ class DiskHygieneTests(unittest.TestCase):
         env["BOARD_CHROME_CLONE_ROOT"] = str(clone_pool)
         self.disk("--periodic", free=14_000_000_000, env=env)
         self.assertFalse(clone.exists())
-        self.assertIn("[vibesquad] DISK WARNING", (self.root / "notice.log").read_text())
+        self.assertIn("[vibesquad] Disk: 13.0 GB free", (self.root / "notice.log").read_text())
 
     def test_periodic_checks_free_space_after_sweeping(self):
         notifier = self.root / "bin/outbox-watcher.sh"
         notifier.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$VAULT_ROOT/notice.log"\n')
-        for initial, final, warn in ((10 * 2**30, 20 * 2**30, False),
-                                     (20 * 2**30, 10 * 2**30, True)):
+        for initial, final, warn in ((30 * 2**30, 50 * 2**30, False),
+                                     (50 * 2**30, 30 * 2**30, True)):
             with self.subTest(warn=warn):
                 victim = self.old_scratch(f"example-scratch-{initial}")
                 (self.state / "disk-hygiene.json").write_text('{"last_success": 0}')
@@ -498,7 +672,8 @@ class DiskHygieneTests(unittest.TestCase):
             with self.subTest(root=root):
                 result = self.run_prune("--apply", "--sweep-tmp",
                                         env=dict(self.env, BOARD_TMP_ROOT=str(root)))
-                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.returncode, 0)  # refused and kept, not a failure
+                self.assertIn("RETAINED (tmp sweep unavailable)", result.stdout)
                 self.assertTrue(eligible.exists())
         control = self.old_scratch("vs-worker-control")
         self.assert_ok(self.run_prune("--apply", "--sweep-tmp"))

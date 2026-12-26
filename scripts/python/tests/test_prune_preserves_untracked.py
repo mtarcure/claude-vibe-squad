@@ -125,7 +125,7 @@ class PrunePreservesUntrackedTests(unittest.TestCase):
 
     def test_bulk_is_omitted_and_manifest_records_sizes(self):
         (self.worktree / "notes.md").write_bytes(b"keep document")
-        for relative, data in (("dist/bundle.js", b"1234"),
+        for relative, data in (("__pycache__/bundle.pyc", b"1234"),
                                ("nested/node_modules/pkg/code.js", b"1234567")):
             path = self.worktree / relative
             path.parent.mkdir(parents=True)
@@ -137,11 +137,11 @@ class PrunePreservesUntrackedTests(unittest.TestCase):
         saved = self.rescue_dir / TASK / ATTEMPT
         self.assertEqual((saved / "notes.md").read_bytes(), b"keep document")
         self.assertEqual((saved / "nested/dist").read_bytes(), b"keep regular file")
-        self.assertFalse((saved / "dist").exists())
+        self.assertFalse((saved / "__pycache__").exists())
         self.assertFalse((saved / "nested/node_modules").exists())
         manifest = self.rescue_dir / TASK / f"{ATTEMPT}.rescue-manifest.json"
         self.assertEqual(json.loads(manifest.read_text())["skipped_bulk"], [
-            {"path": "dist", "size_bytes": 4},
+            {"path": "__pycache__", "size_bytes": 4},
             {"path": "nested/node_modules", "size_bytes": 7},
         ])
         result = self._run_apply()
@@ -325,8 +325,248 @@ class PrunePreservesUntrackedTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
+    # --- git-ignored dependency caches are not work product -------------------
+
+    def test_ignored_dependency_cache_is_skipped_but_ignored_scratch_is_kept(self) -> None:
+        """Measured 2026-10-30: 4,515 of 4,663 rescued files were npm/compile caches."""
+        # The worktree branched before any new commit, so extend its own ignore file.
+        (self.worktree / ".gitignore").write_text("scratch/\nruntime/\n", encoding="utf-8")
+        # Ignored by its parent rule, named like a cache: skipped, recorded in the manifest.
+        cache = self.worktree / "runtime" / "npm-cache" / "_cacache"
+        cache.mkdir(parents=True)
+        (cache / "entry").write_bytes(b"cache bytes")
+        # Same cache name but NOT ignored: could be anything, so it is still copied.
+        (self.worktree / "tools" / "npm-cache").mkdir(parents=True)
+        (self.worktree / "tools" / "npm-cache" / "mine.txt").write_bytes(b"not ignored")
+        # Ignored but not a cache name: a PoC folder, still copied.
+        (self.worktree / "scratch").mkdir()
+        (self.worktree / "scratch" / "payload.bin").write_bytes(b"POC")
+        result = self._run_preserve()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = self.rescue_dir / TASK / ATTEMPT
+        self.assertFalse((saved / "runtime" / "npm-cache").exists())
+        self.assertEqual((saved / "tools/npm-cache/mine.txt").read_bytes(), b"not ignored")
+        self.assertEqual((saved / "scratch/payload.bin").read_bytes(), b"POC")
+        manifest = self.rescue_dir / TASK / f"{ATTEMPT}.rescue-manifest.json"
+        self.assertIn({"path": "runtime/npm-cache", "size_bytes": 11},
+                      json.loads(manifest.read_text())["skipped_bulk"])
+
+    def test_self_rebuilding_caches_are_not_saved_but_coverage_reports_are(self) -> None:
+        """Measured 2026-12-23: 3.3 of 3.4 GB saved was vitest transform cache
+        (coverage/.vitest) and python bytecode under the worker's home/Library/Caches."""
+        files = {
+            "coverage/index.html": b"<html>report</html>",
+            "coverage/lcov.info": b"TN:",
+            "coverage/.vitest/core/transforms/a.js": b"cache" * 10,
+            "packages/addon/.vitest/b.js": b"cache",
+            "home/Library/Caches/com.apple.python/x/mod.cpython-313.pyc": b"\x00pyc",
+            "home/notes.md": b"worker wrote this in its home",
+            "src/Library/Caches/real.txt": b"a real folder that merely shares the names",
+        }
+        for relative, data in files.items():
+            path = self.worktree / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        result = self._run_preserve()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = self.rescue_dir / TASK / ATTEMPT
+        for kept in ("coverage/index.html", "coverage/lcov.info", "home/notes.md",
+                     "src/Library/Caches/real.txt"):
+            self.assertEqual((saved / kept).read_bytes(), files[kept], kept)
+        for skipped in ("coverage/.vitest", "packages/addon/.vitest", "home/Library/Caches"):
+            self.assertFalse((saved / skipped).exists(), skipped)
+        manifest = json.loads((self.rescue_dir / TASK / f"{ATTEMPT}.rescue-manifest.json").read_text())
+        self.assertEqual(sorted(row["path"] for row in manifest["skipped_bulk"]),
+                         ["coverage/.vitest", "home/Library/Caches", "packages/addon/.vitest"])
+
+    def _retain_after_apply(self) -> None:
+        """A locked worktree is kept by git, so the end-of-task pass is visible."""
+        self._git("worktree", "lock", str(self.worktree))
+
+    def test_end_of_task_removes_ignored_rebuildable_folders_only(self) -> None:
+        (self.worktree / ".gitignore").write_text(
+            "scratch/\nnode_modules/\n.venv/\ncoverage/\n", encoding="utf-8")
+        files = {
+            "node_modules/pkg/index.js": b"dep",
+            "packages/a/node_modules/.bin/tool": b"dep",
+            ".venv/lib/site.py": b"dep",
+            "coverage/.vitest/core/c.js": b"cache",
+            "coverage/index.html": b"<html>report</html>",   # a report: stays
+            "tools/build/mine.txt": b"not ignored: stays",
+            "scratch/payload.bin": b"POC",                    # ignored, not rebuildable: stays
+        }
+        for relative, data in files.items():
+            path = self.worktree / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self._retain_after_apply()
+        result = self._run_apply()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.worktree.exists(), "git must have kept the locked worktree")
+        for gone in ("node_modules", "packages/a/node_modules", ".venv", "coverage/.vitest"):
+            self.assertFalse((self.worktree / gone).exists(), gone)
+        for stays in ("coverage/index.html", "tools/build/mine.txt", "scratch/payload.bin"):
+            self.assertTrue((self.worktree / stays).exists(), stays)
+        self.assertIn("rebuildable folders removed: 4", result.stdout)
+
+    def test_ignored_results_survive_worktree_removal(self):
+        names = ("dist", "build", "target", ".next", ".cache")
+        (self.worktree / ".gitignore").write_text("".join(f"{name}/\n" for name in names))
+        for name in names:
+            folder = self.worktree / name
+            folder.mkdir()
+            (folder / "result").write_text(name)
+        result = self._run_apply()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.worktree.exists())
+        for name in names:
+            saved = self.rescue_dir / TASK / ATTEMPT / name / "result"
+            self.assertEqual(saved.read_text(), name)
+
+    def test_a_tracked_file_inside_an_ignored_rebuildable_folder_keeps_it(self) -> None:
+        (self.worktree / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        tracked = self.worktree / "node_modules" / "kept-by-git.txt"
+        tracked.parent.mkdir()
+        tracked.write_bytes(b"tracked")
+        self._git("add", "-f", "node_modules/kept-by-git.txt", cwd=self.worktree)
+        self._retain_after_apply()
+        result = self._run_apply()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(tracked.read_bytes(), b"tracked")
+
+    def test_a_live_attempt_keeps_its_rebuildable_folders(self) -> None:
+        registry = json.loads((self.state / "active-tasks.json").read_text())
+        registry[TASK]["status"] = "in-flight"
+        (self.state / "active-tasks.json").write_text(json.dumps(registry))
+        (self.worktree / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        dep = self.worktree / "node_modules" / "pkg" / "index.js"
+        dep.parent.mkdir(parents=True)
+        dep.write_bytes(b"dep")
+        result = self._run_apply()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(dep.read_bytes(), b"dep")
+
+    # --- removal preflight: lsof holders ---------------------------------------
+
+    def _fake_lsof(self, busy_runs: int) -> dict:
+        """A stand-in lsof that reports a holder for the first `busy_runs` calls."""
+        bin_dir = self.root / "fakebin"
+        bin_dir.mkdir()
+        counter = self.root / "lsof-calls"
+        counter.write_text("0")
+        script = bin_dir / "lsof"
+        script.write_text(
+            "#!/bin/bash\n"
+            f"n=$(( $(cat {counter}) + 1 )); echo $n > {counter}\n"
+            f"if [ $n -le {busy_runs} ]; then printf 'p4242\\ncfakeproc\\n'; exit 0; fi\n"
+            "exit 1\n", encoding="utf-8")
+        script.chmod(0o755)
+        return dict(os.environ, VAULT_ROOT=str(self.root), SQUAD_TEST_ISOLATION="1",
+                    BOARD_SCRATCH_ROOT=str(self.root / "_scratch"),
+                    PATH=f"{bin_dir}:{os.environ['PATH']}", PRUNE_LSOF_RETRY_DELAY="0.1")
+
+    def _apply_with(self, env: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(SCRIPT), "--apply"], cwd=self.root, env=env,
+                              capture_output=True, text=True, check=False)
+
+    def test_a_transient_lsof_holder_does_not_pin_the_worktree(self) -> None:
+        result = self._apply_with(self._fake_lsof(busy_runs=1))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.worktree.exists(), result.stdout)
+
+    def test_a_persistent_lsof_holder_retains_the_worktree_and_names_it(self) -> None:
+        result = self._apply_with(self._fake_lsof(busy_runs=99))
+        self.assertEqual(result.returncode, 0)  # kept for safety is not a failure
+        self.assertTrue(self.worktree.exists())
+        self.assertIn("held by pid 4242 (fakeproc)", result.stdout)
+
+    def test_a_folder_still_in_use_keeps_its_rebuildable_folders(self) -> None:
+        """A preview server left running from a finished job must not lose its packages."""
+        (self.worktree / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        dep = self.worktree / "node_modules" / "pkg" / "index.js"
+        dep.parent.mkdir(parents=True)
+        dep.write_bytes(b"dep")
+        result = self._apply_with(self._fake_lsof(busy_runs=99))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(dep.read_bytes(), b"dep")
+
+
+class WalletProtectionTests(unittest.TestCase):
+    """Both removal paths retain wallets and still remove ordinary stale roots."""
+
+    setUp = PrunePreservesUntrackedTests.setUp
+    _run_apply = PrunePreservesUntrackedTests._run_apply
+
+    def _stale_attempt(self, attempt, *, worktree=False):
+        task = f"TASK-wallet-{attempt}"
+        registry_path = self.state / "active-tasks.json"
+        registry = json.loads(registry_path.read_text())
+        registry[task] = {"status": "complete"}
+        registry_path.write_text(json.dumps(registry))
+        (self.state / "board-dispatch" / f"{task}.{attempt}.dispatch.json").write_text(
+            json.dumps({"task_id": task}))
+        path = self.state / ("board-worktrees" if worktree else "board-codex-homes") / attempt
+        if worktree:
+            self._git("worktree", "add", "-q", "-b", attempt, str(path))
+        else:
+            path.mkdir(parents=True)
+        return path
+
+    def _apply_idle_fixture(self):
+        # Exercise real Git removal, with only the open-handle oracle faked.
+        fakebin = self.root / "fixturebin"
+        fakebin.mkdir()
+        lsof = fakebin / "lsof"
+        lsof.write_text("#!/bin/sh\nexit 1\n")
+        lsof.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=str(fakebin) + os.pathsep + os.environ["PATH"]):
+            return self._run_apply()
+
+    def test_nested_wallet_worktree_kept_while_plain_stale_worktree_removed(self):
+        wallet = self.worktree / "one/two/three/.oak/wallet.enc"
+        wallet.parent.mkdir(parents=True)
+        wallet.write_bytes(b"fixture wallet")
+        plain = self._stale_attempt("d-1111", worktree=True)
+        result = self._apply_idle_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(plain.exists(), result.stdout)
+        self.assertTrue(wallet.is_file(), result.stdout)
+        self.assertEqual(wallet.read_bytes(), b"fixture wallet")
+        self.assertIn("RETAINED (wallet protection)", result.stdout)
+        self.assertIn(ATTEMPT, result.stdout)
+        self.assertNotIn("wallet.enc", {p.name for p in self.rescue_dir.rglob("*")})
+
+    def test_codex_home_wallet_kept_while_empty_stale_home_removed(self):
+        home = self._stale_attempt("d-2222")
+        wallet = home / "nested/wallet-key-x"
+        wallet.parent.mkdir()
+        wallet.write_bytes(b"fixture home key")
+        plain = self._stale_attempt("d-3333")
+        result = self._apply_idle_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(plain.exists(), result.stdout)
+        self.assertTrue(wallet.is_file(), result.stdout)
+        self.assertEqual(wallet.read_bytes(), b"fixture home key")
+        self.assertIn("RETAINED (wallet protection)", result.stdout)
+        self.assertIn("wallet-key-x", result.stdout)
+        self.assertIn("codex-homes: swept 1 orphaned attempt root(s)", result.stdout)
+
+    def test_wallet_symlinks_neither_protect_candidates_nor_follow_targets(self):
+        external = self.root / "outside-candidates"
+        external.mkdir()
+        wallet = external / "wallet.enc"
+        wallet.write_bytes(b"external fixture wallet")
+        home = self._stale_attempt("d-4444")
+        for candidate in (self.worktree, home):
+            (candidate / "linked-directory").symlink_to(external, target_is_directory=True)
+            (candidate / ".oak").symlink_to(external, target_is_directory=True)
+            (candidate / "wallet.enc").symlink_to(wallet)
+        result = self._apply_idle_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.worktree.exists(), result.stdout)
+        self.assertFalse(home.exists(), result.stdout)
+        self.assertEqual(wallet.read_bytes(), b"external fixture wallet")
+        self.assertNotIn("RETAINED (wallet protection)", result.stdout)
 
 
 class BlindCensusIsNotAnEmptyCensusTests(PrunePreservesUntrackedTests):
@@ -510,3 +750,7 @@ class BlindCensusIsNotAnEmptyCensusTests(PrunePreservesUntrackedTests):
             self._preserved_bytes("poc.py"), b"REAL",
             f"a clean worktree was not preserved+pruned normally.\n{result.stdout}",
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

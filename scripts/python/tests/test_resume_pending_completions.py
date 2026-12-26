@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the `## Pending completions` capsule section (Task 4, notification spine).
 
-chrono/CLAUDE.md step 7 tells Chrono to read `_state/chrono-queue.md` directly, but
+Chrono was once told to read `_state/chrono-queue.md` directly, but
 the capsule — the only thing a session actually reads at start — never included it:
 3,722 lines, zero handled. This proves the section renders from the queue and is absent
 (not crashing) when the queue is missing. (The `## Latest operator instruction` section
@@ -43,10 +43,20 @@ class TestPendingCompletions(unittest.TestCase):
                 # items), whose rows eat the fixture capsule's token bound and
                 # made test_..._collapses_under_the_token_bound host-dependent.
                 mock.patch.object(resume, "open_work_items", return_value=[]),
+                mock.patch.object(resume, "_daily_check_lines", return_value=[]),
                 mock.patch.object(resume, "registry_view", return_value=EMPTY_VIEW),
                 mock.patch.object(resume, "active_decisions", return_value=[]),
             ):
                 return resume.render_capsule("sess-1", max_tokens=max_tokens)
+
+    def test_jobs_that_still_run_are_not_listed_as_returned(self):
+        """6,271 old lines of the queue say "long-running"; Chrono went looking for those results."""
+        cap = self.render_with_queue(
+            "2026-12-24T00:00:00Z | long-running:unknown | coding/TASK-1 | pane unreachable\n"
+            "2026-12-24T00:01:00Z | needs_review | coding/TASK-2 | second\n"
+        )
+        self.assertNotIn("long-running", cap)
+        self.assertIn("needs_review", cap)
 
     def test_grouped_counts_render_for_two_lines_in_one_namespace_status(self):
         queue = (

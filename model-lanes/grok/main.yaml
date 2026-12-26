@@ -17,13 +17,16 @@ agent:
   extend: default
   system_prompt_path: ./GROK.md
   subagents:
-    bounty-researcher:
-      path: ./.grok/agents/bounty-researcher.yaml
+    security:
+      path: ./.grok/agents/security.yaml
       description: "Registry-generated thin specialist adapter."
-    research:
-      path: ./.grok/agents/research.yaml
+    media:
+      path: ./.grok/agents/media.yaml
       description: "Registry-generated thin specialist adapter."
-    smokey:
-      path: ./.grok/agents/smokey.yaml
+    light:
+      path: ./.grok/agents/light.yaml
+      description: "Registry-generated thin specialist adapter."
+    build:
+      path: ./.grok/agents/build.yaml
       description: "Registry-generated thin specialist adapter."
 -->

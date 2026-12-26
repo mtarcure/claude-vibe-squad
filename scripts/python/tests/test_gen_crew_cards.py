@@ -18,64 +18,72 @@ SPEC.loader.exec_module(module)
 
 
 class CrewCardFreshnessTests(unittest.TestCase):
-    def fixture_card(self, directory: Path) -> Path:
-        path = directory / "systems-engineer.card"
-        path.write_text(
-            "name: Reiner\n"
-            "anime: Attack on Titan\n"
-            "department: coding\n"
-            "motif: gear\n"
-            "---idle---\n"
-            "stale body\n"
-            "---active---\n"
-            "stale body\n",
-            encoding="utf-8",
-        )
-        return path
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.cards = self.root / "tools/export/public-cards"
+        self.cards.mkdir(parents=True)
+        style = module.card_directory(ROOT) / "STYLE.md"
+        (self.cards / "STYLE.md").write_bytes(style.read_bytes())
+        self.assertTrue(module.update(self.cards, check=False))
 
-    def test_check_fails_when_tracked_card_differs_from_rendering(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            cards = Path(directory)
-            path = self.fixture_card(cards)
-            with (
-                mock.patch.object(module, "CARDS", cards),
-                mock.patch.object(
-                    module, "FACES", {"systems-engineer": module.FACES["systems-engineer"]}
-                ),
-                mock.patch.object(
-                    module,
-                    "TAGLINES",
-                    {"systems-engineer": module.TAGLINES["systems-engineer"]},
-                ),
-                contextlib.redirect_stderr(io.StringIO()) as stderr,
-            ):
-                self.assertFalse(module.check_cards())
+    def test_public_set_matches_generator_and_fits_the_dashboard(self) -> None:
+        cards = module.card_directory(ROOT)
+        self.assertTrue(module.update(cards, check=True))
+        self.assertTrue((cards / "STYLE.md").is_file())
+        self.assertEqual({p.name for p in cards.glob("*.card")}, {
+            "claude.card", "codex.card", "gemini.card", "grok.card", "chrono.card",
+        })
+        for path in cards.glob("*.card"):
+            with self.subTest(card=path.name):
+                text = path.read_text(encoding="ascii")
+                header, frames = text.split("---idle---\n")
+                self.assertTrue(header.startswith(f"name: {path.stem.title()}\nshort: {path.stem.title()}\n"))
+                idle, active = frames.split("---active---\n")
+                self.assertNotEqual(idle, active)
+                for frame in (idle, active):
+                    rows = frame.splitlines()
+                    self.assertEqual(len(rows), 6)
+                    self.assertEqual({len(row) for row in rows}, {13})
+                    self.assertEqual((rows[0], rows[-1]), (".-----------.", "'-----------'"))
+                    self.assertTrue(all(row.startswith("|") and row.endswith("|") for row in rows[1:-1]))
 
-            self.assertIn("FAIL crew-card", stderr.getvalue())
-            self.assertIn("stale body", stderr.getvalue())
-            self.assertEqual(path.read_text(encoding="utf-8").splitlines()[5], "stale body")
+    def test_check_fails_without_touching_stale_missing_or_unexpected_cards(self) -> None:
+        for failure in ("stale", "missing", "unexpected"):
+            with self.subTest(failure=failure), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                path = self.cards / "claude.card"
+                if failure == "stale":
+                    path.write_text("stale body\n")
+                elif failure == "missing":
+                    path.unlink()
+                else:
+                    (self.cards / "extra.card").write_text("extra\n")
+                before = {p: p.read_bytes() for p in self.cards.iterdir()}
+                self.assertFalse(module.update(self.cards, check=True))
+                self.assertIn(failure, stderr.getvalue())
+                self.assertEqual(before, {p: p.read_bytes() for p in self.cards.iterdir()})
+                if failure != "unexpected":
+                    self.assertTrue(module.update(self.cards, check=False))
+                    self.assertEqual(path.read_text(), module.render("claude"))
 
-    def test_check_passes_without_writing_when_card_matches_rendering(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            cards = Path(directory)
-            path = self.fixture_card(cards)
-            with (
-                mock.patch.object(module, "CARDS", cards),
-                mock.patch.object(
-                    module, "FACES", {"systems-engineer": module.FACES["systems-engineer"]}
-                ),
-                mock.patch.object(
-                    module,
-                    "TAGLINES",
-                    {"systems-engineer": module.TAGLINES["systems-engineer"]},
-                ),
-            ):
-                expected = module.build("systems-engineer", write=False)
-                self.assertIsNotNone(expected)
-                path.write_text(expected, encoding="utf-8")
-                before = path.read_bytes()
-                self.assertTrue(module.check_cards())
-                self.assertEqual(path.read_bytes(), before)
+    def test_both_checkouts_select_the_generated_set(self) -> None:
+        installed = self.root / "shared/cards"
+        installed.mkdir(parents=True)
+        (installed / "claude.card").write_text("hand drawn")
+        (installed / "STYLE.md").write_text("custom cards")
+        self.assertEqual(module.card_directory(self.root), self.cards)
+        public = self.root / "export"
+        public_cards = public / "shared/cards"
+        public_cards.parent.mkdir(parents=True)
+        self.cards.rename(public_cards)
+        self.assertEqual(module.card_directory(public), public_cards)
+        with mock.patch.object(module, "write_card", side_effect=AssertionError("unexpected write")):
+            self.assertTrue(module.update(public_cards, check=True))
+            # The source set vanished. Rebuilding must leave the custom drawings alone.
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(module.update(module.card_directory(self.root), check=False))
+        self.assertEqual((installed / "claude.card").read_text(), "hand drawn")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ These tests pin both halves:
 SAFETY: doctor runs in a throwaway tree with a stubbed HOME. Every dependency,
 including tmux, is stubbed on the fixture's own PATH (doctor prepends
 ``$HOME/.local/bin``), so nothing here reaches the operator's repository, tmux
-server, processes or doctor logs. bin/launch-squad.sh is READ, never run.
+server, processes or doctor logs. The lifecycle test runs only the launcher's
+preflight, with a local launchctl model and doctor's launchd section.
 """
 
 from __future__ import annotations
@@ -26,14 +27,12 @@ import json
 import os
 from pathlib import Path
 import ast
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-
-from scripts.python.tests.ci_host_independence import skip_in_host_independent_ci
-
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import doctor_fixture  # noqa: E402
@@ -329,18 +328,14 @@ class LaunchDependencyListHasOneHomeTest(unittest.TestCase):
     def test_readme_quickstart_names_every_required_command(self):
         """The third reader of this list is a human following the Quickstart."""
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        quickstart = readme.split("## Quickstart", 1)[1][:1200]
+        _, heading, body = readme.partition("## Quick start\n")
+        self.assertTrue(heading, "README is missing the Quick start section")
+        quickstart = body.partition("\n## ")[0]
         for command in doctor_fixture.launch_dependencies(ROOT):
-            if command in ("claude", "codex", "gemini", "grok"):
-                continue  # named as model-lane products rather than shell commands
             with self.subTest(command=command):
-                self.assertIn(command, quickstart)
+                self.assertRegex(quickstart, rf"\b{re.escape(command)}\b")
 
 
-@skip_in_host_independent_ci(
-    "probes real launchd entry points; launchctl does not exist on the Linux CI runner, "
-    "so these measure host infrastructure rather than repository behaviour"
-)
 class DoctorExternalEntryPointsTest(unittest.TestCase):
     """Exercise the existing external-entry block without running other phases.
 
@@ -348,25 +343,7 @@ class DoctorExternalEntryPointsTest(unittest.TestCase):
     installer fixture supplies the same directory seam and fake launchd state.
     """
 
-    def run_external_entries(self, *, missing_monitor=False, unloaded_monitor=False, launchctl=True):
-        sys.path.insert(0, str(ROOT / "tests" / "hooks"))
-        from test_install_routines import CHROME, MONITOR, PLIST_TOOL, RoutineFixture
-
-        fixture = RoutineFixture(launchctl=launchctl)
-        self.addCleanup(fixture.close)
-        # The installer models lint/extract only; doctor also reads a full dump.
-        fixture.write_command("plutil", f"#!{sys.executable}\n" + """
-import pathlib, plistlib, sys
-if sys.argv[1:2] == ["-p"]:
-    print(plistlib.loads(pathlib.Path(sys.argv[2]).read_bytes()))
-    raise SystemExit(0)
-""" + PLIST_TOOL)
-        fixture.seed(MONITOR, loaded=not unloaded_monitor)
-        fixture.seed(CHROME)
-        for script in ("squad-monitor.sh", "chrome-bootstrap.sh"):
-            if missing_monitor and script == "squad-monitor.sh":
-                continue
-            (fixture.root / "bin" / script).write_text("# fixture; never executed\n")
+    def external_entries_script(self):
         doctor = (ROOT / "bin" / "doctor.sh").read_text()
         start = doctor.index("# --- Externally-registered entry points")
         end = doctor.index("# DECISION (2026-08-11) on docs/brain-map.md", start)
@@ -380,18 +357,92 @@ note_ok() { printf 'OK: %s\\n' "$*"; }
 note_skip() { printf 'SKIP: %s\\n' "$*"; }
 note_unknown() { printf 'UNKNOWN: %s\\n' "$*"; }
 note_warn() { printf 'WARN: %s\\n' "$*"; }
-note_issue() { printf 'ISSUE: %s\\n' "$*"; }
+note_issue() { ISSUES+=("$1"); printf 'ISSUE: %s\\n' "$*"; }
 """
+        return notes + block
+
+    def run_external_entries(self, *, missing_monitor=False, unloaded_monitor=False, launchctl=True):
+        sys.path.insert(0, str(ROOT / "tests" / "hooks"))
+        from test_install_routines import CHROME, MONITOR, RoutineFixture
+
+        fixture = RoutineFixture(launchctl=launchctl)
+        self.addCleanup(fixture.close)
+        fixture.seed(MONITOR, loaded=not unloaded_monitor)
+        fixture.seed(CHROME)
+        for script in ("squad-monitor.sh", "chrome-bootstrap.sh"):
+            if missing_monitor and script == "squad-monitor.sh":
+                continue
+            (fixture.root / "bin" / script).write_text("# fixture; never executed\n")
         counts = '\nprintf "COUNTS: plists=%s scripts=%s missing=%s probed=%s unprobed=%s\\n" "$PLIST_COUNT" "$REGISTERED_COUNT" "$REGISTERED_MISSING" "$LAUNCHD_PROBED" "$LAUNCHD_UNPROBED"\n'
         before = fixture.snapshot(), fixture.state()
         result = subprocess.run(
-            ["/bin/bash", "-c", notes + block + counts],
+            ["/bin/bash", "-c", self.external_entries_script() + counts],
             env=fixture.env, cwd=fixture.root, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((fixture.snapshot(), fixture.state()), before)
         self.assertEqual(fixture.mutations(), [])
         return result, fixture
+
+    def test_install_stop_up_with_a_legacy_daemon(self):
+        sys.path.insert(0, str(ROOT / "tests" / "hooks"))
+        from test_install_routines import DAEMON, MANAGED, RoutineFixture
+
+        fixture = RoutineFixture()
+        self.addCleanup(fixture.close)
+        root = fixture.root
+        fixture.env.update(
+            HOME=str(fixture.base), CHRONO_VAULT_ROOT=str(fixture.base),
+            SQUAD_PREFLIGHT_ONLY="1", SQUAD_DAEMON_VERIFY_ATTEMPTS="1",
+        )
+        for command in ("bash", "date", "sleep", "cat", "tail"):
+            (fixture.commands / command).symlink_to(shutil.which(command, path="/usr/bin:/bin"))
+        doctor_fixture.install_doctor_helpers(ROOT, root)
+        doctor_fixture.stub_launch_dependencies(fixture.commands, ROOT)
+        for name in ("squad", "launch-squad.sh"):
+            shutil.copy2(ROOT / "bin" / name, root / "bin" / name)
+        for name in ("squad-stop.sh", "run-nightly.sh", "squad-monitor.sh",
+                     "memory-tripwire.sh", "daemon-launcher.sh"):
+            doctor_fixture.write_stub(root / "bin", name)
+        # Isolate the real launchd gate from the unrelated host-wide checks.
+        doctor_fixture.write_stub(
+            root / "bin", "doctor.sh",
+            '#!/bin/bash\n[[ "${1:-}" != --check-private-vault-root ]] || exit 0\n'
+            + self.external_entries_script() + '\n[[ "${#ISSUES[@]}" -eq 0 ]]\n',
+        )
+
+        def run(script, *args, **env):
+            return subprocess.run(
+                ["/bin/bash", str(root / "bin" / script), *args],
+                cwd=root, env={**fixture.env, **env}, timeout=20, capture_output=True, text=True,
+            )
+
+        plist = fixture.seed(DAEMON)
+        install = fixture.run()
+        self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+        stopped = run("squad", "stop")
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertTrue(plist.is_file())
+        self.assertEqual(set(fixture.state()), set(MANAGED))
+        up = run("squad", "up")
+        self.assertEqual(up.returncode, 0, up.stdout + up.stderr)
+        self.assertIn("'bin/squad up --safe'", up.stdout)
+        self.assertIn("'bin/squad doctor'", up.stdout)
+        self.assertEqual(set(fixture.state()), set(MANAGED))
+        self.assertTrue((root / "_state/.autonomous-launch-ack").is_file())
+
+        # An IPC failure cannot stand in for a confirmed stop.
+        check = run("doctor.sh", MOCK_QUERY_RC="64")
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertIn(DAEMON, check.stdout)
+
+        # An explicitly requested daemon is still checked and bootstrapped.
+        check = run("doctor.sh", SQUAD_DAEMON="1")
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertIn(f"declared but NOT loaded: {DAEMON}", check.stdout)
+        up = run("squad", "up", SQUAD_DAEMON="1")
+        self.assertEqual(up.returncode, 0, up.stdout + up.stderr)
+        self.assertEqual(fixture.state()[DAEMON], str(plist))
 
     def test_existing_block_discovers_and_probes_both_jobs_once(self):
         result, fixture = self.run_external_entries()

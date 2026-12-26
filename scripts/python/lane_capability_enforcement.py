@@ -25,24 +25,8 @@ SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 CLAUDE_LIVE_SERVER_RE = re.compile(
     r"^(?:plugin:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$"
 )
-CLAUDE_FIRST_PARTY_SERVERS = {
-    # First-party Anthropic connectors. Their display names carry dots and
-    # spaces, so they cannot match CLAUDE_LIVE_SERVER_RE and must be named here.
-    # A first-party connector that Anthropic ships and this map has not caught up
-    # with denies EVERY claude-lane launch, not just one specialist — which is
-    # what "Claude Docs" did on 2026-09-16 until it was added.
-    "claude.ai Claude Docs": ("claude-ai-claude-docs", "claude_ai_Claude_Docs"),
-    "claude.ai ElevenLabs": ("claude-ai-elevenlabs", "claude_ai_ElevenLabs"),
-    "claude.ai Gmail": ("claude-ai-gmail", "claude_ai_Gmail"),
-    "claude.ai Google Calendar": (
-        "claude-ai-google-calendar",
-        "claude_ai_Google_Calendar",
-    ),
-    "claude.ai Google Drive": (
-        "claude-ai-google-drive",
-        "claude_ai_Google_Drive",
-    ),
-}
+# The address between an account connector's name and its status.
+CLAUDE_CONNECTOR_ADDRESS_RE = re.compile(r": https://\S+(?: \([A-Z]+\))? - ")
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 ROLE_CONFIG_MARKER = "__ROLE_MCP_CONFIG__"
 CHRONO_VAULT_SERVER = "chrono-vault"
@@ -72,13 +56,6 @@ CAPABILITY_SOURCE_RELATIVE = Path(
 # behind a runtime-map approval, or something only an operator can install
 # (`operator-install-required`).
 #
-# The launch gate used to run `shutil.which()` over EVERY declared tool and hard
-# -deny on any miss, which made `which()` the arbiter of capabilities it can
-# never see. That silently made whole specialists undispatchable:
-# `knowledge-librarian` declares `zotero` (a GUI `.app`), so every headless
-# spawn died with exit 74 "role requires unavailable local tools: zotero" --
-# friction F6, and the same trap waits for hammerspoon/mitmproxy/Xcode roles.
-#
 # A `which()` miss is only EVIDENCE OF ABSENCE for a tool that claimed to be on
 # PATH. For anything else the miss proves nothing, so it is recorded as a
 # `capability_gap` (the adapters already instruct workers to declare a gap and
@@ -88,11 +65,7 @@ CAPABILITY_SOURCE_RELATIVE = Path(
 PATH_RESOLVABLE_EVIDENCE = frozenset({"host-PATH"})
 
 # ── Structural validity is NOT runtime health ────────────────────────────────
-# These were one class until 2026-08-10, and folding them together made a
-# transient outage anywhere in a role's authorized set a permanent denial of
-# that role. Measured 2026-08-09: the `research` role could not be dispatched
-# because the `github` MCP answered `HTTP 400: Authorization header is badly
-# formatted`, on a markdown/caching packet that never touched github.
+# Keep configuration failures distinct from transient service outages.
 #
 #   STRUCTURAL  -- a REQUIRED authorized server that is not configured at all,
 #                  or any configured authorized server whose record is unsafe.
@@ -316,6 +289,21 @@ def load_json_mcp_servers(path: Path) -> dict[str, dict[str, object]]:
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
+def _claude_server_names(live_name: str) -> tuple[str, str] | None:
+    """Return a live Claude server's (adapter name, tool namespace); None if unsafe."""
+
+    if live_name.startswith("claude.ai "):
+        # The CLI's own spelling, read from the tool list of 2.1.358. A name that
+        # leaves nothing did not show up there, so its spelling is unproven.
+        namespace = re.sub(r"[^A-Za-z0-9-]+", "_", live_name).strip("_")
+        if namespace == "claude_ai":
+            return None
+        return namespace.replace("_", "-").lower(), namespace
+    if CLAUDE_LIVE_SERVER_RE.fullmatch(live_name):
+        return live_name.rsplit(":", 1)[-1], live_name.replace(":", "_")
+    return None
+
+
 def parse_live_mcp_listing(
     *, lane: str, output: str
 ) -> dict[str, dict[str, object]]:
@@ -357,23 +345,24 @@ def parse_live_mcp_listing(
         if not line:
             continue
         if lane == "claude":
-            live_name, name_separator, remainder = line.partition(": ")
-            _command, status_separator, status = remainder.rpartition(" - ")
-            if not name_separator or not status_separator or not status.strip():
+            if line.startswith("claude.ai "):
+                # The name is free text: two possible addresses leave it unsure.
+                live_name, *rest = CLAUDE_CONNECTOR_ADDRESS_RE.split(line)
+                status = rest[0] if len(rest) == 1 else ""
+            else:
+                live_name, _, remainder = line.partition(": ")
+                status = remainder.rpartition(" - ")[2] if " - " in remainder else ""
+            if not status.strip():
                 raise CapabilityDenied(
                     "Claude live MCP inventory contains an unparseable row"
                 )
             status = status.strip()
-            first_party = CLAUDE_FIRST_PARTY_SERVERS.get(live_name)
-            if first_party is not None:
-                canonical_name, tool_namespace = first_party
-            elif CLAUDE_LIVE_SERVER_RE.fullmatch(live_name):
-                canonical_name = live_name.rsplit(":", 1)[-1]
-                tool_namespace = live_name.replace(":", "_")
-            else:
+            names = _claude_server_names(live_name)
+            if names is None:
                 raise CapabilityDenied(
                     "Claude live MCP inventory contains an unsafe server name"
                 )
+            canonical_name, tool_namespace = names
         elif lane == "gemini":
             columns = line.split(None, 3)
             if (
@@ -522,7 +511,8 @@ def parse_claude_plugin_components(output: str) -> dict[str, dict[str, object]]:
     Keyed by the full ``name@marketplace`` id -- the exact identifier the
     ``enabledPlugins`` setting toggles. ``mcp_servers`` is the sorted tuple of
     server names the plugin contributes; ``install_path`` locates the plugin's
-    skills/commands/agents on disk. Disabled plugins are skipped: they already do
+    skills/commands/agents on disk, or is None for binary-bundled builtins.
+    Disabled plugins are skipped: they already do
     not spawn, so there is nothing to keep from spawning.
 
     This is the input to :func:`claude_plugins_to_disable`. The two are split so a
@@ -559,8 +549,12 @@ def parse_claude_plugin_components(output: str) -> dict[str, dict[str, object]]:
         elif raw_servers not in (None, {}):
             raise CapabilityDenied("Claude plugin inventory has an unsafe mcpServers record")
         install_path = item.get("installPath")
-        if not isinstance(install_path, str) or not install_path.startswith("/") or (
-            "\x00" in install_path
+        # Builtins ship inside Claude Code and have no filesystem install path.
+        builtin_without_path = plugin_id.endswith("@builtin") and install_path is None
+        if not builtin_without_path and (
+            not isinstance(install_path, str)
+            or not install_path.startswith("/")
+            or "\x00" in install_path
         ):
             raise CapabilityDenied("Claude plugin inventory has an unsafe install path")
         # A plugin enabled in more than one scope (user + project) appears once
@@ -635,10 +629,13 @@ def claude_plugins_to_disable(
 
 
 def render_disabled_plugins_settings(disable_ids: tuple[str, ...]) -> str:
-    """Render the canonical ``--settings`` JSON that disables the named plugins.
+    """Render the ``--settings`` JSON of a claude worker.
 
-    Merges with (does not replace) the operator's ``enabledPlugins``: every id
-    listed here is set false, every other plugin keeps its inherited state.
+    No hooks: the owner's start texts (a writing style for a person, an add-on's
+    skill orders) are not for a worker. Merges with (does not replace) the
+    operator's ``enabledPlugins``: every id listed here is set false, every other
+    plugin keeps its inherited state. Claude Code reads only the last
+    ``--settings``, so both live in one file.
     """
 
     for plugin_id in disable_ids:
@@ -646,7 +643,7 @@ def render_disabled_plugins_settings(disable_ids: tuple[str, ...]) -> str:
             raise CapabilityDenied(f"plugin id is unsafe for settings: {plugin_id!r}")
     enabled = {plugin_id: False for plugin_id in sorted(set(disable_ids))}
     return json.dumps(
-        {"enabledPlugins": enabled},
+        {"disableAllHooks": True, "enabledPlugins": enabled},
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
@@ -661,18 +658,11 @@ def _claude_tool_pattern(server: Mapping[str, object]) -> str:
     tool_namespace = server.get("tool_namespace")
     if not isinstance(live_name, str):
         raise CapabilityDenied("Claude live MCP server name is unsafe")
-    first_party = CLAUDE_FIRST_PARTY_SERVERS.get(live_name)
-    expected_namespace = (
-        first_party[1]
-        if first_party is not None
-        else live_name.replace(":", "_")
-        if CLAUDE_LIVE_SERVER_RE.fullmatch(live_name)
-        else None
-    )
+    names = _claude_server_names(live_name)
     if (
-        expected_namespace is None
+        names is None
         or not isinstance(tool_namespace, str)
-        or tool_namespace != expected_namespace
+        or tool_namespace != names[1]
         or not SERVER_NAME_RE.fullmatch(tool_namespace)
     ):
         raise CapabilityDenied("Claude live MCP tool namespace is unsafe")
@@ -1029,11 +1019,7 @@ def _validate_server_record(
         raise CapabilityDenied(f"configured MCP server {name} has an unsafe status")
     live_name = details.get("live_name")
     if live_name is not None and (
-        not isinstance(live_name, str)
-        or (
-            live_name not in CLAUDE_FIRST_PARTY_SERVERS
-            and not CLAUDE_LIVE_SERVER_RE.fullmatch(live_name)
-        )
+        not isinstance(live_name, str) or _claude_server_names(live_name) is None
     ):
         raise CapabilityDenied(f"configured MCP server {name} has an unsafe live name")
 
@@ -1291,15 +1277,12 @@ def materialize_disabled_plugins_settings(
     task_id: str,
     attempt_id: str,
 ) -> Path:
-    """Atomically materialize a ``--settings`` file that disables named plugins.
+    """Atomically write a claude worker's ``--settings`` file.
 
     Written into the same owned ``.role-capabilities`` directory as the role
-    config, so it dies with the attempt. Only ever emits ``enabledPlugins:false``
-    entries, so the worst a malformed call can do is disable nothing new.
+    config, so it dies with the attempt. It only ever switches things off.
     """
 
-    if not disable_ids:
-        raise CapabilityDenied("no plugins to disable; skip the settings file")
     if not SERVER_NAME_RE.fullmatch(task_id) or not SERVER_NAME_RE.fullmatch(attempt_id):
         raise CapabilityDenied("task or attempt id is unsafe for plugin settings")
     payload = render_disabled_plugins_settings(disable_ids)

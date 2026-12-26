@@ -2,7 +2,7 @@
 
 This census maps the five settlement functions in
 `scripts/python/registry_reconciler.py` to their test evidence.
-`scripts/python/tests/test_review_enforcement.py` owns the stated **73 tests**.
+`scripts/python/tests/test_review_enforcement.py` owns the stated **74 tests**.
 `scripts/python/tests/test_guard_census_is_current.py` checks the guard messages,
 row counts, evidence totals, and review-test count against the source AST.
 It does not rerun the mutation experiments or certify current behavioral coverage.

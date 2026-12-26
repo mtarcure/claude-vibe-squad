@@ -60,7 +60,7 @@ class CapabilityRetirementTests(unittest.TestCase):
             json.dumps({
                 "schema": "specialist-lane-capabilities/v1", "version": 1,
                 "entries": [{
-                    "specialist": "fixture-worker", "lane": "gpt-codex",
+                    "specialist": "build", "lane": "gpt-codex",
                     "coverage": "full", "skills": skills,
                 }],
             }),
@@ -68,8 +68,8 @@ class CapabilityRetirementTests(unittest.TestCase):
 
     def card(self, skill: str = "—") -> str:
         return f"""---
-id: project/control
-mode: project
+id: modeless/control
+mode: modeless
 title: Retirement control
 capability_state: live
 state_reason: Fixture with no tools.
@@ -91,8 +91,8 @@ cost_note: —
     def public_card(self, skill: str = "—") -> str:
         # Match the exported shape: no private state/cost fields or typed tuples.
         return f"""---
-id: project/control
-mode: project
+id: modeless/control
+mode: modeless
 title: Published retirement control
 overlays: []
 gates: []
@@ -121,8 +121,8 @@ gates: []
 
     def test_archive_row_without_current_demand_is_allowed(self) -> None:
         self.write("docs/archive/old.md", f"Use `{self.name}`.\n")
-        self.write("shared/capabilities/public/project/control.md", self.public_card())
-        self.write("shared/capabilities/project/control.md", self.card())
+        self.write("shared/capabilities/public/modeless/control.md", self.public_card())
+        self.write("shared/capabilities/modeless/control.md", self.card())
         validator = capabilities.Validator(self.root)
         self.assertEqual(validator.validate_catalog_registry()["status"], "pass")
         demand = validator.validate_skill_demand()
@@ -131,10 +131,10 @@ gates: []
         self.assertEqual(demand["scanned_files"], 3)
 
     def test_default_cli_checks_published_demands_without_private_schema(self) -> None:
-        self.write("shared/capabilities/project/control.md", self.card())
+        self.write("shared/capabilities/modeless/control.md", self.card())
         sites = (
-            "shared/capabilities/public/project/control.md",
-            "shared/capabilities/public/bounty/nested/control.md",
+            "shared/capabilities/public/modeless/control.md",
+            "shared/capabilities/public/modeless/nested/control.md",
         )
         for path in sites:
             self.write(path, self.public_card())
@@ -171,7 +171,7 @@ gates: []
                 self.assertEqual(restored, clean)
 
     def test_published_mentions_remain_visible_beside_a_fresh_demand(self) -> None:
-        path = "shared/capabilities/public/project/control.md"
+        path = "shared/capabilities/public/modeless/control.md"
         mention = f"\nThis historical document mentions `{self.name}`.\n"
         self.write(path, self.public_card() + mention)
         validator = capabilities.Validator(self.root)
@@ -230,13 +230,13 @@ gates: []
         result = validator.validate_text(longer + f"Use `{self.name}`.\n", "<control>", None)
         self.assertEqual([error["code"] for error in result["errors"]], ["skill-retired"])
 
-    def test_default_cli_includes_profiles_modes_and_specialist_prose(self) -> None:
-        self.write("shared/capabilities/project/control.md", self.card())
+    def test_default_cli_includes_shared_protocol_routing_and_work_type_prose(self) -> None:
+        self.write("shared/capabilities/modeless/control.md", self.card())
         sites = (
-            "shared/specialists/reviewer.md",
-            "departments/coding/specialists/worker.md",
-            "shared/modes/project.md",
-            "shared/mode-profiles/project/fixture.md",
+            "shared/specialists/light.md",
+            "shared/specialists/build.md",
+            "shared/protocol.md",
+            "shared/routing.md",
         )
         for path in sites:
             self.write(path, f"Use `{self.name}` and `{self.name}`.\n")
@@ -286,12 +286,12 @@ gates: []
         for mention in prose:
             with self.subTest(mention=mention):
                 text = self.card() + "\n" + mention + "\n"
-                self.write("shared/capabilities/project/control.md", text)
+                self.write("shared/capabilities/modeless/control.md", text)
                 result = validator.validate_skill_demand()
                 self.assertEqual((result["status"], result["demand_count"], result["mention_count"]), ("pass", 0, 1))
                 self.assertEqual(validator.validate_text(text, "<mention>", None)["status"], "pass")
                 demanded = text + f"\nUse `{self.name}` methodology to complete the work.\n"
-                self.write("shared/capabilities/project/control.md", demanded)
+                self.write("shared/capabilities/modeless/control.md", demanded)
                 result = validator.validate_skill_demand()
                 self.assertEqual((result["status"], result["demand_count"], result["mention_count"]), ("fail", 1, 1))
                 self.assertEqual(validator.validate_text(demanded, "<demand>", None)["status"], "fail")
@@ -404,7 +404,7 @@ gates: []
                 groups = result["errors"] if expected_exit else result["mentions"]
                 location = groups[0]["references"][0]
                 self.assertEqual(location["json_path"], "$.entries[0].skills[0].id")
-                self.assertEqual(location["specialist"], "fixture-worker")
+                self.assertEqual(location["specialist"], "build")
                 self.assertEqual(location["lane"], "gpt-codex")
 
     def test_source_rejection_is_not_a_silent_clear(self) -> None:

@@ -21,12 +21,18 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+
+try:
+    from .tmux_isolation import PrivateTmux
+except ImportError:  # direct file execution / unittest discover -s
+    from tmux_isolation import PrivateTmux
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 LAUNCHER = REPO_ROOT / "bin" / "launch-squad.sh"
@@ -36,10 +42,20 @@ LAUNCHER = REPO_ROOT / "bin" / "launch-squad.sh"
 GUARD_EXTRACT = r"/^wait_for_pane_shell()/,/^}$/p"
 
 
+_private_tmux = None
+
+
+def _server() -> PrivateTmux:
+    global _private_tmux
+    if _private_tmux is None:
+        import atexit
+        _private_tmux = PrivateTmux()
+        atexit.register(_private_tmux.close)
+    return _private_tmux
+
+
 def _tmux(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["tmux", *args], capture_output=True, text=True, check=False
-    )
+    return _server().run(*args, check=False)
 
 
 def _extract_guard_to(path: Path) -> None:
@@ -234,10 +250,11 @@ class LauncherGuardBehaviourTests(unittest.TestCase):
         Path(self.zdotdir, ".zshrc").write_text(
             f"sleep {delay_seconds}\n", encoding="utf-8"
         )
-        _tmux("new-session", "-d", "-s", self.session, "-x", "200", "-y", "50")
-        _tmux(
-            "send-keys", "-t", self.session, f"ZDOTDIR={self.zdotdir} exec zsh", "C-m"
+        start = _tmux(
+            "new-session", "-d", "-s", self.session, "-x", "200", "-y", "50",
+            f"ZDOTDIR={shlex.quote(self.zdotdir)} exec zsh",
         )
+        self.assertEqual(start.returncode, 0, start.stderr)
 
     def _capture(self) -> str:
         return _tmux("capture-pane", "-p", "-J", "-t", self.session).stdout
@@ -248,6 +265,7 @@ class LauncherGuardBehaviourTests(unittest.TestCase):
 
         guarded = subprocess.run(
             ["bash", "-c", f"source {self.guard}; wait_for_pane_shell {self.session} 30"],
+            env=_server().env(),
             capture_output=True,
             text=True,
             check=False,
@@ -286,11 +304,12 @@ class LauncherGuardBehaviourTests(unittest.TestCase):
 
     def test_guard_reports_failure_when_the_shell_never_becomes_ready(self) -> None:
         """A dead pane must produce a loud non-zero, never a silent pass."""
-        _tmux("new-session", "-d", "-s", self.session, "-x", "200", "-y", "50")
-        _tmux("send-keys", "-t", self.session, "exec sleep 600", "C-m")
+        start = _tmux("new-session", "-d", "-s", self.session, "-x", "200", "-y", "50", "exec sleep 600")
+        self.assertEqual(start.returncode, 0, start.stderr)
 
         result = subprocess.run(
             ["bash", "-c", f"source {self.guard}; wait_for_pane_shell {self.session} 3"],
+            env=_server().env(),
             capture_output=True,
             text=True,
             check=False,
@@ -349,6 +368,7 @@ class CoordinatorStartIsVerifiedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pf = Path(d) / "squad.pid"
             proc = subprocess.Popen(["sleep", "30"])
+            self.addCleanup(proc.wait)
             self.addCleanup(proc.kill)
             pf.write_text(f"pid {proc.pid}\nshape exec\n", encoding="utf-8")
             result = self._run(str(pf))

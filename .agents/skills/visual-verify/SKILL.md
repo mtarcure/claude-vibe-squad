@@ -1,7 +1,7 @@
 ---
 name: visual-verify
 audience: specialist
-description: Use when a rendered UI has been built or changed and is about to be accepted — at the S4 Verify gate of a web, game, or other visual capability, before any ship step. Drives the "seen, driven, and measured" acceptance pass; the pixel-diff half belongs to `visual-regression-baseline`.
+description: Use when a rendered UI has been built or changed and is about to be accepted — at the verify step of web, game, or other visual work, before any ship step. Drives the "seen, driven, and measured" acceptance pass; the pixel-diff half belongs to `visual-regression-baseline`.
 ---
 
 # Visual Verify
@@ -11,13 +11,12 @@ accepted because its tests pass or its code reads correctly — it is accepted w
 (captured and looked at), **driven** (a real user journey exercised against it), and **measured**
 (accessibility and performance scored against declared thresholds).
 
-This is the written-down form of a standard the squad already applies: `shared/capabilities/public/project/web-app.md`
-and `shared/capabilities/public/project/game-production.md` both declare S4 as a **required** acceptance gate whose
-FAIL blocks the S6 ship step. This skill is the procedure for that gate.
+This is a **required** acceptance gate for web apps and games: a FAIL blocks the ship step. This skill is the
+procedure for that gate.
 
 ## When to use
-- At **S4 Verify** in the S0–S7 project lifecycle (`shared/modes/project.md`) for any capability whose
-  deliverable renders: web app, game production, or a visual surface inside another card.
+- At the verify step of any work whose deliverable renders: web app, game production, or a visual surface
+  inside other work.
 - A UI change is being handed to review or ship and no one has looked at it.
 - A packet asks for "visual verification", screenshots, or a Lighthouse/a11y score.
 
@@ -32,16 +31,16 @@ These are not duplicates and must not be merged.
   classifying each delta as intended or regression.
 - **This skill** owns the *gate*: deciding the gate applies, obtaining a reachable target, running the
   capture / journey / audit passes, invoking the diff skill when a baseline exists, and producing a single
-  accept-or-block verdict for S4.
+  accept-or-block verdict.
 
 When a baseline exists, step 4 below hands off to `visual-regression-baseline` rather than restating it.
 
 ## Inputs
-- A reachable target: a dev-server URL, a local build, or a running app instance. The packet or the S3
+- A reachable target: a dev-server URL, a local build, or a running app instance. The packet or the
   build handoff supplies it; this repo has no shared pipeline-state object to read it from, so if the
   target is absent the gate is **blocked**, not passed.
 - The declared thresholds for the run. Defaults below are a starting point, not a standard — confirm
-  against the packet or the capability card before treating a number as a gate.
+  against the packet before treating a number as a gate.
 - The baseline, if one exists, plus its recorded capture conditions.
 
 ## Steps
@@ -87,22 +86,12 @@ This skill names tools it needs; it does **not** assert they are live for you.
   `claude|codex|gemini`. **Grok is absent from that lane list** — this gate cannot be run unaided on
   every lane, and a lane without browser tools must report a capability gap rather than approximate the
   pass.
-- **Browser contract — the governing rule is maintainer-private and withheld from this public
-  distribution.** An operator-settled contract governs every browser step of this gate: it carries
-  the attach procedure, the persistent-profile path, the never-spawn prohibitions, and the one
-  permitted exception (hermetic, unauthenticated acceptance testing may use a fresh isolated profile
-  with its own `user-data-dir`, labelled as such in the report). The authoritative text lives in a
-  maintainer-only file this distribution does not ship, so no public document restates it in full.
-  What it requires operationally is what the paragraph below already spells out: attach to the
-  operator's existing authenticated browser — the persistent Chrome profile with CDP on
-  `127.0.0.1:9222`, described in `docs/install/daemon.md` — rather than spawning a fresh one, and use
-  the fresh-isolated-profile mode only for hermetic, unauthenticated testing, labelled as such.
-
-  Local to this gate, and stated nowhere else: `playwright` and `chrome-devtools` observably spawn a
-  fresh, isolated Chrome. The registry and `shared/api-catalog.md` describe that behaviour
-  accurately — treat the description as a **hazard to route around, not a sanctioned mode**. A fresh
-  profile has none of the operator's session, so a "pass" produced through one is a pass for a
-  logged-out stranger, not for the operator's journey.
+- **Browser safety.** The owner's signed-in Chrome (CDP on `127.0.0.1:9222`) is off limits unless the brief
+  names that exact action, and on some lanes `playwright` and `chrome-devtools` open that browser. Check what
+  they are attached to before using them. For hermetic, unauthenticated acceptance testing use a fresh
+  isolated profile with its own `user-data-dir`, and label it as such in the report. A fresh profile is not a
+  substitute for a signed-in journey: if the journey needs the signed-in session and the brief does not grant
+  it, report it as not run.
 - The Lighthouse audit is a tool *inside* the `chrome-devtools` MCP, not a registry row of its own.
   Confirm it appears in your runtime's tool list before planning around it.
 - No `computer-use` capture path is wired here. If the browser MCPs are unavailable, the honest outcome
@@ -127,7 +116,7 @@ document says so. Probe first; report `capability_gap` and use the packet's fall
 - Every viewport in the stated matrix was captured **and read back** through an image-read.
 - Diffing either ran through `visual-regression-baseline` with each delta classified, or is reported
   absent because no baseline existed.
-- Accessibility and performance were scored against thresholds sourced from the packet or capability
-  card, and paired with a conformance check rather than standing alone.
+- Accessibility and performance were scored against thresholds sourced from the packet, and paired with a
+  conformance check rather than standing alone.
 - Every failure carries its classification; every unavailable tool is reported as a capability gap
   rather than silently dropped.

@@ -50,7 +50,7 @@ def _valid_contract(**overrides: object) -> dict:
     contract = _vc.derive_verification_contract(
         {
             "task_id": "TASK-2026-07-26-9003-x",
-            "mode": "project",
+            "mode": "modeless",
             "to_model": "claude",
             "run_id": "none",
             "result_type": "normal",
@@ -290,7 +290,7 @@ class NeverLaunchedReleaseTests(unittest.TestCase):
         ).isoformat()
         entry: dict[str, object] = {
             "status": "in-flight",
-            "specialist": "systems-engineer",
+            "specialist": "build",
             "to_model": "claude",
             "compatibility_namespace": "coding",
             "return_artifact": "_state/consults/never-launched.md",
@@ -452,33 +452,36 @@ class NonHeadlessRequiredToolTests(unittest.TestCase):
         with self.assertRaises(lce.CapabilityDenied):
             self._plan(tool_classes={})
 
-    def test_real_knowledge_librarian_role_plans_without_denial(self) -> None:
-        """The exact F6 repro: knowledge-librarian requires the zotero app bundle."""
+    def _tool_classes(self, lane: str):
+        # The production types need none of these host-only utilities. Keep
+        # the evidence types distinct in a disposable source for the real loader.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.json"
+            source = {"entries": [
+                {"specialist": "light", "lane": "claude", "tools": [
+                    {"id": "pdftotext", "requirement": "required", "evidence": "host-PATH"},
+                    {"id": "zotero", "requirement": "required", "evidence": "host-app-bundle"},
+                ]},
+                {"specialist": "light", "lane": "gpt-codex", "tools": [
+                    {"id": "pdftotext", "requirement": "required", "evidence": "host-PATH"},
+                    {"id": "pandas", "requirement": "preferred", "evidence": "repo-venv-interpreter"},
+                ]},
+            ]}
+            path.write_text(json.dumps(source), encoding="utf-8")
+            return lce.load_tool_classes(
+                repo_root=ROOT, lane=lane, specialist="light", source_path=path,
+            )
 
-        classes = lce.load_tool_classes(
-            repo_root=ROOT, lane="claude", specialist="knowledge-librarian"
-        )
+    def test_host_app_bundle_evidence_survives_loading_and_planning(self) -> None:
+        classes = self._tool_classes("claude")
         self.assertEqual(classes["zotero"]["evidence"], "host-app-bundle")
-        plan = lce.plan_lane(
-            lane="claude",
-            projection={
-                "mcps": [],
-                "brokered_mcps": [],
-                "tools": ["pdftotext", "zotero"],
-                "skills": [],
-            },
-            configured_servers={},
-            tool_lookup=lambda name: "/usr/bin/pdftotext"
-            if name == "pdftotext"
-            else None,
-            tool_classes=classes,
-        )
+        plan = self._plan(tool_classes=classes)
         self.assertIn("zotero", plan.capability_gaps)
+        self.assertIn("pdftotext", plan.available_tools)
 
     def test_codex_runtime_alias_resolves_gpt_codex_tool_classes(self) -> None:
-        classes = lce.load_tool_classes(
-            repo_root=ROOT, lane="codex", specialist="data-extraction-engineer"
-        )
+        classes = self._tool_classes("codex")
+        self.assertEqual(classes, self._tool_classes("gpt-codex"))
         self.assertEqual(classes["pdftotext"]["requirement"], "required")
         self.assertEqual(classes["pandas"]["requirement"], "preferred")
         self.assertEqual(classes["pandas"]["evidence"], "repo-venv-interpreter")
@@ -506,14 +509,14 @@ class WorkerStatusEnumTests(unittest.TestCase):
     def test_dispatch_toolkit_injects_the_same_enum(self) -> None:
         """The injected envelope SCHEMA must offer every worker status.
 
-        Scoped to the fenced schema block (not the whole appended brief), so a
-        status merely mentioned further down in the no-delete rule -- the exact
-        CC-17 split -- does not satisfy this.
+        Scoped to the status rule (rule 1 of the short rules list, 2026-12-23),
+        not the whole appended brief, so a status merely mentioned in another
+        rule -- the exact CC-17 split -- does not satisfy this.
         """
 
         text = (ROOT / "shared" / "dispatch-toolkit.sh").read_text(encoding="utf-8")
-        start = text.index("## Completion contract")
-        schema = text[start : text.index("COMPLETION_EOF", start)]
+        start = text.index("1. **Hand-back status.**")
+        schema = text[start : text.index("2. **Needs the owner's yes.**", start)]
         for status in sorted(dcb.WORKER_AUTHORABLE_STATUSES):
             self.assertIn(
                 status,
@@ -525,7 +528,8 @@ class WorkerStatusEnumTests(unittest.TestCase):
         """The injected no-delete rule tells workers to emit `needs_human`."""
 
         text = (ROOT / "shared" / "dispatch-toolkit.sh").read_text(encoding="utf-8")
-        no_delete = text[text.index("spec-1.5-no-delete-rule") :]
+        start = text.index("2. **Needs the owner's yes.**")
+        no_delete = text[start : text.index("3. **Never stop a program", start)]
         self.assertIn("needs_human", no_delete)
         self.assertIn("needs_human", dcb.WORKER_AUTHORABLE_STATUSES)
 
@@ -588,11 +592,10 @@ class ContractAdmissionDiagnosticsTests(unittest.TestCase):
         self.assertIn("required_verification_kinds", message)
 
     def test_required_packet_fields_are_named_individually(self) -> None:
-        for missing, present in (
-            ("run_id", {"source_namespace": "coding", "mode": "project"}),
-            ("mode", {"source_namespace": "coding", "run_id": "none"}),
-            ("source_namespace", {"run_id": "none", "mode": "project"}),
-        ):
+        fields = {"run_id": "none", "source_namespace": "shared",
+                  "return_artifact": "report.md", "mode": "modeless"}
+        for missing in fields:
+            present = {name: value for name, value in fields.items() if name != missing}
             with self.subTest(missing=missing):
                 with self.assertRaises(dcb.DispatchContextError) as caught:
                     dcb.require_packet_fields(present)
@@ -616,7 +619,7 @@ status: complete
 return_artifact: departments/coding/outbox/TASK-2026-08-27-0620-wb2-response.md
 verification_contract:
   contract_version: verification-contract/v1
-  mode: project
+  mode: modeless
   required_phase_ids:
     - S0
     - S1
@@ -649,85 +652,182 @@ def _load_envelope_repair():
         raise AssertionError("board-supervisor.sh lost the envelope-repair markers")
     namespace = {"json": _json, "re": _re}
     exec(source.split(begin, 1)[1].split(end, 1)[0], namespace)  # noqa: S102
-    return namespace["flatten_nested_frontmatter"]
+    return namespace["move_spread_fields_below"]
 
 
-class NestedEnvelopeFrontmatterRepairTests(unittest.TestCase):
+# Header rows of the shapes that came back `blocked` on 2026-12-18 to 12-22, each
+# over finished work that said `status: complete`.
+SPREAD_FIELDS = {
+    "text block with a blank line": "patch: |\n  --- a/x.ts\n  +++ b/x.ts\n\n    if (a) {\n   }\n",
+    "folded text": "contract: >-\n   {\"mode\": \"swarm\"}\n",
+    "list of mappings": "action_log:\n  - command: \"make\"\n    exit_code: 0\n",
+    "rows without a key": "sha256:\n  0a1b  out/one.md\n  2c3d  out/two.md\n",
+    "mixed depths": "run_manifest:\n  run_id: none\n  sha256:\n     0a1b  one.md\n  commit: 9f\n",
+    "tabs": "tests:\n\tpassed: 4\n",
+    "list at the margin": "gaps:\n- none\n- one: two\n  three: four\n",
+    "value running on": "note: first half\n  second half\n",
+    "comment before the rows": "limits:\n# measured\n\n  runs: 3\n",
+    "its own status inside": "worker:\n  status: blocked\n  verdict: REJECT\n",
+    "closing bracket at the margin": "files: [\n  \"one.md\",\n  \"two.md\"\n]\n",
+    "closing brackets and a comma": "runs: [{\n  \"id\": 3\n}],\n",
+}
+
+
+def _spread_envelope(rows: str, *, body: str = "The work is finished.\n") -> str:
+    return (
+        "---\nid: T-response\nstatus: complete\n"
+        f"{rows}verdict: APPROVE\nsubagents: 0\n---\n\n{body}"
+    )
+
+
+class SpreadEnvelopeFieldTests(unittest.TestCase):
     """The repair happens BEFORE prevalidation and never weakens the contract."""
 
     def setUp(self) -> None:
-        self.flatten = _load_envelope_repair()
+        self.repair = _load_envelope_repair()
 
-    def test_the_wb2_envelope_is_rejected_without_the_repair(self) -> None:
-        """Fail-without-fix: the measured defect, reproduced."""
+    def test_a_spread_field_moves_below_unchanged_and_the_rest_stays(self) -> None:
+        for shape, rows in SPREAD_FIELDS.items():
+            with self.subTest(shape=shape):
+                document = _spread_envelope(rows)
+                with self.assertRaises(dcb.DispatchContextError):
+                    dcb._parse_response_envelope(document.encode("utf-8"))
+
+                repaired, keys = self.repair(document)
+
+                self.assertEqual(keys, (rows.partition(":")[0],))
+                fields, summary = dcb._parse_response_envelope(repaired.encode("utf-8"))
+                self.assertEqual(
+                    fields,
+                    {"id": "T-response", "status": "complete", "verdict": "APPROVE", "subagents": "0"},
+                )
+                self.assertTrue(summary.startswith("The work is finished.\n"))
+                self.assertIn("\n" + rows, repaired.partition("The work is finished.")[2])
+                self.assertEqual(self.repair(repaired), (None, ()))
+
+    def _disk_step(self, authority, worker, notes) -> None:
+        """Run the step out of the shipped supervisor on a worker's folder."""
+        source = SUPERVISOR.read_text(encoding="utf-8")
+        step = "def repair_worker_envelope_frontmatter():"
+        namespace = {
+            "authority": authority,
+            "handle": mock.Mock(worktree_root=worker),
+            "move_spread_fields_below": self.repair,
+            "write_board_note": notes.append,
+        }
+        exec(step + source.split(step, 1)[1].split("\n\n\n", 1)[0], namespace)  # noqa: S102
+        namespace["repair_worker_envelope_frontmatter"]()
+
+    def test_line_ends_are_read_the_way_the_parser_reads_them(self) -> None:
+        """A progress bar copied into a header value holds lone carriage returns: one line, not three."""
+        header = "---\nid: T\nstatus: complete\nnote: 10%\r  20%\r  30%\n{}---\n\nDone.\n"
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report.md"
+            for rows, untouched in (("", True), ("tests:\n  passed: 4\n", False)):
+                original = header.format(rows).encode()
+                report.write_bytes(original)
+                self._disk_step({"expected_outbox_path": "report.md"}, Path(directory), [])
+                self.assertEqual(report.read_bytes() == original, untouched, rows)
+                fields, _ = dcb._parse_response_envelope(report.read_bytes())
+                self.assertEqual(fields["note"], "10%\r  20%\r  30%")
+            report.write_bytes(header.format("tests:\n  passed: 4\n").replace("\n", "\r\n").encode())
+            self._disk_step({"expected_outbox_path": "report.md"}, Path(directory), [])
+            self.assertEqual(dcb._parse_response_envelope(report.read_bytes())[0]["status"], "complete")
+
+    def test_a_spread_report_is_published_with_its_status_and_its_rows(self) -> None:
+        """The shipped disk step and the real bridge, one after the other."""
+
+        prepare = dcb.prepare_worktree_outputs
+        notes: list[str] = []
+
+        def repair_then_prepare(repo, worker, authority):
+            self._disk_step(authority, worker, notes)
+            return prepare(repo, worker, authority)
+
+        rows = SPREAD_FIELDS["list of mappings"]
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            dcb, "prepare_worktree_outputs", repair_then_prepare
+        ):
+            published = PromotionPinEchoTests()._promote(
+                Path(directory), worker_frontmatter=rows
+            )
+            self.assertEqual(reconciler.response_status(published), "complete")
+            self.assertEqual(reconciler.response_summary(published), "Promoted summary.")
+            self.assertIn("\n" + rows, published.read_text(encoding="utf-8"))
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].endswith(": action_log"))
+
+    def test_a_readable_header_is_left_alone(self) -> None:
+        for rows in (
+            "",
+            "empty:\n",
+            "empty:\n# a comment\n\n",
+            "text: |\n  # only a comment\n",
+        ):
+            with self.subTest(rows=rows):
+                document = _spread_envelope(rows)
+                dcb._parse_response_envelope(document.encode("utf-8"))
+                self.assertEqual(self.repair(document), (None, ()))
+
+    def test_a_spread_status_or_verdict_is_still_refused(self) -> None:
+        for rows in (
+            "status:\n  complete\n",
+            "status: |\n  complete\n",
+            "status: complete\n  only the first half\n",
+            "status: complete\n# note\n\n  not verified\n",
+            "status: complete\n- not verified\n",
+            "status: complete\nverdict: >-\n  APPROVE\n",
+            "status: complete\nverdict: APPROVE\n  once the tests pass\n",
+            "status: complete\nVerdict:\n  REJECT\n",
+            "status: [\n  complete\n]\n",
+        ):
+            for other in ("", "tests:\n  passed: 4\n"):
+                with self.subTest(rows=rows, other=other):
+                    document = f"---\nid: x\n{other}{rows}---\n\nbody\n"
+                    self.assertEqual(self.repair(document), (None, ()))
+                    with self.assertRaises(dcb.DispatchContextError):
+                        dcb._parse_response_envelope(document.encode("utf-8"))
+
+    def test_an_unclear_header_keeps_its_named_refusal(self) -> None:
+        nested = "tests:\n  passed: 4\n"
+        for shape, document in (
+            ("rows with no field above", f"---\n  a: 1\nstatus: complete\n{nested}---\n\nbody\n"),
+            ("no fence", nested),
+            ("unclosed fence", f"---\nstatus: complete\n{nested}"),
+            ("prose with rows below", "---\nstatus: complete\nunfinished\n  a: 1\n---\n\nbody\n"),
+            ("no body", f"---\nstatus: complete\n{nested}---\n\n \n"),
+        ):
+            with self.subTest(shape=shape):
+                self.assertEqual(self.repair(document), (None, ()))
+        for rows in ("status: blocked\n", "loose prose\n"):
+            with self.subTest(rows=rows):
+                document = _spread_envelope(nested + rows)
+                repaired, _ = self.repair(document)
+                with self.assertRaises(dcb.DispatchContextError):
+                    dcb._parse_response_envelope(repaired.encode("utf-8"))
+
+    def test_moved_rows_do_not_leak_into_what_chrono_is_told(self) -> None:
+        document = _spread_envelope(
+            "tests:\n  passed: 4\n",
+            body="The work is finished.\n\n## COORDINATION REQUESTED\n\n- run the canary\n",
+        )
+        repaired, _ = self.repair(document)
+        with tempfile.TemporaryDirectory() as directory:
+            response = Path(directory) / "response.md"
+            response.write_text(repaired, encoding="utf-8")
+            self.assertEqual(reconciler.response_summary(response), "The work is finished.")
+            self.assertEqual(
+                reconciler.response_coordination_request(response),
+                (True, "run the canary"),
+            )
+
+    def test_the_flat_scalar_contract_itself_is_untouched(self) -> None:
+        """The parser still names the nested field; only the report was repaired."""
 
         with self.assertRaises(dcb.DispatchContextError) as caught:
             dcb._parse_response_envelope(WB2_ENVELOPE.encode("utf-8"))
-        message = str(caught.exception)
-        # Half of the packet's fix (a) is already shipped: the diagnosis names
-        # the offending key, its line, and the expected shape. What was missing
-        # is anything acting on it.
-        self.assertIn("'verification_contract'", message)
-        self.assertIn("flat scalar values are required", message)
-
-    def test_the_repaired_envelope_parses_and_keeps_the_workers_intent(self) -> None:
-        repaired, keys = self.flatten(WB2_ENVELOPE)
-        self.assertEqual(keys, ("verification_contract",))
-
-        fields, summary = dcb._parse_response_envelope(repaired.encode("utf-8"))
-
-        self.assertEqual(fields["status"], "complete")
-        self.assertEqual(summary, "The work is finished and committed.")
-        contract = json.loads(fields["verification_contract"])
-        self.assertEqual(contract["mode"], "project")
-        self.assertEqual(contract["required_phase_ids"], ["S0", "S1"])
-        self.assertEqual(contract["memory_policy"], {"recall": "required", "record": "required"})
-        self.assertIs(contract["external_delivery_policy"]["allowed"], False)
-
-    def test_every_other_field_survives_the_repair_byte_for_byte(self) -> None:
-        repaired, _ = self.flatten(WB2_ENVELOPE)
-        untouched = [
-            line
-            for line in WB2_ENVELOPE.split("\n")
-            if line and not line.startswith(" ") and not line.startswith("verification_contract")
-        ]
-        for line in untouched:
-            with self.subTest(line=line):
-                self.assertIn(line, repaired.split("\n"))
-
-    def test_shapes_it_cannot_round_trip_are_left_for_the_prevalidator(self) -> None:
-        """No silent guessing: an unrepairable envelope keeps its named diagnosis."""
-
-        for name, document in (
-            ("already flat", "---\na: 1\nb: two\n---\n\nbody\n"),
-            ("tab indentation", "---\na:\n\tb: 1\n---\n\nbody\n"),
-            ("indent with no owning key", "---\n  a: 1\n---\n\nbody\n"),
-            ("no frontmatter fence", "id: x\n"),
-            ("unclosed fence", "---\na:\n  b: 1\n"),
-            ("genuinely empty scalar", "---\na:\nb: 1\n---\n\nbody\n"),
-            ("mixed sequence and mapping", "---\na:\n  - 1\n  b: 2\n---\n\nbody\n"),
-            ("duplicate top-level key", "---\na: 1\na: 2\n---\n\nbody\n"),
-        ):
-            with self.subTest(shape=name):
-                self.assertEqual(self.flatten(document), (None, ()))
-
-    def test_an_oversized_nested_block_is_refused(self) -> None:
-        giant = "---\nk:\n" + "".join(
-            f"  field_{index}: {'x' * 64}\n" for index in range(400)
-        ) + "---\n\nbody\n"
-        self.assertEqual(self.flatten(giant), (None, ()))
-
-    def test_the_flat_scalar_contract_itself_is_untouched(self) -> None:
-        """The parser still rejects nesting; only the envelope was repaired."""
-
-        source = (ROOT / "scripts" / "python" / "dispatch_context_builder.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("flat scalar values are required", source)
-        with self.assertRaises(dcb.DispatchContextError):
-            dcb._parse_response_envelope(
-                b"---\nid: x\nnested:\n  child: 1\n---\n\nbody\n"
-            )
+        self.assertIn("'verification_contract'", str(caught.exception))
+        self.assertIn("flat scalar values are required", str(caught.exception))
 
 
 if __name__ == "__main__":

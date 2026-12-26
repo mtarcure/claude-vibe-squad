@@ -109,7 +109,7 @@ cat > "${STATE_DIR}/active-tasks.json" <<'JSON_EOF'
     "review_model": "claude",
     "mandatory_review": true,
     "review_triggers": ["blast_radius"],
-    "specialist": "site-reliability-engineer",
+    "specialist": "build",
     "dispatched_at": "2020-01-01T00:00:00+00:00",
     "status": "in-flight"
   }

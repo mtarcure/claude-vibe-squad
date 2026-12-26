@@ -19,6 +19,7 @@ if str(PYTHON_DIR) not in sys.path:
 
 import worktree_isolation as wti  # noqa: E402
 import board_router  # noqa: E402
+from seatbelt_profile import HostCompatibility  # noqa: E402
 
 
 def _git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -294,6 +295,86 @@ class WorktreePoolTests(unittest.TestCase):
                 dedicated_volume_attested=True,
             )
             self.assertTrue(handle.worktree_root.is_dir())
+
+
+class HarnessOwnFilesAreNotStraysTests(unittest.TestCase):
+    """The squad's own launch files and the worker's sandbox HOME are not strays.
+
+    Measured 2026-12-23: 87% of unfinished jobs were told "keep this worktree"
+    because the launcher's files and python caches under home/ counted as
+    out-of-scope residue, and the capped, sorted sample of names was full of
+    them, hiding any real stray file.
+    """
+
+    OUTPUT = "departments/coding/outbox/TASK-2026-12-23-0900-harness-response.md"
+
+    def _attempt(self, root: Path):
+        repo = _init_repo(root)
+        pool_root = root / "pool"
+        handle = wti.WorktreePool(repo, pool_root, base_branch="v2").provision(
+            "TASK-2026-12-23-0900-harness", "d-" + "b" * 32,
+        )
+        authority = {
+            "task_id": handle.task_id, "attempt_id": handle.attempt_id,
+            "repo_root": str(repo), "pool_root": str(pool_root),
+            "write_paths": [self.OUTPUT],
+            "expected_result_path": self.OUTPUT, "expected_outbox_path": self.OUTPUT,
+        }
+        return handle, authority
+
+    def _plant_harness_files(self, handle) -> None:
+        root = handle.worktree_root
+        for name in (".trusted-launch-request.json", ".trusted-launch-response.json",
+                     ".trusted-task-overlay.md", "allowed.txt"):
+            (root / name).write_text("harness\n", encoding="utf-8")
+        cache = root / "home" / "Library" / "Caches" / "pyc"
+        cache.mkdir(parents=True)
+        (cache / "mod.cpython-313.pyc").write_bytes(b"bytecode")
+
+    def test_harness_files_alone_do_not_force_the_worktree_to_be_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            handle, authority = self._attempt(Path(directory))
+            self._plant_harness_files(handle)
+            evidence = wti.preserve_terminal_evidence(authority, base_branch="v2")
+            self.assertEqual(evidence.out_of_scope_path_count, 0, evidence.out_of_scope_paths)
+            self.assertEqual(evidence.out_of_scope_paths, ())
+            self.assertFalse(evidence.worktree_retained_required)
+
+    def test_a_real_stray_file_is_still_counted_and_listed_first(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            handle, authority = self._attempt(Path(directory))
+            self._plant_harness_files(handle)
+            (handle.worktree_root / "notes").mkdir()
+            (handle.worktree_root / "notes" / "stray.md").write_text("mine\n", encoding="utf-8")
+            (handle.worktree_root / "homework.txt").write_text("not the sandbox home\n", encoding="utf-8")
+            evidence = wti.preserve_terminal_evidence(authority, base_branch="v2")
+            self.assertEqual(evidence.out_of_scope_path_count, 2)
+            self.assertEqual(evidence.out_of_scope_paths, ("homework.txt", "notes/stray.md"))
+            self.assertTrue(evidence.worktree_retained_required)
+
+    def test_a_project_with_its_own_home_folder_keeps_its_strays(self) -> None:
+        """A project can really have a top-level home/. There it is not the sandbox."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = _init_repo(root)
+            (repo / "home").mkdir()
+            (repo / "home" / "page.md").write_text("site\n", encoding="utf-8")
+            _git(["add", "home"], cwd=repo)
+            _git(["commit", "-q", "-m", "a project page"], cwd=repo)
+            with mock.patch(f"{__name__}._init_repo", return_value=repo):
+                handle, authority = self._attempt(root)
+            (handle.worktree_root / "home" / "draft.md").write_text("mine\n", encoding="utf-8")
+            evidence = wti.preserve_terminal_evidence(authority, base_branch="v2")
+            self.assertEqual(evidence.out_of_scope_paths, ("home/draft.md",))
+            self.assertTrue(evidence.worktree_retained_required)
+
+    def test_the_same_names_deeper_in_the_tree_are_not_exempt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            handle, authority = self._attempt(Path(directory))
+            (handle.worktree_root / "sub").mkdir()
+            (handle.worktree_root / "sub" / "allowed.txt").write_text("x\n", encoding="utf-8")
+            evidence = wti.preserve_terminal_evidence(authority, base_branch="v2")
+            self.assertEqual(evidence.out_of_scope_paths, ("sub/allowed.txt",))
 
 
 class TerminalEvidenceOutputIdentityTests(unittest.TestCase):
@@ -840,6 +921,140 @@ class WorktreeCommitIntegrationTests(unittest.TestCase):
                 (repo / "_state/integration/code.txt").read_text(encoding="utf-8"),
                 "worker\n",
             )
+
+
+class ExternalWorktreeCommitTests(unittest.TestCase):
+    def _provision(self, root: Path) -> tuple[Path, wti.WorktreeHandle]:
+        repo = _init_repo(root)
+        pool = wti.WorktreePool(
+            repo, root / "pool", base_branch="v2", external_work_repo=True
+        )
+        handle = pool.provision(
+            "TASK-2026-11-26-2009-external", "d-" + "e" * 32
+        )
+        return repo, handle
+
+    def _compile_for_inspection(self, handle: wti.WorktreeHandle):
+        # Inspect the real compiler's grants without claiming a kernel probe.
+        # RealHostDenialTests separately exercises Seatbelt on a capable host.
+        compiler = wti.compile_profile
+        compatibility = HostCompatibility(
+            Path("/usr/bin/sandbox-exec"), "profile-inspection-only", ""
+        )
+        with mock.patch.object(
+            wti,
+            "compile_profile",
+            side_effect=lambda spec: compiler(
+                spec, compatibility_verifier=lambda: compatibility
+            ),
+        ) as compiled:
+            profile = wti.compile_worktree_profile(
+                handle.worktree_root, handle.repo_root, commit_handle=handle
+            )
+        return profile, compiled.call_args.args[0]
+
+    def test_packed_ref_attempt_gets_loose_ref_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo, handle = self._provision(Path(directory))
+            common = wti.git_common_dir(repo)
+            branch_ref = f"refs/heads/{handle.branch}"
+            loose_ref = common / branch_ref
+            (handle.worktree_root / "README.md").write_text("advanced attempt\n")
+            _git(["add", "README.md"], cwd=handle.worktree_root)
+            _git(["commit", "-q", "-m", "advance attempt"], cwd=handle.worktree_root)
+            head = _git(["rev-parse", branch_ref], cwd=repo).stdout.strip()
+            self.assertNotEqual(head, handle.base_commit)
+            _git(["pack-refs", "--all"], cwd=repo)
+            self.assertFalse(loose_ref.exists())
+            self.assertFalse(loose_ref.parent.exists())
+            packed_before = (common / "packed-refs").read_bytes()
+            self.assertIn(f"{head} {branch_ref}".encode(), packed_before)
+
+            directories = wti.linked_worktree_commit_write_dirs(handle)
+
+            self.assertTrue(loose_ref.parent.is_dir())
+            self.assertEqual(loose_ref.read_text(), head + "\n")
+            self.assertIn(loose_ref.parent, directories)
+            self.assertEqual((common / "packed-refs").read_bytes(), packed_before)
+            self.assertEqual(wti.linked_worktree_commit_write_dirs(handle), directories)
+            # A competing Git writer owns this lock. Ref restoration must not
+            # overwrite its lock or fabricate a loose ref while it is held.
+            _git(["pack-refs", "--all"], cwd=repo)
+            loose_ref.parent.mkdir(parents=True, exist_ok=True)
+            lock = loose_ref.with_name(loose_ref.name + ".lock")
+            lock.write_text("other writer\n")
+            with self.assertRaisesRegex(wti.WorktreeIsolationError, "cannot materialize"):
+                wti.linked_worktree_commit_write_dirs(handle)
+            self.assertEqual(lock.read_text(), "other writer\n")
+            self.assertFalse(loose_ref.exists())
+
+    def test_commit_profile_grants_linked_commit_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo, handle = self._provision(Path(directory))
+            common = wti.git_common_dir(repo)
+            directories = wti.linked_worktree_commit_write_dirs(handle)
+
+            profile, spec = self._compile_for_inspection(handle)
+
+            self.assertEqual(spec.write_paths, (handle.worktree_root, *directories))
+            for path in spec.write_paths:
+                self.assertIn(f'(subpath "{path}")', profile.text)
+            for forbidden in (
+                common, common / "refs/heads", common / "logs/refs/heads",
+                common / "config", common / "hooks", common / "packed-refs",
+                common / "refs/heads/v2", common / "refs/heads/board",
+                common / "worktrees" / ("d-" + "f" * 32),
+            ):
+                self.assertFalse(
+                    any(forbidden.is_relative_to(path) for path in spec.write_paths),
+                    str(forbidden),
+                )
+            # The ordinary, non-commit profile must retain its original scope.
+            with mock.patch.object(wti, "compile_profile") as compiled:
+                wti.compile_worktree_profile(handle.worktree_root, repo)
+            baseline = compiled.call_args.args[0]
+            self.assertEqual(baseline.write_paths, (handle.worktree_root,))
+            self.assertEqual(wti.replace(spec, write_paths=baseline.write_paths), baseline)
+            with self.assertRaisesRegex(wti.WorktreeIsolationError, "does not match"):
+                wti.compile_worktree_profile(
+                    handle.worktree_root, repo,
+                    commit_handle=wti.replace(handle, worktree_root=repo),
+                )
+            with self.assertRaisesRegex(wti.WorktreeIsolationError, "does not match"):
+                wti.linked_worktree_commit_write_dirs(wti.replace(handle, branch="v2"))
+
+    def test_lane_commit_stays_on_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo, handle = self._provision(Path(directory))
+            branch_ref = f"refs/heads/{handle.branch}"
+            base = _git(["rev-parse", "v2"], cwd=repo).stdout.strip()
+            _git(["pack-refs", "--all"], cwd=repo)
+            _profile, spec = self._compile_for_inspection(handle)
+            common = wti.git_common_dir(repo)
+            loose_ref = common / branch_ref
+            self.assertEqual(loose_ref.read_text().strip(), base)
+            self.assertIn(loose_ref.parent, spec.write_paths)
+
+            (handle.worktree_root / "README.md").write_text("worker commit\n")
+            _git(["add", "README.md"], cwd=handle.worktree_root)
+            _git(["commit", "-q", "-m", "worker change"], cwd=handle.worktree_root)
+            head = _git(["rev-parse", "HEAD"], cwd=handle.worktree_root).stdout.strip()
+            self.assertNotEqual(head, base)
+            self.assertEqual(
+                _git(["symbolic-ref", "HEAD"], cwd=handle.worktree_root).stdout.strip(),
+                branch_ref,
+            )
+            self.assertEqual(_git(["rev-parse", branch_ref], cwd=repo).stdout.strip(), head)
+
+            receipt = wti.integrate_worktree_commits(handle, ("README.md",))
+
+            self.assertEqual(receipt.status, "integrated")
+            self.assertEqual(receipt.target_branch, f"board/{handle.task_id}")
+            self.assertEqual(
+                _git(["rev-parse", f"board/{handle.task_id}"], cwd=repo).stdout.strip(), head
+            )
+            self.assertEqual(_git(["rev-parse", "v2"], cwd=repo).stdout.strip(), base)
+            self.assertEqual((repo / "README.md").read_text(), "root\n")
 
 
 class WorkerResidueIntegrationTests(unittest.TestCase):

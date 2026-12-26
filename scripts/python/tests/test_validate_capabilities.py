@@ -146,6 +146,19 @@ class RegistryPublicationStateTests(unittest.TestCase):
                 validate_capabilities.registry_publication_state(root), "not-published"
             )
 
+    def test_staged_registry_deletion_does_not_select_public_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _init_repo(root)
+            _write_registry(root)
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "maintainer registry")
+            _git(root, "rm", "-q", "--", REGISTRY_RELATIVE.as_posix())
+            self.assertEqual(validate_capabilities.registry_publication_state(root), "missing")
+            result = _run_validator(root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('"missing-registry"', result.stdout)
+
     def test_missing_when_tracked_but_absent_from_the_worktree(self) -> None:
         """A tree that TRACKS the registry has a real failure when it is gone.
 
@@ -166,6 +179,32 @@ class RegistryPublicationStateTests(unittest.TestCase):
             self.assertEqual(
                 validate_capabilities.registry_publication_state(root), "missing"
             )
+
+
+class WorkTypeTupleTests(unittest.TestCase):
+    def test_all_lane_records_cover_only_probed_card_lanes_for_each_work_type(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = _write_registry(root)
+            with registry.open("a", encoding="utf-8") as handle:
+                handle.write("tool\tfixture-tool\tall\tprovider-native\tyes\tsubscription\n")
+            route = Path("shared/specialist-runtime-map.tsv")
+            shutil.copyfile(REPO_ROOT / route, root / route)
+            validator = validate_capabilities.Validator(root)
+            for lane in ("claude", "codex", "gemini", "grok"):
+                for work_type in ("light", "build", "media", "security"):
+                    with self.subTest(lane=lane, work_type=work_type):
+                        card = validate_capabilities.policy_fixture(
+                            "fixture", "live", f"`fixture-tool` ({lane} · yes · subscription)"
+                        ).replace("Produce | `Chrono`", f"Produce | `{work_type}`")
+                        errors = validator.validate_text(card, "<fixture>", None)["errors"]
+                        if lane == "grok":
+                            self.assertIn("tool-lane-invalid", {err["code"] for err in errors})
+                        else:
+                            self.assertEqual(errors, [])
+            for value in ("local", "unknown", "none", "chrono", "grok"):
+                self.assertFalse(validate_capabilities.lane_supported(value, {"all"}))
+            self.assertFalse(validate_capabilities.lane_supported("grok", {"grok"}))
 
 
 class EmitRegistryConfigurationTests(unittest.TestCase):
@@ -314,18 +353,17 @@ class MaintainerRunUnaffectedTests(unittest.TestCase):
             {row["file"] for row in cards},
             {path.relative_to(REPO_ROOT).as_posix() for path in validate_capabilities.discover(REPO_ROOT)},
         )
-        self.assertGreater(len(cards), 0)
+        self.assertEqual(cards, [], "no capability cards are distributed with the work types")
         for row in [*cards, next(row for row in rows if row["type"] == "catalog-registry")]:
             self.assertEqual(row["status"], "pass", row)
             self.assertEqual(row["errors"], [], row)
 
-        # The published mirror may contain stale demands even when every private
-        # card passes. Require every such demand to appear in the default run;
-        # a green result that ignored the mirror must fail this test.
+        # All four briefs are still checked for real references to retired
+        # skills. No shipped card is required to exercise this check.
         retired = validate_capabilities.Validator(REPO_ROOT).retired_only_skills()
         expected = {
             (ref.name, path.relative_to(REPO_ROOT).as_posix(), ref.line)
-            for path in (REPO_ROOT / "shared/capabilities/public").rglob("*.md")
+            for path in (REPO_ROOT / "shared/specialists").glob("*.md")
             for ref in validate_capabilities.retired_skill_references(path.read_text(encoding="utf-8"), retired)
             if ref.kind == "demand"
         }
@@ -348,12 +386,38 @@ class MaintainerRunUnaffectedTests(unittest.TestCase):
         self.assertEqual(summary["passed"], summary["files"] - summary["failed"])
         self.assertNotIn("registry-not-published", result.stdout)
 
+    def test_discovery_checks_positive_and_negative_cards_in_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in ("shared/specialist-runtime-map.tsv", REGISTRY_RELATIVE):
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO_ROOT / relative, target)
+            validator = validate_capabilities.Validator(root)
+            cards = validate_capabilities.golden_cards(validator)
+            self.assertEqual(len(cards), 4)
+            for relative, content in cards.items():
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+            discovered = validate_capabilities.discover(root)
+            self.assertEqual(discovered, sorted(root / rel for rel in cards))
+            for path in discovered:
+                self.assertEqual(validator.validate_path(path)["status"], "pass")
+                path.write_text(path.read_text().replace("mode: modeless", "mode: retired"))
+                self.assertIn("mode-invalid", {e["code"] for e in validator.validate_path(path)["errors"]})
+
     def test_maintainer_self_test_still_passes(self) -> None:
         result = _run_validator(REPO_ROOT, "--self-test")
         combined = result.stdout + result.stderr
         self.assertNotIn("Traceback", combined, combined)
         self.assertEqual(result.returncode, 0, combined)
-        self.assertEqual(json.loads(result.stdout.splitlines()[0])["status"], "pass")
+        report = json.loads(result.stdout.splitlines()[0])
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["golden_statuses"], {
+            f"shared/capabilities/modeless/{name}.md": "pass"
+            for name in ("build", "light", "media", "security")
+        })
 
     def test_maintainer_tree_classifies_as_published(self) -> None:
         self.assertEqual(

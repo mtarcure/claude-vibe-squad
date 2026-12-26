@@ -7,33 +7,12 @@ status: authored
 
 # Systematic Bug Hunting
 
-## Phase numbering — three schemes exist, and they are NOT the same
+## Phase numbers
 
-Numeric phase references in this skill, in specialist briefs, in `shared/modes/bounty.md`, and in
-`scripts/python/verification_contract.py` use **different numbering**. A reference like "Phase 3"
-is ambiguous unless you know which scheme it belongs to. Resolve with this table before acting on any
-numeric phase label:
-
-| This skill (0–8) | What it actually is |
-|---|---|
-| Phase 0 | Scope lock, program truth, facts |
-| Phase 1–2 | Prior-art exclusion, planning, measured index |
-| **Phase 3 / 3a / 3b** | **Hypothesis generation and hunting — 3b is invention** |
-| Phase 4 | Chaining / composition |
-| Phase 5 | Proof, PoC, negative controls |
-| Phase 6–7 | Impact bar, cross-family reproduction, skeptic |
-| Phase 8 | Package, de-AI, operator submit gate |
-
-The contract S-stage axis (`S0`–`S7`) is owned by `scripts/python/verification_contract.py` and is
-**not** a parallel numbering of these phases — resolve a bare `S`-label against that file, not by lining
-it up against this table.
-
-The mode axis is owned by `shared/modes/bounty.md` (phases 0–7) and is **not restated here** — resolve
-a bare mode "Phase N" against that file, lining it up through the *What it actually is* column.
-**When a packet and a document disagree on a phase number, the packet wins and you report the
-conflict.** Do not silently renumber, and do not assume "Phase 3" in a brief means the same stage as
-"Phase 3" in the mode.
-
+"Phase N" in this skill means the phases 0–8 listed in `systematic-attacking` § "The lifecycle". The
+hunt stages here are called H1–H6. `S0`–`S7` in a task packet are something else: the stages in which
+one worker proves its own claim (`scripts/python/verification_contract.py`). When a packet and a
+document disagree on a phase number, the packet wins and you report the conflict.
 
 ## Overview
 
@@ -62,7 +41,7 @@ layer that runs *inside* `systematic-attacking` Phases 2–5. It holds **no auth
 | Authority | Held by | This skill |
 |---|---|---|
 | Scope / authorization ("may I touch this?") | `systematic-attacking` Phase 0 (Law 1), Chrono holds the operator gate | **none** — refuses to start without a written scope lock |
-| Promoting lead → finding | `systematic-attacking` Phase 6 (`impact-validator`, G1–G4, cross-family repro) | **none** — terminal output is a *proven candidate*, never a finding |
+| Promoting lead → finding | `systematic-attacking` Phase 6 (G1–G4, cross-family repro) | **none** — terminal output is a *proven candidate*, never a finding |
 | Severity / CVSS | Phase 6, scored once from the terminus | **none** — no severity arithmetic anywhere in this skill |
 | Submission | Phase 8, Chrono + per-report operator "go" | **none** — this skill never reaches Submit |
 
@@ -75,17 +54,15 @@ is never re-shopped through this file.
 
 ## When a packet contradicts this skill
 
-**Say so; do not resolve it silently.** The dispatching packet still wins — that is the design.
+**Say so; do not resolve it silently.** The dispatching packet wins, except on scope, the operator's
+yes and the iron laws: there, stop and ask.
 But if a packet instruction contradicts this skill, emit a `## PACKET OVERRODE SKILL` section in
 your response naming both sides.
 
-This is not hypothetical. H2 below states that a primitive **carries capability, not severity**,
-and that an inert primitive is *labelled*, never deleted. For five consecutive audits Chrono's
-Phase-3 packets instead demanded an impact-bar verdict per idea. Lanes obeyed the packet, killed
-their own primitives, and the Chaining phase starved for want of a pool — silently, because nothing
-made the contradiction visible.
-
-No gate is added here. A reporting duty is enough: the failure was invisibility, not permissiveness.
+The usual case: H2 below states that a primitive **carries capability, not severity**,
+and that an inert primitive is *labelled*, never deleted. A packet that demands an
+impact-bar verdict per idea instead makes workers throw away their own primitives, and the Chaining
+phase has nothing to combine. Report the conflict; it adds no gate.
 
 ## The Two Iron Laws
 
@@ -125,7 +102,7 @@ submitting (Phase 8), or defensive code review with no attacker model (use `find
 ## The hunt loop — H1 → H6
 
 Six stages. Each names its hard gate and where it nests in the campaign. You MUST clear a
-stage's gate before the next. Use `sequential-thinking` throughout — one hypothesis at a time,
+stage's gate before the next. Work through one hypothesis at a time,
 written down, revised in the open.
 
 | # | Stage | Hard gate | Nests in |
@@ -187,11 +164,9 @@ written. No ledger, no hunt.
 ### H3 — Hypothesis & invention
 
 Known classes are the **FLOOR, not the ceiling.** They are cheap and they dedup fast — but
-**invention does not queue behind them.** On a post-remediation pin (the audit's own "post
-audit changes" commit, which is a common bounty target) the known-class pass is **barren by
-construction**: every class the vendor imagined has been fixed, so a lane that spends its
-hour there reaches invention with nothing left. Run the two **independently**; if the target
-is a remediated pin, run invention **first**.
+**invention does not queue behind them.** On well-audited code the known-class pass rarely finds anything, and a worker who spends the whole
+time there reaches invention with nothing left. Run the two **independently**; on well-audited code
+run invention **first**.
 
 **Known-class pass.** Apply the domain checklist set routed from `systematic-attacking`'s domain
 table, plus the current palette (SC: ERC-1271 revert-data confusion, precompile-shadow signature
@@ -216,7 +191,7 @@ map; each produces hypotheses, most of which die, which is the point.
 | **Primitive mutation** | Take a known technique and mutate exactly **one** axis: actor, channel, encoding layer, timing, unit, privilege direction (try it *downward*), or trust direction. Check whether the mutant is unrecorded. | most "new" classes, historically |
 | **Cross-domain transplant** | Take a technique proven in domain A and find the structural analog in domain B (web SSRF → agent tool-call; TOCTOU → oracle update window; HTTP request smuggling → RPC batch framing). | cross-domain pivots |
 | **Guard implantation** | Take a guard a *sibling* path enforces, copy it verbatim into the path that lacks it, and run the project's own test suite. If **zero tests break**, no behavior the team wrote down depends on that path being unguarded — the absence is *unmodelled*, not intended. | the "does it NEED the guard?" predicate |
-| **Cross-implementation acceptance differential** | When one protocol has two implementations (EVM/SVM, v1/v2, fork/upstream, client/server), feed both the *same* wire-format input and diff what each **accepts, rejects, and how it dedups**. Divergence is unspecified behavior. | multi-impl consensus/replay splits |
+| **Cross-implementation acceptance differential** | When one protocol has two implementations (v1/v2, fork/upstream, client/server, two languages), feed both the *same* wire-format input and diff what each **accepts, rejects, and how it dedups**. Divergence is unspecified behavior. | multi-impl consensus/replay splits |
 | **Fix-lineage variant hunt** | Mine the vendor's own security-fix commits (`git log --grep` for advisory ids / `[REPORTED]` / fix markers), infer the predicate each fix established, then hunt siblings, clones, alternate entry points, and branches where that predicate was never applied. | incomplete-fix / N-day variants |
 | **Deployed-artifact congruence** | Diff what is *deployed* against what is in source — bytecode, deployed config, init state, build flags, CI-generated code. Source review audits an artifact that may not be the one running. | source/deployment mismatch |
 | **Divergence mining** | Run two model families over the same surface, then mine where they **disagree**. A disagreement localizes an unstated assumption one side made and the other did not — and the disagreement set is small and pre-filtered. | assumption discovery |
@@ -294,9 +269,9 @@ of that, the output is a lead. Label it a lead and say so plainly.
 ### H6 — Hand back
 
 Terminal act: hand the evidence bundle (PoC, controls, confidence rationale, ledger, chain,
-limitations, negative results) to the campaign. `impact-validator` runs G1–G4, a different model
-family reproduces, `dedup-prior-art-check` is refreshed, `skeptic` attacks soundness, Chrono
-de-AIs and packages, and the **operator** clicks Submit.
+limitations, negative results) to the campaign. A separate `security` worker who did not write it runs
+G1–G4, a different model family reproduces, `dedup-prior-art-check` is refreshed, another worker
+attacks the soundness of the proof, Chrono packages the report, and the **operator** clicks Submit.
 
 **You do not do any of those here.** A hunter who scores their own finding has left the method.
 
@@ -310,13 +285,16 @@ runtime before use.
 | Target class | Floor for "arsenal run" |
 |---|---|
 | **Smart contract** | static analyzers + custom detectors · property/invariant fuzzing · symbolic/solver pass · **fork against real state** (not a fresh deploy) · manual read of every external-call and accounting path |
-| **Web / SaaS / API** | authenticated + unauthenticated crawl · SAST with target-specific rules · template/scanner sweep · request-mutation fuzzing on the live surface · source-map / client-bundle recovery · manual read of authz decision points |
+| **Web / SaaS / API** | authenticated + unauthenticated crawl · SAST with target-specific rules · template/scanner sweep · request-mutation fuzzing where the program allows it · source-map / client-bundle recovery · manual read of authz decision points |
 | **LLM / agentic** | tool/schema surface inventory · injection corpus across every untrusted channel · MCP/tool-description poisoning probes · sandbox-escape config surfaces · transcript analysis |
 | **Binary / firmware** | coverage-guided fuzzing with a real harness · symbolic exploration of reachable sinks · reachability from an attacker-controlled entry, manually confirmed |
 | **All** | prior-art/dedup **before** effort · the twelve invention operators · `variant-analysis` on every confirmed defect |
 
 Rules that make the floor real:
 
+- **Only what the program allows and the operator said yes to.** Scanning or fuzzing a system that
+  belongs to someone else needs the operator's yes for that program first. Record a forbidden tool as a
+  gap.
 - **A skipped tool voids the negative result.** If it does not run on the host, run it in a
   container. If it cannot run at all, surface `needs_tool` under `## NEEDS FROM CHRONO` and
   record the gap in the output — a documented gap is honest, a silent one is a false negative.
@@ -325,14 +303,13 @@ Rules that make the floor real:
   the same things, and duplicates do not pay.
 - **Repurpose freely.** Any API, CLI, plugin, or MCP is fair game even outside its intended use
   (a diff tool as a differential oracle, an indexer as a state-history source, a formatter as a
-  parser-differential probe) — inside scope and inside the operator gates.
+  parser-differential probe) — inside scope, inside the operator gates and within that service's terms.
 - **Never a substitute for reading.** The arsenal is the floor of the hunt, not the hunt.
 
 ## Evidence that survives review
 
-Learned the expensive way across four a bridge target audits. Every item below is a real result this
-pipeline got **wrong and confidently** — a passing engine, a clean census, or a reproduced exploit
-that dissolved on inspection. Apply these to your own output before anyone else has to.
+Each rule below guards against a result that looks right and is not. Apply them to your own output
+before anyone else has to.
 
 ### Every engine needs a deliberately-false twin
 
@@ -340,14 +317,14 @@ A passing property is indistinguishable from a vacuous one. For each engine you 
 **twin that must fail** — same harness, one assumption inverted. If the twin passes, your real
 result means nothing and you must say so.
 
-- `halmos` reporting `paths: 2` looks identical whether it proved something or explored nothing.
-- A custody lane ran **five** false twins; all five failed as required, which is the only reason
-  its 98,304-call negative was trustworthy.
+- A symbolic run with very few explored paths looks the same whether it proved something or explored
+  nothing.
+- Trust a large negative result only when every false twin run beside it failed as required.
 
 ### Fuzz campaigns need a non-vacuity gate
 
-**Report `successfulCalls`, not just the call count.** A lane reported **6.2M and 12.3M passing
-calls** with `successfulCalls == 0` — nothing was ever exercised. Two causes, both easy to hit:
+**Report how many calls succeeded, not just how many were made.** A campaign can pass although no
+call ever worked, and then nothing was exercised. Two common causes:
 
 - `vm.prank` rewrites `msg.sender` but **not the source of `msg.value`**, so every value-carrying
   branch reverts and the campaign silently does nothing.
@@ -359,9 +336,8 @@ calls** with `successfulCalls == 0` — nothing was ever exercised. Two causes, 
 ### The #1 false positive is a privileged prank
 
 Before promoting any PoC, run a **`msg.sender`-only swap control**: byte-identical calldata, only
-the caller changed, asserting the unprivileged caller **reverts**. A "Critical" that drained a
-victim's balance this campaign turned out to work only because the harness pranked `TSS_ROLE`.
-A control that varies the *payload* does not catch this.
+the caller changed. If the call works only for the privileged caller, the PoC shows an admin using
+admin rights. A control that varies the *payload* does not catch this.
 
 ### Symbolic counterexamples are hypotheses
 
@@ -377,7 +353,7 @@ A source reader enumerates the paths they thought of. For any completeness claim
 exits, all external entrypoints, all delegatecall sites — census the **compiled runtime bytecode**
 for the relevant opcodes (`CALL`, `DELEGATECALL`, `CALLCODE`, `CREATE`, `CREATE2`, `SELFDESTRUCT`)
 and attribute each site to a source line via the compiler's source map. It is exhaustive by
-construction and takes ~10 minutes.
+construction.
 
 **Mandatory step: stop at the CBOR metadata boundary.** Solidity appends a metadata trailer whose
 bytes decode as opcodes and will produce phantom `SELFDESTRUCT`/`CALL` hits. A census that skips
@@ -387,31 +363,24 @@ this **invents findings**.
 
 For any dangerous-looking parameter, answer three questions **before** building a PoC:
 
-1. Who actually calls this? (`grep` the call sites across all in-scope repos, and read the tests.)
+1. Who actually calls this? (`grep` the call sites, and read the tests.)
 2. Is the dangerous parameter attacker-controlled at **every** call site, or hardcoded / registry-sourced?
-3. **Which program owns the call site?**
-
-Twice this campaign a real, severe primitive was unreachable because its sole caller hardcoded the
-dangerous argument — and once the only thing preventing exploitation lived in a **sibling bounty
-program**, making a perfect exploit unpayable. Minutes of tracing, hours saved.
+3. **Is the call site itself in scope for this program?**
 
 ### A tool's issue count is not a signal
 
 "The tool runs" and "the tool found something" are different claims. **Filter generated code**
-(`*.pb.go`, `*.g.dart`, ABI bindings, macro expansions) before quoting any number: a reported
-"182 gosec issues" was **182 of 182** generated-protobuf `G115` noise, zero in hand-written code.
-Quote the surviving count, or quote nothing.
+(protobuf output, ABI bindings, macro expansions) before quoting any number: a long list can be
+noise from generated code from end to end. Quote the surviving count, or quote nothing.
 
 ### Dedup against sources that actually bind
 
-Before spending a lane on a lead, in cheapness order:
+Before spending a worker on a lead, cheapest first:
 
-1. **Our own prior submissions** for that exact program, from the platform's authenticated report
-   API — a campaign re-derived two findings we had already filed and had rejected.
-2. **The vendor's own threat model / docs**, grepped for the lead's **own words** — one lead was
-   named verbatim in `THREAT_MODELLING_DOC.md` and asserted by a vendor test, so it was excluded
-   before it was technically wrong.
-3. **Our prior campaign runs** on the same commit. **Zero submissions is not zero prior work.**
+1. **The operator's own earlier reports** for that program, with the program's answers.
+2. **The project's own threat model, docs and tests**, searched for the lead's **own words**. What the
+   project already names as known or accepted is excluded, however right the lead is technically.
+3. **Earlier hunts** on the same version. No submission does not mean no work was done.
 
 ## Red flags — STOP
 
@@ -428,7 +397,7 @@ Before spending a lane on a lead, in cheapness order:
 | "It reproduced once." | Anecdote. | Negative control + repeat from clean snapshot. |
 | "This must be novel — I've never seen it." | Novelty is a verdict, not a feeling. | `dedup-prior-art-check` on the technique shape. |
 | "It's a bit out of scope but it proves the point." | Law 1 violation, and legally the worst kind. | STOP. Scope questions go to Chrono/operator. |
-| "Deadline's close, ship what we have." | Time pressure is exactly when the 1-in-21 becomes 0-in-21. | Ship *leads labelled as leads*, or ship nothing. |
+| "Deadline's close, ship what we have." | Time pressure is when unproven claims slip through. | Ship *leads labelled as leads*, or ship nothing. |
 
 **All of these mean: STOP and return to the stage named in the third column.**
 

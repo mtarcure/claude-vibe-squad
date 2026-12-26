@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DoubleClick handler for the SPECIALIST SWARM dashboard pane.
+# DoubleClick handler for the worker dashboard pane.
 #
 # Maps the pane-relative click (mouse_y, mouse_x) to the spawn card under it via the
 # hit-map the dashboard writes each frame (bin/vs-board-dashboard.py -> VS_DASH_HITMAP)
@@ -31,7 +31,7 @@ while IFS=$'\t' read -r y0 y1 x0 x1 task log; do
       fi
       exit 0
     fi
-    # a specialist card — opening its CLI is a DOUBLE-click action
+    # a worker card — opening its CLI is a DOUBLE-click action
     [ "$MODE" = "history" ] && exit 0
     # Harden against command injection: only a sanitized short name is ever displayed,
     # and the log path must be a board-dispatch .log containing no shell metacharacters
@@ -52,11 +52,11 @@ while IFS=$'\t' read -r y0 y1 x0 x1 task log; do
         -T " ${short} · live CLI — Ctrl-C then Enter to close " \
         "env VAULT_ROOT='$VAULT_ROOT' bash '$VAULT_ROOT/bin/vs-watch-spawn.sh' '$log'"
     else
-      tmux display-message "specialist ${short} has no log yet"
+      tmux display-message "worker ${short} has no log yet"
     fi
     exit 0
   fi
 done < "$HITMAP"
 
-tmux display-message "no specialist card under that click"
+tmux display-message "no worker card under that click"
 exit 0

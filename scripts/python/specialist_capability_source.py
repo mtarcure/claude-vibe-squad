@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load and render the versioned specialist-by-lane capability source."""
+"""Load and render the versioned work type and lane capability source."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ SOURCE_RELATIVE = Path("model-lanes/specialist-lane-capabilities.v1.json")
 SOURCE_SCHEMA = "specialist-lane-capabilities/v1"
 SURFACE_SCHEMA = "capability-surface/v1"
 CAPABILITY_FIELDS = ("skills", "tools", "mcps")
+# The v1 schema retains the field name "specialist" for the work type.
+WORK_TYPES = ("light", "build", "media", "security")
 LANES = ("gpt-codex", "claude", "gemini", "grok")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # Availability states, with their semantics. The single most damaging legacy

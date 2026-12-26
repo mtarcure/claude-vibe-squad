@@ -48,9 +48,10 @@ fi
 cli_available() { command -v "$1" >/dev/null 2>&1; }
 
 # === MCP definitions ===
-# Format per MCP:  name|args|env_vars (space-separated KEY=VAR_NAME pairs to forward)
+# Format per MCP: name|args|env_vars (space-separated names to forward).
+# A trailing ? marks an optional name: forward when set, omit from doctor requirements.
 MCPS=(
-    "chrono-vault|${CHRONO_PLUGINS}/chrono-vault/mcp_server.py|CHRONO_VAULT_ROOT OBSIDIAN_REST_API_KEY OBSIDIAN_VAULT_ROOT"
+    "chrono-vault|${CHRONO_PLUGINS}/chrono-vault/mcp_server.py|CHRONO_VAULT_ROOT OBSIDIAN_REST_API_KEY OBSIDIAN_VAULT_ROOT?"
     # CHRONO_VAULT_ROOT is required even in the obsidian namespace: this is the
     # SAME mcp_server.py, and its startup guard plus vaultroot.resolve_vault_root()
     # both read CHRONO_VAULT_ROOT only -- they do NOT honour the OBSIDIAN_VAULT_ROOT
@@ -60,7 +61,7 @@ MCPS=(
     # the handshake, which every client reported only as "Connection closed".
     # Verified 2026-08-17 by spawning the server
     # under `env -i` with just the two names below.
-    "chrono-obsidian|${CHRONO_PLUGINS}/chrono-vault/mcp_server.py --namespace obsidian|CHRONO_VAULT_ROOT OBSIDIAN_REST_API_KEY OBSIDIAN_VAULT_ROOT"
+    "chrono-obsidian|${CHRONO_PLUGINS}/chrono-vault/mcp_server.py --namespace obsidian|CHRONO_VAULT_ROOT OBSIDIAN_REST_API_KEY OBSIDIAN_VAULT_ROOT?"
     # arxiv_search is credential-free.
     "chrono-research-arsenal|${CHRONO_PLUGINS}/chrono-research-arsenal/mcp_server.py|"
     "chrono-media-studio|${CHRONO_PLUGINS}/chrono-media-studio/mcp_server.py|OPENAI_API_KEY XAI_API_KEY"
@@ -70,6 +71,7 @@ MCPS=(
 build_env_flags_codex() {
     local out=""
     for v in $1; do
+        v="${v%\?}"
         local val="${!v:-}"
         if [[ -n "${val}" ]]; then
             out+=" --env ${v}=${val}"
@@ -166,6 +168,7 @@ register_agy() {
     local masked_env=""
     local v val
     for v in ${env_vars}; do
+        v="${v%\?}"
         val="${!v:-}"
         if [[ -n "${val}" ]]; then
             agy_args+=("--env" "${v}=${val}")

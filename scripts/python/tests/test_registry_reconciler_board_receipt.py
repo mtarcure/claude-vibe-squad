@@ -32,7 +32,7 @@ class BoardReceiptSettlementTests(unittest.TestCase):
         generation = int(extra.pop("delivery_generation", 1))
         entry: dict[str, object] = {
             "status": "in-flight",
-            "specialist": "exodia",
+            "specialist": "light",
             "to_model": "gpt-codex",
             "compatibility_namespace": "coding",
             "return_artifact": "_state/consults/result.md",
@@ -266,7 +266,7 @@ class BoardReceiptSettlementTests(unittest.TestCase):
                     {
                         task_id: {
                             "status": "in-flight",
-                            "specialist": "exodia",
+                            "specialist": "light",
                             "to_model": "gpt-codex",
                             "compatibility_namespace": "coding",
                             "return_artifact": "_state/consults/blocked.md",
@@ -351,7 +351,7 @@ class BoardReceiptSettlementTests(unittest.TestCase):
                     {
                         task_id: {
                             "status": "in-flight",
-                            "specialist": "exodia",
+                            "specialist": "light",
                             "to_model": "gpt-codex",
                             "compatibility_namespace": "coding",
                             "return_artifact": "_state/consults/advisory.md",
@@ -435,6 +435,26 @@ class BoardReceiptSettlementTests(unittest.TestCase):
                 entry["response_path"],
                 f"departments/coding/outbox/{task_id}-response.md",
             )
+
+    def test_a_finished_job_sent_with_spaces_between_paths_still_closes(self) -> None:
+        # The send refuses this today; jobs sent before that carry it and must still be read.
+        task_id = "TASK-2026-12-24-0722-spaced-area"
+        attempt_id = "d-" + "2" * 32
+        area = "a.ts b.ts c"
+        self.assertEqual(dcb.parse_scope(f"[report.md, {area}/]", field="write_scope"), ("report.md", area))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "_state"
+            state.mkdir()
+            registry_path = state / "active-tasks.json"
+            entry = self._v2_entry(task_id, attempt_id, write_scope=["_state/consults/result.md", area])
+            registry_path.write_text(json.dumps({task_id: entry}), encoding="utf-8")
+            self._write_v2_descriptor(state, task_id, attempt_id)
+            self._write_response(root / "departments/coding/outbox" / f"{task_id}-response.md",
+                                 task_id, attempt_id=attempt_id)
+            with self._patch_runtime(root, state, registry_path):
+                _changed, messages = reconciler.reconcile(task_id, dry_run=False)
+            self.assertEqual(json.loads(registry_path.read_text())[task_id]["status"], "complete", messages)
 
     def test_v2_exact_path_with_wrong_identity_stays_open(self) -> None:
         task_id = "TASK-2026-08-07-1002-wrong-identity"
@@ -1604,6 +1624,12 @@ class PreservedWorkSurfacingTests(unittest.TestCase):
         self.assertNotIn("terminal_receipt_evidence_ref", entry)
         self.assertEqual(entry["terminal_receipt_failure_class"], "launch")
 
+    def test_the_notice_about_a_dead_job_names_what_it_left_running(self) -> None:
+        reason = "the job's supervisor died and left no report; ended what still ran of it: 4711"
+        dead = {"failure_class": "process_died_without_receipt", "reason": reason}
+        self.assertTrue(reconciler.preserved_work_statement("TASK-X", {}, dead).startswith(reason + ". "))
+        self.assertNotIn(reason, reconciler.preserved_work_statement("TASK-X", {}, {**dead, "failure_class": "cli_timeout"}))
+
     def test_recovered_code_and_retained_outputs_are_reported_compositionally(self) -> None:
         # Measured 2026-08-28 on TASK-2026-08-28-2140-recov1, a deliberate
         # no-envelope run: the receipt carried work_recovery.status=integrated
@@ -1838,7 +1864,7 @@ class PreservedWorkSurfacingTests(unittest.TestCase):
             ), mock.patch.object(
                 reconciler,
                 "emit_event",
-                side_effect=lambda *args: emitted.append(args) or True,
+                side_effect=lambda *args, entry=None: emitted.append(args) or True,
             ):
                 reconciler.reconcile(task_id, dry_run=False)
                 first = json.loads(registry_path.read_text(encoding="utf-8"))[

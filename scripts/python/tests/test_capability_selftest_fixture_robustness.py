@@ -89,13 +89,11 @@ def mutated_root(base: Path, registry_text: str) -> Path:
     return root
 
 
+@unittest.skipUnless((REPO_ROOT / REGISTRY_RELPATH).is_file(), "mutates the private tool registry")
 class FixtureRobustnessTests(unittest.TestCase):
     def build(self, root: Path):
         validator = validate_capabilities.Validator(root)
-        golden_text = {
-            path: (root / path).read_text(encoding="utf-8")
-            for path in validate_capabilities.GOLDEN_CARDS
-        }
+        golden_text = validate_capabilities.golden_cards(validator)
         return validator, validate_capabilities.build_self_test_fixtures(validator, golden_text)
 
     def assert_suite_holds(self, validator, suite, label: str) -> None:

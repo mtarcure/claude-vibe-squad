@@ -10,19 +10,18 @@ id: TASK-YYYY-MM-DD-HHMM-<hash>
 run_id: none
 from: chrono
 to_model: gpt-codex | claude | gemini | grok
-specialist: <canonical-specialist>
-source_namespace: coding | security | content | sysmgmt | research | shared
+specialist: light | build | media | security
+source_namespace: shared
 compatibility_namespace: coding
 review_model: gpt-codex | claude | gemini | grok | none
 reviews: none | TASK-YYYY-MM-DD-HHMM-<suffix>
 mandatory_review: true | false
 review_triggers: []
-mode: bounty | project | modeless | <field absent → modeless>
+speed: quick | normal | thorough
+risk: [] | [money] | [live_system] | [money, live_system]
 memory_aperture: rich | focused | default | cold | pool_blind | none
 memory_focus: <exact canonical note target; required only with focused> | none
 target: <free text; the blindness floor reads dossier slugs out of it> | none
-capability: <card slug valid for the mode, e.g. web-app> | none
-capability_degradation_ack: <exact validator-derived needs_tool[:reason] | degraded-blueprint> | none
 phase: <phase or none>
 type: TASK
 priority: low | normal | high | urgent
@@ -44,13 +43,11 @@ parent_msg_id: none
 
 For `review_triggers` values and agreement with `mandatory_review`, see Mandatory Review Behavior below.
 
-This is the single mode contract. `project` and `bounty` are the two typed modes. `modeless` is the fail-closed
-third engagement state, with authority equal to the intersection of those typed modes. For a prepared packet,
-`bin/send-task.sh` translates true absence of the `mode` field into the affirmative `modeless` token; an empty
-or malformed field is not absence. The generating wrapper cannot express field absence: it requires an explicit
-`--mode project`, `--mode bounty`, or `--mode modeless` and writes that exact choice. The dispatcher retains a
-temporary compatibility bridge for older local packets carrying `content`, `maintenance`, `incident`,
-`research`, `triage`, `outreach`, or `none`; acceptance by that bridge does not make them a V4 engagement.
+Choose one work type in `specialist` and omit `mode`. The dispatcher writes the `modeless` transport value
+for the authenticated launch and verification contract. Empty or retired values are refused. A job also
+needs a lane and an explicit review declaration. A build job must state what it touches in `risk`.
+Use an empty list only when the work touches neither money nor a live system. Security work and work
+on money or live systems always need a second opinion from a different model family.
 
 Review provenance is a required explicit union on both dispatch paths. Set `reviews: none` for deliberate
 ordinary work, or set `reviews: <canonical TASK-ID>` when the packet is the separately dispatched review of
@@ -66,19 +63,18 @@ or retarget this controller-owned fact.
 The Markdown packet remains the live board wire format. The controller projects its identity, lane, declared
 scope, workspace, and memory aperture into authenticated launch authority; the worker cannot rewrite those
 authenticated fields. That is an integrity guarantee over the declaration, not an action-time filesystem
-boundary. `memory_aperture` is optional and defaults to `default` (`memory.default.v1`), which permits
-recall, get_note, browse and record across `candidate|verified` notes of any type, with no focus constraint.
-It defaulted fail-closed to `cold` until 2026-08-17; that default meant 2,665 of 2,669 measured dispatches ran
-with memory switched off, which made recursive learning structurally impossible. **Blindness is no longer
-protected by an omitted field.** A packet that must not read prior work states `cold`, `pool_blind`, or `none`
-explicitly.
+boundary. `memory_aperture` is optional and defaults to `none` (`memory.none.v1`) since 2026-12-23: the worker
+neither reads nor writes the memory vault, and Chrono pastes in what matters. A packet that wants the vault
+says `default` (`memory.default.v1`: recall, get_note, browse and record across `candidate|verified` notes of
+any type, with no focus constraint), `rich` or `focused`. An omitted field meant `default` from 2026-08-17 and
+`cold` before that. **Blindness is not protected by an omitted field.** A packet that must not read prior work
+states `cold`, `pool_blind`, or `none` explicitly.
 
 `rich` and `default` currently declare byte-identical policy in `shared/registries/memory-apertures.tsv`,
-differing only in `policy_id` and `aperture`. **`default` is the one that wins**: it is what an omitted field
-resolves to, what every dispatch gets, and what the rest of this document means by the open aperture. `rich`
-is retained as the name a packet author can write to say "open memory, deliberately" rather than by omission,
-and `test_dispatch_memory_default.py` fails if the two rows ever diverge without that being an explicit
-decision. Retiring `rich` outright is an operator call, not a cleanup: live packets declare it.
+differing only in `policy_id` and `aperture`. **`default` is the one that wins**: it is the name a packet
+writes to open memory, and what the rest of this document means by the open aperture. `rich` is retained
+because live packets declare it, and `test_dispatch_memory_default.py` fails if the two rows ever diverge
+without that being an explicit decision. Retiring `rich` outright is an operator call, not a cleanup.
 
 ### The blindness floor
 
@@ -100,21 +96,19 @@ authenticated envelope and the launch prompt rather than becoming another consum
 - the requested aperture still permits reads. `cold`, `pool_blind`, and `none` are left alone: `none`
   denies strictly more than `cold`, so rewriting it would *widen* the packet.
 
-Blind means no memory at all, not "no memory about this target" — recall is not target-scoped, and
-technique learned elsewhere still biases rediscovery here. **Blindness is a property of stage, not of
-mode**: later-stage roles on the same target legitimately need prior art (a `skeptic`,
-`impact-validator`, or `technical-writer` cannot do its job blind), so they are absent from the floored
-set by design and Chrono opens their aperture deliberately, with the reason recorded in the packet.
+Blind discovery excludes prior work even when it concerned a different target. The `security`
+brief declares the floor. Later independent assessment can be a separate `light` task whose
+brief specifies the evidence and whose aperture Chrono chooses explicitly.
 
 Two boundaries are deliberate rather than oversights. A packet that declares no `target` cannot be
 floored — the floor is target-scoped, and flooring every discovery dispatch everywhere would make
-`scout` permanently memory-blind on unrelated engagements. An unset `$CHRONO_VAULT_ROOT` likewise
+security work permanently memory-blind on unrelated engagements. An unset `$CHRONO_VAULT_ROOT` likewise
 leaves the aperture alone, and is not a bypass: the controller then projects no vault path to the
 worker at all, so recall has nothing to open.
 
-`target` is **read for dossier slugs, not matched as one**. It is a pre-existing free-text field —
-live packets carry `examplechain/example-gateway-contracts@0000aaaa…`, `shared/specialists/ (8 files)`,
-`contracts/svm-gateway @ 5a23518e…` — so the floor derives every slug the value could name (the value
+The free-text `target` field can contain a path, file count or revision. Examples include
+`examplechain/example-gateway-contracts@0000aaaa…`, `shared/specialists/ (4 files)` and
+`contracts/example-gateway @ 1111bbbb…`. The floor derives every slug the value could name (the value
 itself, the value normalized to one slug, and each slug-shaped run inside it) and fires if any of them
 has a `_blind/` dossier. Derivation is over-inclusive on purpose, and never refuses: a wrong floor
 costs one dispatch its memory, a missed floor costs the rediscovery, and a *refusal* — which is what
@@ -182,56 +176,18 @@ The provider CLI is not the approval boundary. Claude, Gemini, and Grok trusted 
 their provider consent prompts; Codex runs non-interactively with its workspace-write sandbox, and every worker
 child receives a closed stdin. No provider prompt substitutes for Hard Rule 6 or for the Git deletion gate.
 
-### Optional `capability:` field
+### Tool authority
 
-`capability:` is **optional**. When set, its value is a capability-card slug valid for the packet's `mode` —
-for example `mode: project` with `capability: web-app`. Combined with `mode` it resolves to
-`shared/capabilities/<mode>/<card>.md` (`project` + `web-app` → `shared/capabilities/project/web-app.md`); the
-slug is the final segment of the card's canonical `id: <mode>/<card>`, and passing the full `<mode>/<card>` id
-is equivalent. Omit it (or set `none`) when a packet does not run under a specific card. The card defines the
-S0–S7 workflow, `gates`, and `overlays` for that kind of work (see `shared/capabilities/_skeleton.md` +
-`shared/capabilities/_format.md`; each mode file carries a `## Capabilities` index of its cards). In the public
-export those cards are withheld; only documentation projections ship under `shared/capabilities/public/<mode>/`,
-which the dispatcher does not read, so on a public clone `capability:` resolves no card until you author cards
-under `shared/capabilities/<mode>/`.
-The public projection also omits the private `shared/registries/skill-tool-registry.tsv`; checks against that operational inventory require a maintainer checkout.
-
-**Selects the workflow, never the CLI lane.** `capability:` selects which validated protocol the work
-follows — the card's S0–S7 steps, gates, and overlays. It does **not** choose a model/CLI and does **not**
-override `to_model`. Routing stays per-specialist: `specialist` + `shared/routing.md` +
-`shared/specialist-runtime-map.tsv` decide the lane, exactly as without the field. A packet may set
-`capability:` on any `to_model` lane; the field changes the *protocol*, not the *router*.
-
-**Enforcement level (live).** When `capability:` is present and not `none`, `bin/send-task.sh` requires a strict
-slug (or exact `<mode>/<slug>` ID), resolves it only beneath `shared/capabilities/<mode>/`, and calls the canonical
-capability validator. A malformed, mode-mismatched, missing, or validator-failing card blocks dispatch. The
-dispatcher surfaces the validator-derived state. A `needs_tool` (including a typed reason) or
-`degraded-blueprint` snapshot is held unless the packet explicitly carries
-`capability_degradation_ack: <exact-derived-state>`; acknowledgement permits the bounded degraded task, it does
-not promote the card.
-
-For an allowed capability dispatch, the delivered packet and active-task registry receive an immutable snapshot:
-`capability_id`, `capability_card_path`, `capability_card_sha256`, `capability_derived_state`, and
-`capability_gates`. These keys are dispatcher-owned and source packets may not pre-populate them. The card's
-SHA-256 is computed over the same bytes validated at dispatch. Capability/tool claims in the author packet are
-validated **before** `shared/dispatch-toolkit.sh` appends registry-derived status guidance; injected cross-lane
-backticks are context, not author claims, and are not fed back through predispatch validation. Registry `no` /
-`needs-research` / `catalog-absent` / `needs_tool` states remain hard gates, while a `yes` tool's lane mismatch is
-surfaced as a warning rather than blocking a legitimate cross-lane reference.
-
-**Enforcement DESIGN direction (Tier-4 follow-on — NOT built now).** Remaining narrative gates may become hard
-stops through a broader machine-enforcement layer, all subscription-free and deferred to a dedicated hardening
-task: Claude **hooks** (a `PreToolUse` hook to
-enforce a packet's `write_scope` and block an unapproved `git push`; a `Stop`/`PostToolUse` hook to enforce the
-two-output Completion Contract so finished work can't settle without its outbox envelope), **`--json-schema` /
-`--output-format json`** for machine-checked gate records (impact G1–G4, the Rule-6 rights gate, reconciler
-envelopes), and **`--max-budget-usd`** to enforce the metered ceilings each card's `cost_note` already promises.
-None of these is active today — treat them as the intended hardening roadmap, not a current guarantee.
+A packet cannot grant extra tools through a capability card. Omit `capability` or use `none`.
+The work type and lane select a native adapter. The supervisor compares the projected tools
+with that adapter and the capability source. Inspection of a card alone confers no authority.
+The public distribution omits the private tool registry. Checks specific to that inventory
+report its absence while the work type, adapter, scope and review checks still run.
 
 ## Lifecycle
 
 1. Chrono writes a task body.
-2. `REVIEWS=none|TASK-... scripts/send-task.sh ... --mode <project|bounty|modeless>` requires explicit review intent plus an explicit operator-approved mode and adds frontmatter from the model map; it rejects either omission instead of inventing a packet fact.
+2. The wrapper `scripts/send-task.sh` requires `REVIEWS=none` or a task ID and builds the packet from the selected work type and lane.
 3. `bin/send-task.sh` requires the same `reviews: none|TASK-...` union on prepared packets, translates an absent prepared-packet `mode` field to `modeless`, validates safety, derives the verification contract, and writes to the canonical mailbox `departments/coding/inbox/` (see board-native transport below).
 4. `bin/send-task.sh` registers the task under the shared registry lock, advances `delivery_state` to `in-progress`, builds a signed launch context with `scripts/python/dispatch_context_builder.py build`, and detaches `bin/board-supervisor.sh detached-launch`.
 5. The supervisor provisions a private git worktree under `_state/board-worktrees/<attempt-id>/` and execs a **fresh, capability-scoped CLI** for the packet's lane; that CLI reads the packet and the named specialist markdown.
@@ -271,11 +227,11 @@ no-follow publisher before that environment is supported.
 
 ### Dispatcher-pinned verification contract v1
 
-For project, bounty, and modeless engagements, `bin/send-task.sh` owns `author_family`, `verification_contract`, and `verification_contract_sha256`; author packets may not pre-populate them. The author family comes only from the executing `to_model` lane. The dispatcher combines the validated capability snapshot and runtime-map gates, derives `verification-contract/v1`, serializes it as UTF-8 canonical JSON (`sort_keys`, compact separators, no NaN), and stores the lowercase SHA-256 beside the object.
+For all four work types, `bin/send-task.sh` owns `author_family`, `verification_contract`, and `verification_contract_sha256`; author packets may not pre-populate them. The author family comes only from the executing `to_model` lane. The dispatcher combines the validated work type and runtime-map gates, derives `verification-contract/v1`, serializes it as UTF-8 canonical JSON (`sort_keys`, compact separators, no NaN), and stores the lowercase SHA-256 beside the object.
 
 The exact object/hash pair is injected into every dispatched packet and persisted in the locked active registry. A `verification-run/v1` manifest must echo both. The checker trusts in this order: active registry identity under shared lock; registry object validation and recomputed hash; registry lane-to-author-family pin; all packet echoes; then the manifest echo and manifest/contract identities. A mismatch at any layer is `verification_contract_integrity` / `OPERATOR=3`. Same-task registration includes the contract hash in dispatch identity, so a changed contract cannot silently replace the original.
 
-The trace bundle must supply ordered S0–S7 evidence, current plan and canonical artifact-bundle hashes, required verification kinds, different-family plan/deliverable review records and their evidence-file frontmatter, memory recall/record receipts (usage receipts are optional telemetry), a complete action log, expected gate decisions, iteration invalidation records, and local delivery evidence. Reviews bind S2 to `plan.sha256` and S5 to `artifact_bundle_sha256`; changed subjects require fresh evidence. Project and Bounty are the only typed v1 work modes.
+The trace bundle must supply ordered S0–S7 evidence, current plan and canonical artifact-bundle hashes, required verification kinds, different-family plan/deliverable review records and their evidence-file frontmatter, memory recall/record receipts (usage receipts are optional telemetry), a complete action log, expected gate decisions, iteration invalidation records, and local delivery evidence. Reviews bind S2 to `plan.sha256` and S5 to `artifact_bundle_sha256`; changed subjects require fresh evidence.
 
 This is a trusted single-user filesystem contract, not cryptographic attestation. The checker validates reviewer-family, memory, and verification records for schema, file hash, identity, and current-subject binding, but cannot prove which external reviewer or MCP authored the bytes. Live acceptance therefore uses actual independent reviews and actual `chrono-vault` returns. The reconciler preserves and settles task state; it does not independently enforce a completed run's verification spine.
 
@@ -287,7 +243,7 @@ transport lifecycle `queued → claimed → in-progress → terminal`. **This st
 machine is live and unchanged**; only the mechanism that drives it moved from
 tmux keystrokes to the board supervisor.
 
-Explicit lifecycle closure may batch already-judged tasks: `--close-task TASK-A TASK-B ... --close-reason "<what was verified for every task>"` validates the full batch before one atomic registry update, never substitutes for per-task judgment, and never batch-approves reviews.
+Explicit lifecycle closure may batch already-judged tasks: `--close-task TASK-A TASK-B ... --close-reason "<what was verified for every task>"` validates the full batch before one atomic registry update, never substitutes for per-task judgment, and never approves a review. A review is released only by `--settle-review`: one APPROVE verdict file may release several held jobs (`--settle-review A B C --review-ref <file>`), but only jobs that file names in its `reviews` header, and each job still passes its own reviewer-family and review-model checks.
 
 Every new dispatch receives one immutable `delivery_attempt_id` and generation,
 minted when `bin/send-task.sh` registers the task under `_state/active-tasks.json.lock`.
@@ -362,7 +318,7 @@ Lifecycle step 6 has **two** required outputs, not one. On finishing a task the 
 2. the **outbox completion envelope** at the canonical mailbox `departments/coding/outbox/<id>-response.md` (see board-native transport above).
 
 That means two logical outputs and, for ordinary prepared packets, two distinct files. The convenience
-wrapper `scripts/send-task.sh ... --mode <project|bounty|modeless>` is a compatibility exception: it authors
+wrapper `scripts/send-task.sh ...` is a compatibility exception: it authors
 `return_artifact` equal to the outbox envelope path, so one physical envelope-shaped file serves both roles and no
 separate work artifact is delivered. `dispatch_context_builder.bridge_worktree_outputs` publishes one canonical
 envelope for the shared destination and records it as both logical outputs, with idempotent retry. Do not describe
@@ -497,7 +453,7 @@ The envelope `status` is set by what happened to the *deliverable*, and the repo
 worker that finished via a fallback keeps `complete`/`needs_review` and attaches the report; a worker for
 which the tool was essential and blocking sets `status: blocked` and attaches the report naming it. The
 distinction between "noticed a gap" and "the gap stopped me" is thus carried by the existing status, never by
-new vocabulary. `shared/dispatch-toolkit.sh` injects this rule into the universal Completion contract, so it
+new vocabulary. `shared/dispatch-toolkit.sh` puts this in rule 1 of "Rules for every worker", so it
 reaches every dispatch. It catches only tools a worker attempted; a declared tool never tried stays
 unverified, which a periodic sweep — not this mechanism — would have to close.
 
@@ -540,12 +496,13 @@ another model CLI has violated its contract, and cross-worker coordination is Ch
 
 When a task needs something beyond the worker's scope mid-flight — a live canary/probe that requires launching
 a CLI, another specialist's help, a wider write scope, a follow-up dispatch, or it is blocked on a dependency —
-the worker does the work it *can* do and follows `shared/dispatch-toolkit.sh` § Request nonblocking
-coordination without changing completion, the instruction injected into every dispatched brief.
-Use its **`## COORDINATION REQUESTED`** section for the exact follow-up Chrono should route, and select
-completion status by the response-status table above. The reconciler also recognizes the legacy
-`## NEEDS FROM CHRONO` heading. Chrono reads these requests on landed responses and orchestrates the
-follow-up (runs the canary outside the sandbox, dispatches the other specialist, or widens a later scope).
+the worker does the work it *can* do. The delivery contract in every launch prompt
+(`dispatch_context_builder.py::delivery_contract_note`) says how: finish and commit your own part, do not
+commit the other file, list it under **`## COORDINATION REQUESTED`**. Any other follow-up Chrono should route
+goes in the same section. Select completion status by the response-status table above. The reconciler also
+recognizes the legacy `## NEEDS FROM CHRONO` heading. Chrono reads these requests on landed responses and
+orchestrates the follow-up (runs the canary outside the sandbox, dispatches the other specialist, or widens a
+later scope).
 
 #### Two-blocker stop (operator-ratified)
 
@@ -701,8 +658,8 @@ finding-bearing response that lands:
 
 ## Memory Apply Citations
 
-**This section is the home of the apply-feedback rule.** `chrono/CLAUDE.md` and
-`plugins/chrono-vault/README.md` point here rather than restating it.
+**This section is the home of the apply-feedback rule.** `plugins/chrono-vault/README.md`
+points here rather than restating it.
 
 When recalled memory materially informs a task, cite each consumed note by its stable `mem-…` ID in the response (for example, `Memory applied: mem-a1b2c3d4e5f6`) and retain the associated `recall_id`.
 
@@ -729,13 +686,6 @@ restate it. Immutable historical records — append-only workboard events under 
 may quote the rule as evidence of when it was adopted; those are dated events, never a second
 authority, and this section wins on any difference.
 
-`shared/modes/bounty.md` records the mode-local ancestor: accumulated checks obstructed progress toward
-submission, motivating a written test for whether a check helps the work advance. That rule
-stays distinct and mode-local — it asks whether a check moves a finding toward submission, not
-whether a lifecycle boundary owns a condition. It was applied only to bounty mode while the
-dispatch/settlement layer repeated the same accumulation, until the 2026-08-31 settlement outage
-blocked five consecutive finished tasks on host and PATH state no worker could influence.
-
 > A check may block a boundary only when the current attempt can have caused the condition, the
 > condition threatens the exact state crossing that boundary, and the blocked owner can clear it
 > there. Otherwise it must queue, warn, or run at the boundary that owns it.
@@ -761,7 +711,7 @@ prevent the harm. If it cannot, it starts as telemetry, not denial.
 
 **This section is the one home for the review-trigger gate and its cardinality** (root `CLAUDE.md` rule 10). The
 four change-level triggers and the single distinct-family review are defined here; `shared/routing.md`,
-`shared/modes/*.md`, `chrono/CLAUDE.md`, `shared/capabilities/_skeleton.md`, and the `cross-family-review-routing`
+`shared/capabilities/_skeleton.md` and the `cross-family-review-routing`
 skill cite this section rather than restating the list. The enforced set is pinned in code — the accepted-trigger
 constant at `scripts/python/registry_reconciler.py` and the dispatch validation in `bin/send-task.sh`. `safety_level`
 and content/severity categories never manufacture a change-level review, so a home that lists a different trigger
@@ -847,7 +797,7 @@ For a pending task, automatic behavior is deliberately limited to **flag, hold, 
   an explicit controller `--force`. Target/lane/family validators—including author-family anti-affinity—run
   before this outcome lookup, so an artifact `APPROVE` cannot make a same-family review admissible.
 
-To prevent infinite review-of-review regress, a task may skip a second review only after its mandatory-review binding has already passed distinct-family anti-affinity and `write_scope` is the explicit empty list with specialist `code-reviewer`, `security-analyst`, or `skeptic`. Reviewer-role tasks with an equal/missing review lane or malformed/non-empty scope remain gated. Existing lock-serialized registration is unchanged. The `work-done-no-envelope` backstop remains available only when no response candidate exists; a candidate still inside its quiescence window suppresses the backstop, and a candidate arriving after provisional settlement reopens the task until its status can be classified.
+A terminal review needs the typed review evidence described in `scripts/python/verification_contract.py`. The work type alone never exempts a task from review. The `work-done-no-envelope` backstop remains available only when no response candidate exists; a candidate still inside its quiescence window suppresses the backstop, and a candidate arriving after provisional settlement reopens the task until its status can be classified.
 
 Reviewer dispatch is deliberately controller-authored: the reconciler only blocks settlement and surfaces `REVIEW-REQUIRED`; Chrono manually writes the ordinary board review packet with `REVIEWS=<held TASK-ID>`. Every non-review dispatch uses `REVIEWS=none`; omission is never interpreted as ordinary work.
 

@@ -13,7 +13,7 @@ reads did not get the same treatment:
   * field 4 (safety_level) empty -> a malformed quality-floor row reached later
     routing even though review is now packet-triggered rather than role-derived.
 
-All 69 real rows carry 29 fields today (`awk -F'\t' 'NR>1{print NF}' | sort -u`
+All four work-type rows carry 29 fields today (`awk -F'\t' 'NR>1{print NF}' | sort -u`
 prints only 29), so this is latent -- it fires the moment a row is truncated or
 hand-edited short, which a public release invites.
 
@@ -45,7 +45,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SEND_TASK_SOURCE = REPO_ROOT / "bin" / "send-task.sh"
 REPO_ROOT_SH = REPO_ROOT / "shared" / "repo-root.sh"
 
-# Base a fixture row on a real 29-field row (`triage`) so every column an
+# Base a fixture row on a 29-field work type so every column an
 # earlier guard reads (field 7 primary_lane, field 2 source_namespace) is
 # realistic; only the columns this suite is about are perturbed.
 REAL_ROW_TAIL = (
@@ -75,9 +75,9 @@ def control_valid_row(specialist: str) -> str:
 
 
 class DispatchGateFailClosedTests(unittest.TestCase):
-    OPERATOR_SPECIALIST = "dispatch-gate-fixture-operator"
-    SAFETY_SPECIALIST = "dispatch-gate-fixture-safety"
-    CONTROL_SPECIALIST = "dispatch-gate-fixture-control"
+    OPERATOR_SPECIALIST = "media"
+    SAFETY_SPECIALIST = "build"
+    CONTROL_SPECIALIST = "light"
 
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="dispatch-gate-fixture-"))
@@ -136,11 +136,11 @@ class DispatchGateFailClosedTests(unittest.TestCase):
             f"specialist: {specialist}\n"
             "source_namespace: shared\n"
             "compatibility_namespace: coding\n"
-            "mode: project\n"
+            "risk: []\n"
             "result_type: normal\n"
             "write_scope: []\n"
             "parallel_safe: false\n"
-            "direct_lane_work_allowed: true\n"
+            "direct_lane_work_allowed: false\n"
             "mandatory_review: false\n"
             "review_model: none\n"
             "reviews: none\n"
@@ -191,6 +191,7 @@ class DispatchGateFailClosedTests(unittest.TestCase):
         is not what this test asserts on.)"""
         completed = self.dispatch(self.CONTROL_SPECIALIST)
         output = self.output(completed)
+        self.assertIn("missing Claude adapter", output, msg=output)
         self.assertNotIn("has no operator_gate", output, msg=output)
         self.assertNotIn("has no safety_level", output, msg=output)
 

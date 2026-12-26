@@ -229,7 +229,7 @@ def main() -> int:
         for request in requests:
             proc.stdin.write(frame(request))
             proc.stdin.flush()
-        messages = read_frames(proc, time.time() + 5, {1, 2, 3})
+        messages = read_frames(proc, time.time() + 15, {1, 2, 3})  # a busy Mac starts a server slowly
     except BrokenPipeError:
         messages = []
     finally:

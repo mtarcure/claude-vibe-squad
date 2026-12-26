@@ -26,6 +26,7 @@ from typing import Any, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from specialist_capability_source import (
+    LANES,
     CapabilitySourceError,
     SOURCE_RELATIVE,
     accepted_source_sha256s,
@@ -46,7 +47,6 @@ from gen_runtime_tool_summary import (
 )
 
 
-LANES = ("gpt-codex", "claude", "gemini", "grok")
 ROUTE_FIELDS = (
     "primary_lane",
     "backup_lane",
@@ -89,20 +89,15 @@ class CapabilityHomeError(RuntimeError):
 
 
 def registry_published(root: Path) -> bool:
-    """True when the shared skill-tool registry exists in this tree.
+    """Only a deliberately withheld registry permits reduced validation."""
+    if (root / REGISTRY_RELATIVE).is_file():
+        return True
+    from validate_capabilities import registry_publication_state
 
-    The export policy (tools/export/policy/path-policy.json) deliberately
-    withholds the registry from the public tree: the public repo ships the
-    mechanism, not our measurements. Its absence there is the policy working,
-    not a defect, so checks that resolve against the registry degrade to a
-    warning and are skipped -- mirroring the registry-not-published handling
-    in validate_specialists.py, the first stage of this validator chain.
-    Absent on the private tree it would still be a real problem, but the
-    private tree has it, and validate_capabilities.py plus the pre-commit
-    gate still hard-require it there; this branch only fires on a published
-    candidate.
-    """
-    return (root / REGISTRY_RELATIVE).is_file()
+    state = registry_publication_state(root)
+    if state != "not-published":
+        raise CapabilityHomeError(f"{REGISTRY_RELATIVE}: registry {state}")
+    return False
 
 
 def diagnostic(
@@ -139,11 +134,12 @@ def load_policy(root: Path, policy_path: Path | None = None) -> dict[str, Any]:
         raise CapabilityHomeError(
             "capability policy baseline_ref must be an exact git SHA"
         )
-    pointer = policy.get("generic_pointer_line")
-    if not isinstance(pointer, str) or not pointer:
-        raise CapabilityHomeError(
-            "capability policy requires one exact generic_pointer_line"
-        )
+    # An older tree has no line of its own for the work types; an undo must still pass.
+    policy.setdefault("work_type_pointer_line", policy.get("generic_pointer_line"))
+    for key in ("generic_pointer_line", "work_type_pointer_line"):
+        pointer = policy.get(key)
+        if not isinstance(pointer, str) or not pointer:
+            raise CapabilityHomeError(f"capability policy requires one exact {key}")
     for field in CAPABILITY_FIELDS:
         values = policy.get("identifier_seeds", {}).get(field)
         if not isinstance(values, list) or not all(
@@ -507,9 +503,13 @@ def load_adapters(
     issues: list[dict[str, Any]] = []
     for lane, path in _adapter_globs(root):
         specialist = path.stem.replace("_", "-") if lane == "gpt-codex" else path.stem
-        if specialist not in rows:
-            continue
         rel = path.relative_to(root).as_posix()
+        if specialist not in rows:
+            issues.append(diagnostic(
+                "adapter-route", rel, f"{specialist}:{lane}",
+                "adapter has no work type in the runtime map", kind="schema",
+            ))
+            continue
         try:
             text = path.read_text(encoding="utf-8")
             if lane == "gpt-codex":
@@ -774,7 +774,6 @@ def base_boundary_diagnostics(
     baseline: dict[str, dict[str, set[str]]],
 ) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
-    pointer = policy["generic_pointer_line"]
     exempt = set(policy["frontmatter_exempt_keys"])
     global_ids = {kind: set() for kind in CAPABILITY_FIELDS}
     for kind in CAPABILITY_FIELDS:
@@ -800,6 +799,10 @@ def base_boundary_diagnostics(
                 )
             )
             continue
+        # A work type names what fits its kind of work, on every lane; test_work_types.py checks
+        # those names. Its one fixed line is the paragraph on what stays off limits.
+        work_type = "work-type" in (item.strip() for item in row.get("tags", "")[1:-1].split(","))
+        pointer = policy["work_type_pointer_line" if work_type else "generic_pointer_line"]
         frontmatter, body = _frontmatter_scan_lines(text, exempt)
         pointer_lines = [line_no for line_no, line in body if line == pointer]
         if len(pointer_lines) != 1:
@@ -812,7 +815,7 @@ def base_boundary_diagnostics(
                     kind="schema",
                 )
             )
-        scan_lines = frontmatter + [item for item in body if item[1] != pointer]
+        scan_lines = frontmatter + ([] if work_type else [item for item in body if item[1] != pointer])
         identifiers = {
             kind: global_ids[kind] | set(baseline[specialist][kind])
             for kind in CAPABILITY_FIELDS
@@ -987,11 +990,8 @@ def adapter_source_sync_diagnostics(
     _entries, payload = load_source(root)
     accepted_hashes = accepted_source_sha256s(root, payload)
     issues: list[dict[str, Any]] = []
-    for key, entry in sorted(source_entries.items()):
-        if not any(entry[field] for field in CAPABILITY_FIELDS) and not entry.get(
-            "primary_requirements"
-        ):
-            continue
+    # Even an empty capability surface needs the matching adapter and digest.
+    for key in sorted(source_entries):
         adapter = adapters.get(key)
         specialist, lane = key
         if adapter is None:
@@ -1000,7 +1000,7 @@ def adapter_source_sync_diagnostics(
                     "adapter-source-sync",
                     SOURCE_RELATIVE.as_posix(),
                     f"{specialist}:{lane}",
-                    "capability-bearing source entry has no physical adapter",
+                    "source entry has no physical adapter",
                     kind="schema",
                 )
             )
@@ -1695,6 +1695,10 @@ def render_index(
         surface_hashes: set[str] = set()
         for (specialist, lane), entry in sorted(source_entries.items()):
             adapter = adapters.get((specialist, lane), {})
+            if specialist not in runtime:
+                raise CapabilityHomeError(
+                    f"{SOURCE_RELATIVE}: {specialist}:{lane} has no runtime-map entry"
+                )
             primary_lane = normalize_lane(runtime[specialist]["primary_lane"])
             projected = projection_arrays(source_entries, specialist, lane)
             surface_hash = role_surface_sha256(entry)
@@ -1708,6 +1712,10 @@ def render_index(
             if lane == primary_lane:
                 for level in ("required_tools", "preferred_tools"):
                     for identifier in runtime_summary[specialist][level]:
+                        if identifier not in assigned_servers:
+                            raise CapabilityHomeError(
+                                f"{specialist}:{lane}: {identifier} has no usable primary assignment"
+                            )
                         primary_plan.append(
                             {
                                 "capability_id": assigned_servers[identifier],
@@ -1823,33 +1831,29 @@ def validate_repository(
     lane_inventory = load_lane_inventory(root)
     source_entries, _source_payload = load_source(root)
     enabled = only or {"boundary", "parity", "existence", "source", "required", "index"}
-    # The baseline is git history, not a file in this tree, and only two checks
-    # consume it. Reading it unconditionally made an unreachable baseline fail
-    # runs that never needed it -- `--only index --write-index` among them.
-    # This narrows the refusal to the checks it is actually about; it is not an
-    # escape hatch, because a default run enables both of them.
-    baseline: dict[str, dict[str, set[str]]] = {}
-    if enabled & {"boundary", "parity"}:
-        baseline = load_baseline(root, rows, policy)
-    # Warnings are non-fatal by contract: they name a check the tree cannot run,
-    # never a defect in what it can. Keeping them out of `issues` keeps every
-    # exit-code consumer (pre-commit, bin/test, CI) honest about real failures.
-    warnings: list[dict[str, Any]] = []
     registry_available = registry_published(root)
+    warnings: list[dict[str, Any]] = []
+    baseline: dict[str, dict[str, set[str]]] = {}
     if not registry_available:
+        # A public checkout has a separate history. The brief boundary (including
+        # its hands-off paragraph) is independently checkable from shipped policy.
+        enabled = enabled - {"parity"}
+        baseline = {name: {kind: set() for kind in CAPABILITY_FIELDS} for name in rows}
         warnings.append(
             {
                 **diagnostic(
                     "registry-degradation",
                     REGISTRY_RELATIVE.as_posix(),
                     "registry-not-published",
-                    "shared skill-tool registry is withheld from this tree by "
-                    "export policy; registry-backed checks are skipped",
+                    "Private tool registry and migration history are withheld. "
+                    "Checking the published briefs, assignments and adapters.",
                     kind="schema",
                 ),
                 "severity": "warning",
             }
         )
+    elif enabled & {"boundary", "parity"}:
+        baseline = load_baseline(root, rows, policy)
     expected_index = render_index(
         root,
         adapters,
@@ -1985,7 +1989,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--policy")
     parser.add_argument(
         "--only",
-        help="comma-separated subset: boundary,parity,existence,index",
+        help="comma-separated subset: boundary,parity,existence,source,required,index",
     )
     parser.add_argument("--write-index", action="store_true")
     parser.add_argument(

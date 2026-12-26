@@ -71,11 +71,11 @@ ATTEMPT_RE = re.compile(r"^d-[0-9a-f]{32}$")
 #
 # Raised from 32768 on 2026-08-16 after measurement, not to quiet a test.
 # The assembled prompt embeds ABSOLUTE paths, so the same logical packet has a
-# different size in different checkouts. A minimal, entirely legitimate bounty
+# different size in different checkouts. A minimal, entirely legitimate
 # packet measured 32,688-32,730 bytes on CI's 69-character checkout path
 # and ~29 bytes-per-embedded-path less on the maintainer's 41-character one.
 # That put a valid dispatch 38 bytes under the old ceiling locally and OVER it
-# in CI -- so whether a real bounty dispatch was permitted depended on where the
+# in CI -- so whether a real dispatch was permitted depended on where the
 # repository happened to live, and private CI had been red for weeks because of
 # it. A ceiling a minimal valid packet cannot clear is not bounding a risk.
 #
@@ -122,6 +122,8 @@ MODEL_TO_LANE = {
     "grok": "grok",
 }
 LANE_TO_MODEL = {value: key for key, value in MODEL_TO_LANE.items()}
+WORK_TYPES = scs.WORK_TYPES
+WORK_TYPE_HINT = f"Use specialist: {', '.join(WORK_TYPES[:-1])} or {WORK_TYPES[-1]} and omit mode."
 WORKLOAD_CLASS_BY_CAPABILITY = {
     "implementation": "repo-build-test",
     "media_production": "browser-media",
@@ -140,7 +142,7 @@ LANE_NETWORK_SCOPE = {
     # The routing identifier remains gemini, while Antigravity's agy CLI uses
     # the operator's OAuth session with provider API keys removed.
     "gemini": "google-oauth",
-    "grok": "xai-api-key",
+    "grok": "xai-subscription",
 }
 _TRUSTED_LANE_BASE_ARGS = {
     "codex": (
@@ -165,7 +167,8 @@ _TRUSTED_LANE_BASE_ARGS = {
     "grok": (
         "--permission-mode",
         "bypassPermissions",
-        "--no-subagents",
+        # Grok's own notes between sessions are a second memory no squad rule governs.
+        "--no-memory",
         "--disable-web-search",
     ),
 }
@@ -173,24 +176,13 @@ AGY_EXTERNAL_MCP_MAX_CALLS_FIELD = "external_mcp_max_calls"
 AGY_EXTERNAL_MCP_MAX_CALLS_MAX = 10_000
 
 
-def timeout_budget_for_mode(mode: str) -> int:
-    """Return the bounded backstop; non-bounty modes use ``"timeout_seconds": 5400``.
+def timeout_budget_for_mode(mode: str, specialist: str = "") -> int:
+    """Keep the contract ABI, but only security work gets the longer backstop.
 
-    Raised from 2700 to 5400 (bounty 3600 to 7200) on 2026-09-27, operator-approved
-    ("cancel it and extend"): a testnet deploy, the launch grid and a QA review all
-    reached the 2700s wall mid-work, and the deploy had to be cancelled before its
-    host step to avoid a mid-switch kill.
-
-    Raised from 1800 to 2700 for non-bounty modes on 2026-08-10, operator-approved,
-    from measured distribution rather than from the wall deaths. Across 52 dispatches
-    over two days: median successful run 12m, but 11 of 45 successes landed in the
-    20-30m band -- crowding the ceiling, so any retry or slow tool call truncated
-    legitimate work. The four tasks that DIED at 1800s were over-scoped packets, and
-    a larger wall would not have saved them; only right-sizing does that.
-    Bounty stays at 3600.
+    bin/board-supervisor.sh independently enforces the same ceilings.
     """
 
-    return 7200 if mode == "bounty" else 5400
+    return 7200 if specialist == "security" else 5400
 
 
 def agy_external_mcp_max_calls(fields: Mapping[str, str]) -> int:
@@ -220,7 +212,7 @@ class DispatchContextError(ValueError):
 
 
 class ModeExitVerificationError(DispatchContextError):
-    """A declared mode-close manifest did not earn envelope publication."""
+    """A declared run manifest did not earn envelope publication."""
 
 
 @dataclass(frozen=True)
@@ -533,7 +525,14 @@ def validate_verification_contract(fields: Mapping[str, str]) -> dict[str, Any]:
     return contract
 
 
+def _require_work_type(specialist: str) -> None:
+    if specialist not in WORK_TYPES:
+        raise DispatchContextError(f"unknown specialist {specialist!r}. {WORK_TYPE_HINT}")
+
+
 def _runtime_row(repo_root: Path, specialist: str) -> dict[str, str]:
+    # Host admission and the supervisor also resolve routes independently of packet validation.
+    _require_work_type(specialist)
     runtime_map = repo_root / "shared" / "specialist-runtime-map.tsv"
     try:
         with runtime_map.open(encoding="utf-8", newline="") as handle:
@@ -554,26 +553,9 @@ def _runtime_row(repo_root: Path, specialist: str) -> dict[str, str]:
 def dispatcher_workload_class(repo_root: Path, specialist: str) -> str:
     """Classify only from the canonical runtime map; unknowns fail closed.
 
-    Workload class is a RESOURCE model -- how much memory and how many processes
-    an attempt is expected to need. It is deliberately not derived from safety
-    tags. `live_target` used to short-circuit to the `security-untrusted` policy
-    here, and that conflated two unrelated axes with a concrete cost: that policy
-    ships `calibrated=False`, an uncalibrated policy fails host-admission clause 4
-    unconditionally, and on 2026-08-08 the runtime map began tagging 15 of 73
-    specialists `live_target`. Every offensive role -- exploit-developer,
-    experimental-attacker, red-team-operator, scout, impact-validator -- became
-    categorically undispatchable, reported as "projected resident use exceeds
-    budget" on a host with 75% memory free.
-
-    The 15 were never one resource shape either: some are `implementation`
-    (repo-build-test) and some `judgment`/`security_reasoning` (cpu-light).
-
-    Nothing is weakened by removing it, because the tag enforced nothing else --
-    measured 2026-08-09, this line was `live_target`'s ONLY consumer in the entire
-    codebase. Risk for these roles is carried where it belongs and still is:
-    `safety_level: high`, `heightened_risk: true`,
-    `requires_approval: [Write, Bash, WebFetch]`, and `operator_gate` entries such
-    as red-team-operator's `[offensive_execution, production_mutation]`.
+    Workload controls memory and process limits. Derive it from the capability
+    class, independently of the safety level, operator gates and review rules.
+    Safety tags are still validated at this boundary.
     """
 
     row = _runtime_row(Path(repo_root), specialist)
@@ -611,8 +593,342 @@ def packet_route_tier(fields: Mapping[str, Any]) -> str | None:
     return tier
 
 
+def packet_route_profile(fields: Mapping[str, Any]) -> str | None:
+    if "route_profile" not in fields:
+        return None
+    raw = fields["route_profile"]
+    if (
+        not isinstance(raw, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_.-]*", profile := _unquote(raw))
+        or profile == "none"
+    ):
+        raise DispatchContextError("route_profile must be a profile registry id")
+    return profile
+
+
+SPEEDS = ("quick", "normal", "thorough")
+# Efforts a speed can move between. `ultra` is a delegation mode, not a level,
+# and `default` names no level, so neither ever ranks.
+EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+# Asked for by its own name, MODEL=ultra: there Codex starts sub-agents by itself.
+ULTRA = "ultra"
+SPEED_EFFORT = {"quick": "medium", "normal": "high"}  # thorough = highest row the model has
+RISKS = ("money", "live_system")
+
+
+def packet_speed(fields: Mapping[str, Any]) -> str | None:
+    """Read the opt-in `speed` field (v3 spec section 7); only omission means unchanged."""
+
+    if "speed" not in fields:
+        return None
+    raw = fields["speed"]
+    if not isinstance(raw, str) or (speed := _unquote(raw)) not in SPEEDS:
+        raise DispatchContextError(f"speed must be one of {', '.join(SPEEDS)}")
+    return speed
+
+
+def packet_model_name(fields: Mapping[str, Any]) -> str | None:
+    """Read the opt-in `model_name` field: a model in plain words, such as `opus`."""
+
+    if "model_name" not in fields:
+        return None
+    name = _unquote(str(fields["model_name"])).lower()
+    if not re.fullmatch(r"[a-z]+", name):
+        raise DispatchContextError("model_name must be one plain name without a number, such as opus")
+    return name
+
+
+def packet_risk(fields: Mapping[str, Any]) -> tuple[str, ...]:
+    """Read the closed `risk` list Chrono sets per task: money and/or live_system."""
+
+    if "risk" not in fields:
+        return ()
+    raw = str(fields["risk"]).strip()
+    if not (raw.startswith("[") and raw.endswith("]")):
+        raise DispatchContextError("risk must be a list in square brackets, such as RISK='[money]'")
+    items = tuple(part.strip() for part in raw[1:-1].split(",") if part.strip())
+    if any(item not in RISKS for item in items) or len(set(items)) != len(items):
+        raise DispatchContextError(f"risk may hold only {', '.join(RISKS)}, once each")
+    return items
+
+
+def _profile_rows(repo_root: Path) -> list[dict[str, str]]:
+    path = Path(repo_root) / "shared" / "registries" / "profiles.tsv"
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            return list(csv.DictReader(handle, delimiter="\t"))
+    except OSError as exc:
+        raise DispatchContextError(f"profile registry is unavailable: {exc}") from exc
+
+
+def _model_family(lane: str, model_id: str) -> str:
+    """The model without its effort. Gemini carries the thinking level inside the id."""
+
+    return re.sub(r"-(low|medium|high|xhigh)$", "", model_id) if lane == "gemini" else model_id
+
+
+def _model_name(profile_id: str) -> str:
+    """The plain name: `opus` for claude.opus56.high, and `grok` for grok.4.7.default."""
+
+    lane, middle, *_rest = profile_id.split(".")
+    return re.sub(r"\d+$", "", middle) or lane
+
+
+def _speed_choice(
+    repo_root: Path, lane: str, profile_id: str, speed: str
+) -> tuple[str, str | None]:
+    """The same model's row at the effort the speed names, and a line when it is not exact.
+
+    quick = medium, normal = high, thorough = the highest ranked effort the table
+    holds for that model. With no row at that effort the nearest higher one is
+    used, else the nearest lower: a missing row is never a reason to refuse a job.
+    A model whose rows carry no ranked effort (Grok today) keeps its profile.
+    """
+
+    base = _profile_row(Path(repo_root), lane=lane, profile_id=profile_id)
+    model = _model_family(lane, base["model_id"])
+    family = {
+        row["effort"]: row["profile_id"]
+        for row in _profile_rows(repo_root)
+        if row["lane"] == lane
+        and _model_family(lane, row["model_id"]) == model
+        and row["effort"] in EFFORT_ORDER
+        and row["usage"] != "native-fallback-only"
+    }
+    label = f"speed {speed}: {lane}.{_model_name(profile_id)}"
+    if not family:
+        return profile_id, f"{label} has no effort levels; using its one setting"
+    efforts = sorted(family, key=EFFORT_ORDER.index)
+    wanted = SPEED_EFFORT.get(speed, efforts[-1])
+    if wanted in family:
+        return family[wanted], None
+    higher = [item for item in efforts if EFFORT_ORDER.index(item) > EFFORT_ORDER.index(wanted)]
+    effort = higher[0] if higher else efforts[-1]
+    return family[effort], f"{label} has only {', '.join(efforts)}; using {effort}"
+
+
+def _profile_for_speed(repo_root: Path, lane: str, profile_id: str, speed: str) -> str:
+    return _speed_choice(repo_root, lane, profile_id, speed)[0]
+
+
+def _newest_named_profile(repo_root: Path, lane: str, name: str) -> str:
+    named: dict[str, list[dict[str, str]]] = {}
+    for row in _profile_rows(repo_root):
+        if row["lane"] == lane and row["usage"] != "native-fallback-only":
+            plain = ULTRA if row["effort"] == ULTRA else _model_name(row["profile_id"])
+            named.setdefault(plain, []).append(row)
+    if name not in named:
+        raise DispatchContextError(
+            f"{name} is not on the {lane} lane; {lane} has: {', '.join(sorted(named))}"
+        )
+    # The model id holds the version in full (claude-opus-5-6); a profile id runs it together.
+    newest = max(named[name], key=lambda row: [int(n) for n in re.findall(r"\d+", row["model_id"])])
+    return newest["profile_id"]
+
+
+def resolve_model(
+    lane: str, name: str, speed: str | None, repo_root: Path | None = None
+) -> str:
+    """The newest profile of a plainly named model at the speed's effort (none = normal)."""
+
+    root = Path(repo_root) if repo_root is not None else resolve_vault_root()
+    named = _newest_named_profile(root, lane, name)
+    # No speed moves ultra: it would silently become an ordinary effort.
+    return named if name == ULTRA else _profile_for_speed(root, lane, named, speed or "normal")
+
+
+def resolve_dispatch_fields(fields: Mapping[str, str]) -> dict[str, str]:
+    """Reject retired packets before looking up a route or granting any authority."""
+
+    _require_work_type(_unquote(fields.get("specialist", "")))
+    mode = _unquote(resolve_packet_mode(fields))
+    if mode != MODELESS_MODE:
+        reason = f"unsupported mode {mode!r}" if mode else "missing required frontmatter field(s): mode"
+        raise DispatchContextError(f"{reason}. {WORK_TYPE_HINT}")
+    if _unquote(fields.get("capability", "none")) != "none" or any(
+        key in fields for key in (
+            "capability_id", "capability_card_path", "capability_card_sha256",
+            "capability_derived_state", "capability_gates", "capability_snapshot", "capability_state",
+        )
+    ):
+        raise DispatchContextError("modeless dispatch cannot carry a capability card")
+    return {**fields, "mode": mode}
+
+
+# --- does this job touch money or a live system? ---------------------------
+# A build job must say so itself (`risk`), and the write area is checked against it.
+# Guessing from the brief's words was built and dropped on 2026-12-23: it took 100 lines
+# and still missed about ten real ones.
+_RISKY_PATHS = {
+    "money": re.compile(r"payment|payout|refund|(?<!de)signer|treasury|wallet|contracts", re.I),
+    "live_system": re.compile(r"deploy", re.I),
+}
+
+
+def _code_paths(fields: Mapping[str, Any]) -> tuple[str, ...]:
+    """The write area without the report, documents, pictures and tests: those move no money."""
+
+    if "write_scope" not in fields:
+        return ()
+    artifact = _unquote(str(fields.get("return_artifact", "")))
+    kept = []
+    for path in parse_scope(str(fields["write_scope"]), field="write_scope"):
+        *folders, name = path.lower().split("/")
+        if (
+            path == artifact
+            or {"docs", "test", "tests"} & {*folders, name}
+            or re.search(r"\.(?:md|txt|png|jpe?g|webp|svg|gif|mp4|pdf)$|^test_|[._-]test\.", name)
+        ):
+            continue
+        kept.append(path)
+    return tuple(kept)
+
+
+def second_opinion_reasons(row: Mapping[str, str], fields: Mapping[str, Any]) -> list[str]:
+    """Why this packet must have a second opinion; empty when it need not.
+
+    Security (high safety), money or a live system (`risk`, or a write area that says so) owe one at every speed.
+    The highest effort alone owes none. A review that writes only its report owes none.
+    """
+
+    if _reviews_a_job(fields):
+        return []
+    reasons = ["security work"] if row.get("safety_level") == "high" else []
+    declared, paths = packet_risk(fields), _code_paths(fields)
+    for risk in RISKS:
+        path = next((item for item in paths if _RISKY_PATHS[risk].search(item)), None)
+        if risk in declared or path is not None:
+            reasons.append(risk.replace("_", " ") + ("" if risk in declared else f" ({path})"))
+    return reasons
+
+
+def _reviews_a_job(fields: Mapping[str, Any]) -> bool:
+    """A review that writes nothing but its own report. One that writes more is a job like any other."""
+
+    if _unquote(str(fields.get("reviews", ""))) in ("", "none"):
+        return False
+    task_id = _unquote(str(fields.get("id", "")))
+    own = (_unquote(str(fields.get("return_artifact", ""))),
+           f"{CANONICAL_MAILBOX_ROOT}/outbox/{task_id}-response.md")
+    paths = parse_scope(str(fields.get("write_scope", "[]")), field="write_scope")
+    return all(path in own or _canonicalize_mailbox_response(path, task_id) in own for path in paths)
+
+
+def _has_second_opinion(fields: Mapping[str, Any]) -> bool:
+    """A review is owed (`mandatory_review` with triggers) from a different model family."""
+
+    to_model = _unquote(str(fields.get("to_model", "")))
+    reviewer = _unquote(str(fields.get("review_model", "none")))
+    return _packet_review_is_owed(fields) and reviewer not in ("", "none", to_model)
+
+
+def second_opinion_problem(row: Mapping[str, str], fields: Mapping[str, Any]) -> str | None:
+    """Why this packet lacks a second opinion it must have, or None."""
+
+    reasons = second_opinion_reasons(row, fields)
+    if not reasons or _has_second_opinion(fields):
+        return None
+    return (
+        f"a second opinion is required for {', '.join(reasons)}: set mandatory_review: true, "
+        "review_triggers and a review_model from another model family"
+    )
+
+
+def risk_unsaid_problem(row: Mapping[str, str], fields: Mapping[str, Any]) -> str | None:
+    """A build job says what it touches, even if that is nothing; the other types are not asked."""
+
+    if row.get("specialist") != "build" or "risk" in fields:
+        return None
+    return (
+        "say what this build job touches: RISK='[money]', RISK='[live_system]', "
+        "or RISK='[]' if it touches neither"
+    )
+
+
+def require_second_opinion(row: Mapping[str, str], fields: Mapping[str, Any]) -> None:
+    """Refuse a job that owes a second opinion and has none, or that may owe one and does not say."""
+
+    problem = second_opinion_problem(row, fields)
+    # With a second opinion named, or in a review, RISK would change nothing: do not ask for it.
+    if problem is None and not (_reviews_a_job(fields) or _has_second_opinion(fields)):
+        problem = risk_unsaid_problem(row, fields)
+    if problem is not None:
+        raise DispatchContextError(problem)
+
+
+def _effective_speed(row: Mapping[str, str], fields: Mapping[str, Any]) -> str | None:
+    """The packet's speed, except that security work never goes below high effort."""
+
+    speed = packet_speed(fields)
+    return "normal" if speed == "quick" and row.get("safety_level") == "high" else speed
+
+
+def speed_line(
+    repo_root: Path, row: Mapping[str, str], lane: str, fields: Mapping[str, Any]
+) -> str | None:
+    """What to tell the sender when the model has no row at the speed's own effort."""
+
+    speed = _effective_speed(row, fields)
+    if speed is None:
+        return None
+    name = packet_model_name(fields)
+    if name == ULTRA:
+        return f"speed {speed}: ultra is an effort of its own; using it"
+    base = (
+        _newest_named_profile(repo_root, lane, name) if name is not None
+        else _selected_profile(row, lane, route_tier=packet_route_tier(fields))
+    )
+    return _speed_choice(repo_root, lane, base, speed)[1]
+
+
+def packet_profile_id(
+    repo_root: Path, row: Mapping[str, str], lane: str, fields: Mapping[str, Any]
+) -> str:
+    mapped = _selected_profile(row, lane, route_tier=packet_route_tier(fields))
+    requested = packet_route_profile(fields)
+    name = packet_model_name(fields)
+    speed = _effective_speed(row, fields)
+    if requested is not None and speed is not None:
+        raise DispatchContextError(
+            "speed and route_profile both set; route_profile already fixes the effort"
+        )
+    if requested is not None and name is not None:
+        raise DispatchContextError(
+            "model_name and route_profile both set; route_profile already names the model"
+        )
+    if speed is not None:
+        mapped = _profile_for_speed(repo_root, lane, mapped, speed)
+    if name is not None:
+        chosen = resolve_model(lane, name, speed, repo_root)
+    elif requested is not None:
+        _profile_row(repo_root, lane=lane, profile_id=requested)
+        chosen = requested
+    else:
+        chosen = mapped
+    if chosen != mapped:
+        # Preflight owns the reason predicate; import at call time to avoid the
+        # preflight module's dependency on this builder during initialization.
+        from dispatch_preflight import has_explanatory_override_reason
+
+        reason = _unquote(fields.get("model_override_reason", ""))
+        if not has_explanatory_override_reason(reason):
+            raise DispatchContextError(
+                "route_profile differs from the runtime-map profile without an explanatory model_override_reason"
+                if name is None else
+                f"{name} means {chosen}, but this job runs on {mapped}: say why in MODEL_OVERRIDE_REASON"
+            )
+    if row.get("safety_level") == "high":
+        effort = _profile_row(repo_root, lane=lane, profile_id=chosen)["effort"]
+        if effort in EFFORT_ORDER[:EFFORT_ORDER.index("high")]:
+            raise DispatchContextError(
+                f"security work needs high effort or more, and {chosen} runs at {effort}; pick another model"
+            )
+    return chosen
+
+
 def _selected_profile(
-    row: Mapping[str, str], lane: str, *, route_tier: str | None = None
+    row: Mapping[str, str], lane: str, *, route_tier: str | None = None,
+    route_profile: str | None = None,
 ) -> str:
     if route_tier is not None:
         if route_tier not in ROUTE_TIERS:
@@ -626,7 +942,7 @@ def _selected_profile(
             raise DispatchContextError(
                 f"route_tier {route_tier!r} has no declared profile"
             )
-        return profile
+        return route_profile if route_profile is not None else profile
     matches = []
     for prefix in ROUTE_TIERS:
         # A budget profile requires an explicit per-task throughput selection.
@@ -640,7 +956,24 @@ def _selected_profile(
     if not matches:
         raise DispatchContextError(f"runtime map does not select a {lane} profile")
     # Without an explicit tier, take the first matching non-throughput route.
-    return matches[0]
+    return route_profile if route_profile is not None else matches[0]
+
+
+def _gone_profile_message(rows: Sequence[Mapping[str, str]], lane: str, profile_id: str) -> str:
+    """Name the rows that exist: the usual cause is an id remembered from an older table."""
+
+    effort_of = {
+        row["profile_id"]: row["effort"] for row in rows
+        if row["lane"] == lane and row["usage"] != "native-fallback-only"
+    }
+    asked = profile_id.rpartition(".")[2]
+    # `default` names no level, so an equal word there says nothing about the model.
+    same = [name for name in sorted(effort_of) if effort_of[name] == asked != "default"]
+    return (
+        f"{profile_id!r} is not in the model table; {lane} has: {', '.join(sorted(effort_of))}. "
+        + (f"At the same effort: {', '.join(same)}. " if same else "")
+        + "Or use MODEL=<name> with SPEED."
+    )
 
 
 def _profile_row(
@@ -660,9 +993,12 @@ def _profile_row(
                 raise DispatchContextError(
                     "profile registry is missing required fields"
                 )
-            matches = [row for row in reader if row.get("profile_id") == profile_id]
+            rows = list(reader)
     except OSError as exc:
         raise DispatchContextError(f"profile registry is unavailable: {exc}") from exc
+    matches = [row for row in rows if row.get("profile_id") == profile_id]
+    if not matches:
+        raise DispatchContextError(_gone_profile_message(rows, lane, profile_id))
     if len(matches) != 1:
         raise DispatchContextError(
             f"profile registry must contain exactly one row for {profile_id!r}"
@@ -670,6 +1006,10 @@ def _profile_row(
     profile = dict(matches[0])
     if profile.get("lane") != lane:
         raise DispatchContextError("selected profile belongs to a different lane")
+    if profile.get("usage") == "native-fallback-only":
+        raise DispatchContextError(
+            "selected profile is native-fallback-only and cannot be a standing dispatch profile"
+        )
     if not profile.get("model_id") or profile["model_id"] == "none":
         raise DispatchContextError("selected profile does not pin a model")
     if not profile.get("effort"):
@@ -683,34 +1023,68 @@ def selected_model_sha256_for(
     lane: str,
     specialist: str,
     route_tier: str | None = None,
+    route_profile: str | None = None,
 ) -> str:
     row = _runtime_row(Path(repo_root), specialist)
-    profile_id = _selected_profile(row, lane, route_tier=route_tier)
+    profile_id = _selected_profile(
+        row, lane, route_tier=route_tier, route_profile=route_profile
+    )
     profile = _profile_row(Path(repo_root), lane=lane, profile_id=profile_id)
     return _sha256_bytes(
         _canonical_json({"profile_id": profile_id, "profile": profile})
     )
 
 
-def _trusted_lane_args(lane: str, profile: Mapping[str, str]) -> tuple[str, ...]:
+def _grok_web_search_allowed(repo_root: Path, specialist: str) -> bool:
+    """Whether a Grok worker may search the web: not for blind or security work.
+
+    Decided from the role only. The memory setting says nothing here: it is
+    `none` for ordinary work too. A role the map or its brief cannot answer for
+    gets no web search.
+    """
+
+    try:
+        row = _runtime_row(Path(repo_root), specialist)
+    except DispatchContextError:
+        return False
+    if specialist == "security" or row.get("source_namespace") == "security":
+        return False
+    return not role_requires_blind_discovery(specialist, repo_root)
+
+
+def _trusted_lane_args(
+    lane: str, profile: Mapping[str, str], *, external_work_repo: bool = False,
+    web_search: bool = False,
+) -> tuple[str, ...]:
     model = profile["model_id"]
     effort = profile["effort"]
     base = _TRUSTED_LANE_BASE_ARGS[lane]
+    if lane == "grok" and web_search:
+        base = tuple(arg for arg in base if arg != "--disable-web-search")
     if lane == "codex":
         return (
             *base,
             "--model",
             model,
+            # Headless exec cannot answer approval prompts. Keep effort last.
+            "-c",
+            'approval_policy="never"',
             "-c",
             f'model_reasoning_effort="{effort}"',
         )
     if lane == "claude":
-        return (*base, "--model", model, "--effort", effort)
+        # Project/local settings and .mcp.json belong to the untrusted checkout.
+        # Explicit role --settings and --mcp-config still apply.
+        isolation = ("--setting-sources", "user") if external_work_repo else ()
+        # Haiku's row has no effort; Claude warns in the worker's window about a value it does not know.
+        level = ("--effort", effort) if effort in EFFORT_ORDER else ()
+        return (*base, "--model", model, *level, *isolation)
     return (*base, "--model", model)
 
 
 def trusted_lane_args_for(
-    repo_root: Path, *, lane: str, specialist: str, route_tier: str | None = None
+    repo_root: Path, *, lane: str, specialist: str, route_tier: str | None = None,
+    route_profile: str | None = None, external_work_repo: bool = False,
 ) -> tuple[str, ...]:
     return _trusted_lane_args(
         lane,
@@ -718,9 +1092,12 @@ def trusted_lane_args_for(
             Path(repo_root),
             lane=lane,
             profile_id=_selected_profile(
-                _runtime_row(Path(repo_root), specialist), lane, route_tier=route_tier
+                _runtime_row(Path(repo_root), specialist), lane, route_tier=route_tier,
+                route_profile=route_profile,
             ),
         ),
+        external_work_repo=external_work_repo,
+        web_search=lane == "grok" and _grok_web_search_allowed(repo_root, specialist),
     )
 
 
@@ -767,7 +1144,7 @@ def lane_policy_evidence_for(repo_root: Path, lane: str) -> dict[str, str]:
         "codex": "subscription",
         "claude": "subscription",
         "gemini": "subscription",
-        "grok": "xai-api-key",
+        "grok": "subscription",
     }.get(lane)
     if auth_class != expected:
         raise DispatchContextError("lane auth policy is outside the closed contract")
@@ -831,13 +1208,9 @@ def lane_runtime_inventory(
 
 def _canonical_role(repo_root: Path, row: Mapping[str, str]) -> Path:
     specialist = row["specialist"]
-    namespace = row["source_namespace"]
-    if namespace == "shared":
-        candidate = repo_root / "shared" / "specialists" / f"{specialist}.md"
-    else:
-        candidate = (
-            repo_root / "departments" / namespace / "specialists" / f"{specialist}.md"
-        )
+    if row.get("source_namespace") != "shared":
+        raise DispatchContextError("work type briefs must use the shared namespace")
+    candidate = repo_root / "shared" / "specialists" / f"{specialist}.md"
     try:
         resolved = candidate.resolve(strict=True)
         resolved.relative_to(repo_root.resolve(strict=True))
@@ -1090,10 +1463,11 @@ def resolve_packet_mode(fields: Mapping[str, str]) -> str:
 def resolve_memory_aperture(fields: Mapping[str, str]) -> str:
     """Resolve a packet's memory aperture.
 
-    Changed 2026-08-17 from `cold` to `default` (memory-loop spec §4).
-    The old fail-closed default meant 2,665 of 2,669 dispatches ran with
-    memory switched off, which made recursive learning structurally
-    impossible.
+    Changed 2026-12-23 from `default` to `none` (v3 spec section 5): workers
+    spend about 1 in 10 steps on the memory vault and rated 68% of what came
+    back as not useful, so Chrono pastes in what matters and a worker reads
+    nothing unless a packet names an aperture. (2026-08-17: `cold` to
+    `default`, memory-loop spec section 4.)
 
     Blindness is NOT protected by this default any more. It is protected
     by `enforce_blind_floor` below, which `build_context` applies to this
@@ -1104,33 +1478,14 @@ def resolve_memory_aperture(fields: Mapping[str, str]) -> str:
     `cold`, `pool_blind`, or `none` itself.
     """
 
-    return _unquote(fields.get("memory_aperture", "")) or "default"
+    return _unquote(fields.get("memory_aperture", "")) or "none"
 
 
-# Which roles must rediscover blind is a judgment about the work, not a
-# property of this module, and CLAUDE.md opens by declaring this system
-# markdown-first. The fact therefore lives in the specialist brief that
-# defines the role -- `blind_discovery: true` in its frontmatter -- and is
-# read from there on each dispatch. Marking a new brief floors that role with
-# no change here; that is the whole point.
-#
-# Roles whose job IS rediscovery are marked. Later-stage roles on the SAME
-# target legitimately need prior art -- a skeptic, impact-validator, or
-# technical-writer cannot do its job blind -- so their briefs stay unmarked by
-# design, and Chrono opens their aperture with a reason recorded in the packet
-# (memory-loop spec §5).
-#
-# The read is deliberately UNCACHED, so there is nothing to invalidate. The
-# floor runs once per dispatch, immediately before the controller spawns a
-# lane CLI, and only after the cheap target/vault/aperture tests below have
-# already passed; the 68 briefs total ~330 KB. A cache would buy microseconds
-# in exchange for a window in which an operator has marked a brief blind and a
-# running controller still floors it open, which is the exact failure this
-# floor exists to prevent.
+# Blind work is declared in the brief. Read it uncached on every dispatch:
+# a stale negative answer would let a newly blinded worker read earlier work.
 BLIND_DISCOVERY_KEY = "blind_discovery"
 _SPECIALIST_BRIEF_GLOBS = (
     "shared/specialists/*.md",
-    "departments/*/specialists/*.md",
 )
 
 
@@ -1222,7 +1577,7 @@ def role_requires_blind_discovery(
 
     Fail closed. An unknown role, or one whose brief cannot be read or parsed,
     is treated as blind. Blindness is the entire value of a rediscovery lane:
-    a contaminated scout destroys the work it was dispatched to do, while a
+    contaminated prior knowledge invalidates the work, while a
     needlessly blinded later-stage role merely does that work with less
     context. Only one of those two mistakes is recoverable, so a missing brief
     has to mean a worker that reads nothing, never one that reads everything.
@@ -1237,7 +1592,7 @@ def packet_blind_target(fields: Mapping[str, str]) -> str:
     Returned unvalidated, deliberately. `target` is not this floor's field:
     it predates the floor and already carries a different vocabulary --
     `examplechain/example-gateway-contracts@0000aaaa...`,
-    `shared/specialists/ (8 files)`, `contracts/svm-gateway @ 5a23518e...`.
+    `shared/specialists/ (4 files)`, `contracts/example-gateway @ 1111bbbb...`.
     An earlier version of this function refused anything that was not a bare
     slug, and since `build_context` calls it on the single path every
     dispatch takes, that turned a naming mismatch into a dead board: the
@@ -1384,12 +1739,9 @@ def gitignored_read_scope_note(
         return ""
     listed = ", ".join(f"`{p}`" for p in sorted(dict.fromkeys(absent)))
     return (
-        "## Where your gitignored read scope resolves\n\n"
-        f"{listed} — these are under `_state/`, which is **gitignored and therefore absent from "
-        "your worktree**. Read them from the primary checkout at "
-        f"`{canonical_root}/` (for example `{canonical_root}/{sorted(absent)[0]}`). "
-        "Your authorization is unchanged; this only tells you where the authorized paths are, "
-        "so you do not spend turns discovering that the relative path does not exist.\n"
+        f"{listed} is under `_state/`: gitignored, so absent from your worktree. Read it from "
+        f"the primary checkout at `{canonical_root}/` (for example "
+        f"`{canonical_root}/{sorted(absent)[0]}`). Your authorization is unchanged.\n\n"
     )
 
 
@@ -1398,34 +1750,34 @@ def delivery_contract_note(
     write_scope: Sequence[str],
     *,
     outbox_relative: str = "",
+    hard_stop_minutes: int | None = None,
+    lane: str = "",
 ) -> str:
     """State the ways a lane's work gets discarded for non-work reasons.
 
     Observed 2026-08-15: four lanes died on mechanics rather than the task --
-    two CLI timeouts, one scope violation (`worker committed paths outside the
-    integration scope`), and one `return artifact is missing, non-regular, or a
-    symlink`. In each case the fix itself may have been sound and was thrown
-    away. The packet cannot prevent these; the launch prompt can.
+    CLI timeouts, a scope violation and a missing return artifact. The packet
+    cannot prevent these; the launch prompt can.
 
-    ``outbox_relative`` closes the split-output hole measured 2026-08-26. When
-    `return_artifact` and the outbox path differ, the injected packet's
-    `write_scope` may name only the artifact, so item 2 can read as a prohibition
-    on the one file `prepare_worktree_outputs` also requires. The envelope is not
-    a scope violation --
-    the supervisor passes both expected paths as `exclude_paths` to
-    `commit_worker_residue` and `integrate_worktree_commits` -- so this states
-    the exemption instead of leaving the lane to guess.
+    Shortened 2026-12-23 (v3 spec section 2). A worker no longer stops to ask
+    for an extra path: 576 of 749 `needs_human` returns already held finished
+    work. It finishes, commits what is in scope and lists the extra file under
+    `## COORDINATION REQUESTED`. Integration still refuses a commit outside the
+    scope, so the safety is unchanged.
+
+    ``outbox_relative`` closes the split-output hole measured 2026-08-26: when
+    `return_artifact` and the outbox path differ, the envelope is a second file
+    outside the packet's write scope. It is not a scope violation -- the
+    supervisor passes both paths as `exclude_paths` to `commit_worker_residue`
+    and `integrate_worktree_commits`.
     """
 
     if not return_artifact:
         return ""
     scope = ", ".join(f"`{p}`" for p in write_scope) or "(none declared)"
     split_outputs = bool(outbox_relative) and outbox_relative != return_artifact
-    ways = "four" if split_outputs else "three"
-    first_write_envelope = (
-        " Because the artifact and envelope share this path, include the canonical envelope "
-        "frontmatter on the FIRST write and preserve it through every update. Fill `<id>` and "
-        "`<lane>` from the task packet and executing model lane:\n\n"
+    # The engine refuses an envelope without this header, in one file or two.
+    header = (
         "```yaml\n"
         "---\n"
         "id: <id>-response\n"
@@ -1437,46 +1789,46 @@ def delivery_contract_note(
         f"return_artifact: {return_artifact}\n"
         "---\n"
         "```\n\n"
-        "Use `status: blocked` until there is a usable result; then choose the truthful status "
-        "under the packet's completion contract. Never fabricate a completion or a verdict.\n"
+        "Keep `status: blocked` until the result is usable, then set the true status. "
+        "Never fabricate a completion or a verdict.\n"
+    )
+    shared_envelope = (
+        " It is also your envelope, so put this frontmatter on the FIRST write and keep it through "
+        f"every update (fill in `<id>`, `<lane>`):\n\n{header}"
         if outbox_relative == return_artifact
         else ""
     )
-    envelope_path = f"`{outbox_relative}`" if outbox_relative else "the path declared in the packet"
     envelope_item = (
-        (
-            f"3. **Your envelope is a SECOND file here: also write `{outbox_relative}`.** In this "
-            "dispatch shape `return_artifact` and the response envelope are different paths, and "
-            "the envelope is deliberately absent from the write scope in item 2 — writing it is "
-            "**not** a scope violation, because the controller excludes it from integration "
-            "entirely. A completion carrying a perfect artifact and no envelope is discarded as "
-            "`blocked`, with the work already paid for.\n"
-        )
+        f"3. **Also write the envelope `{outbox_relative}`.** It is a second file and not a scope "
+        "violation; without it a perfect artifact is discarded as `blocked`. It needs this "
+        f"frontmatter (fill in `<id>`, `<lane>`) and a short summary below it:\n\n{header}\n"
         if split_outputs
         else ""
     )
-    last_item = "4" if split_outputs else "3"
+    envelope_path = f"`{outbox_relative}`" if outbox_relative else "the path the packet declares"
+    stop = f" Hard stop: {hard_stop_minutes} minutes." if hard_stop_minutes else ""
+    # Codex's workspace-write sandbox refuses a folder outside the worker's copy. The file must
+    # stay visible to git there: in scope it is committed, ignored it goes with the worktree.
+    outside_folder = (
+        "You cannot write outside the project: leave such files in your copy, uncommitted, "
+        "unignored, outside scope; report their paths. "
+        if lane == "codex"
+        else "You may also write in a folder outside the project if the brief names one; "
+        "nothing there is committed. "
+    )
     return (
-        f"## Delivery contract — {ways} ways good work gets discarded\n\n"
-        f"1. **`{return_artifact}` must contain your real findings when you exit.** Write it as "
-        "a plain file early and keep updating it as you work — not a symlink, not a directory, "
-        "not left to the end. The early write is insurance against being killed mid-flight; it "
-        "is not the deliverable. An artifact still holding a placeholder, an outline, or "
-        "\"in progress\" text when you exit is a FAILED task, discarded exactly as a missing one "
-        "is. A lane whose artifact is missing at completion is discarded whole, however good "
-        f"the fix was.{first_write_envelope}\n"
-        f"2. **Write only inside your write scope**: {scope}. Integration refuses a commit touching "
-        "anything else and discards the entire attempt — it does not partially apply. If the task "
-        "genuinely needs another path, stop and report it: a scope request costs one turn, a scope "
-        "violation costs the lane. Never stage or commit `return_artifact` or the outbox envelope, "
-        "even when asked to commit code. Leave those files in the worktree for controller "
-        "promotion. The actual paths are: "
-        f"`return_artifact`: `{return_artifact}`; outbox envelope: {envelope_path}. "
-        "Packet-requested code commits remain allowed within the write scope.\n"
+        "## Delivery contract\n\n"
+        f"1. **`{return_artifact}` must hold your real findings when you exit.** Write it early as "
+        f"a plain file and keep it current; a placeholder fails the task.{shared_envelope}\n"
+        f"2. **Write only inside your write scope**: {scope}. A commit elsewhere discards the "
+        "attempt. If the job needs another path, do not stop: finish and commit your own "
+        "part, do not commit the other file, list it under `## COORDINATION REQUESTED`. "
+        f"{outside_folder}"
+        "Commit in-scope code, but never "
+        f"`return_artifact` or the envelope ({envelope_path}); leave those two in the worktree.\n"
         f"{envelope_item}"
-        f"{last_item}. **If you are running long, land what is complete and write the artifact "
-        "anyway.** A truthful partial naming what remains is a useful result; being killed "
-        "mid-flight with no artifact is not.\n"
+        f"{'4' if split_outputs else '3'}. **Time.**{stop} If you run long, commit what is complete "
+        "and write the artifact anyway.\n"
     )
 
 
@@ -1492,13 +1844,14 @@ def assemble_trusted_launch_prompt(
     return_artifact: str = "",
     write_scope: Sequence[str] = (),
     outbox_relative: str = "",
+    hard_stop_minutes: int | None = None,
+    lane: str = "",
 ) -> str:
     """Assemble the exact prompt whose bytes are bounded before launch."""
 
     if memory_aperture == "none":
         memory_instructions = (
-            "This engagement has memory aperture `none`. Do not call recall, record, "
-            "get_note, lifecycle, or vault browse tools. Memory is not a task gate."
+            "Memory is off: do not call recall, record, get_note or vault tools."
         )
     else:
         # Read permission per aperture, mirroring the `recall`/`get_note`
@@ -1554,14 +1907,11 @@ def assemble_trusted_launch_prompt(
             f"{usage_instruction}"
         )
     return (
-        "Execute the exact task packet below as a fresh isolated specialist CLI. "
-        "Do not claim or redispatch it; this launch is already bound to the registry "
-        f"attempt {attempt_id}, generation {generation}. Write the declared return "
-        "artifact and response envelope inside this worktree. The supervisor validates "
-        "and promotes the artifact first and the envelope last.\n\n"
+        f"Do the task packet below as attempt {attempt_id}, generation {generation}. "
+        "Do not claim or redispatch it.\n\n"
         f"{memory_instructions}\n\n"
         f"{gitignored_read_scope_note(read_scope, canonical_root)}"
-        f"{delivery_contract_note(return_artifact, write_scope, outbox_relative=outbox_relative)}\n"
+        f"{delivery_contract_note(return_artifact, write_scope, outbox_relative=outbox_relative, hard_stop_minutes=hard_stop_minutes, lane=lane)}\n"
         "## Exact task packet\n\n"
         f"{packet_text.rstrip()}\n"
     )
@@ -1592,9 +1942,7 @@ def build_context(
     root = Path(repo_root).resolve(strict=True)
     packet_path = Path(task_file).resolve(strict=True)
     fields, _body = parse_task_packet(packet_path)
-    # Absent mode -> modeless, resolved once at the gating layer. See
-    # resolve_packet_mode() for why this is the rule's single home.
-    fields = {**fields, "mode": resolve_packet_mode(fields)}
+    fields = resolve_dispatch_fields(fields)
     work_binding = resolve_work_repo(root, fields)
     work_root = work_binding[0] if work_binding else root
     task_id = _unquote(fields.get("id", ""))
@@ -1621,8 +1969,6 @@ def build_context(
         or generation <= 0
     ):
         raise DispatchContextError("generation must be a positive integer")
-    if not IDENTIFIER_RE.fullmatch(specialist):
-        raise DispatchContextError("specialist identifier is invalid")
     require_packet_fields(fields)
     try:
         lane = MODEL_TO_LANE[to_model]
@@ -1636,8 +1982,12 @@ def build_context(
     row = _runtime_row(root, specialist)
     if row.get("source_namespace") != namespace:
         raise DispatchContextError("packet namespace does not match runtime map")
+    require_second_opinion(row, fields)
     route_tier = packet_route_tier(fields)
-    profile = _selected_profile(row, lane, route_tier=route_tier)
+    route_profile = packet_route_profile(fields)
+    profile = packet_profile_id(root, row, lane, fields)
+    if "speed" in fields or "model_name" in fields:
+        route_profile = profile  # this profile is what launches, and what the supervisor re-derives
     canonical_role = _canonical_role(root, row)
     try:
         adapter = adapter_path_for(
@@ -1844,15 +2194,17 @@ def build_context(
         # The delivery contract must name the envelope whenever it is a second
         # file; computed here rather than after assembly so the prompt can say so.
         outbox_relative=expected_outbox,
+        hard_stop_minutes=timeout_budget_for_mode(mode, specialist) // 60,
+        lane=lane,
     )
     if work_binding:
         task_prompt += (
             "\n## Repository roots\n\n"
             f"Work repository: `{work_root}`; bound base branch: `{work_binding[1]}`. "
             "Your cwd and repo-relative output paths belong to its isolated worktree. "
-            f"Squad configuration and mailbox source: `{root}`. "
-            "Read the canonical role, lane adapter, and packet from that squad root.\n"
+            f"Squad configuration and mailbox source: `{root}`."
         )
+        task_prompt += "\n"
     if len(task_prompt.encode("utf-8")) > TRUSTED_LAUNCH_PROMPT_LIMIT:
         raise DispatchContextError("task packet is too large for trusted launch prompt")
 
@@ -1862,7 +2214,7 @@ def build_context(
         # Chrono supervises live (dashboard stall visibility) and cancels a stuck
         # spawn. Real tasks finish well within this; the backstop only catches an
         # infinite loop so it can't burn unbounded.
-        "timeout_seconds": timeout_budget_for_mode(mode)
+        "timeout_seconds": timeout_budget_for_mode(mode, specialist)
     }
     if lane == "gemini":
         budgets[AGY_EXTERNAL_MCP_MAX_CALLS_FIELD] = agy_external_mcp_max_calls(
@@ -1892,7 +2244,9 @@ def build_context(
         "executable_sha256": _sha256_file(resolved_executable),
         "lane_args": list(
             trusted_lane_args_for(
-                root, lane=lane, specialist=specialist, route_tier=route_tier
+                root, lane=lane, specialist=specialist, route_tier=route_tier,
+                route_profile=route_profile,
+                external_work_repo=work_binding is not None,
             )
         ),
         "write_paths": list(write_scope),
@@ -1931,6 +2285,7 @@ def build_context(
             lane=lane,
             specialist=specialist,
             route_tier=route_tier,
+            route_profile=route_profile,
         ),
         "profile_bundle_sha256": SETTLED_T1P1_BUNDLE_SHA256,
         "capability_surface_sha256": capability_surface_sha256,
@@ -3328,12 +3683,12 @@ def prepare_worktree_outputs(
     )
 
 
-def _project_mode_exit_manifest(
+def _run_manifest(
     prepared: PreparedWorktreeOutputs,
 ) -> PreparedEvidenceOutput | None:
-    """Return the authenticated Project-close manifest declaration, if any."""
+    """Return the authenticated run manifest declaration, if any."""
 
-    if prepared.mode != "project" or not prepared.run_id:
+    if prepared.run_id in ("", "none"):
         return None
     expected = f"_state/runs/{prepared.run_id}/manifest.yaml"
     return next(
@@ -3366,7 +3721,7 @@ def _verifier_failure_detail(
     )
 
 
-def _invoke_project_mode_exit_verifier(
+def _invoke_manifest_verifier(
     repo_root: Path,
     prepared: PreparedWorktreeOutputs,
 ) -> dict[str, object] | None:
@@ -3374,10 +3729,10 @@ def _invoke_project_mode_exit_verifier(
 
     The exact manifest evidence path is the activation signal. It is part of
     the authenticated launch authority, so neither the worker nor this bridge
-    infers that an ordinary phase task is a mode close.
+    infers that an ordinary task closes a run.
     """
 
-    if _project_mode_exit_manifest(prepared) is None:
+    if _run_manifest(prepared) is None:
         return None
     root = Path(repo_root).resolve(strict=True)
     code_root = Path(__file__).resolve().parents[2]
@@ -3463,9 +3818,9 @@ def publish_prepared_worktree_outputs(
     repo_root: Path,
     prepared: PreparedWorktreeOutputs,
 ) -> dict[str, object]:
-    """Publish captured bytes, gating a declared Project close before commit.
+    """Publish captured bytes, verifying a declared run manifest before commit.
 
-    Ordinary packets are unchanged. A Project close opts in through the
+    A run opts in through the
     already-authenticated evidence-output rail by declaring the exact
     ``_state/runs/<run-id>/manifest.yaml`` file. Evidence is published first so
     the canonical checker can resolve the manifest and every newly-produced
@@ -3501,7 +3856,7 @@ def publish_prepared_worktree_outputs(
                 },
             }
         )
-    mode_exit = _invoke_project_mode_exit_verifier(Path(repo_root), prepared)
+    mode_exit = _invoke_manifest_verifier(Path(repo_root), prepared)
     if prepared.result_relative == prepared.outbox_relative:
         # Aliased standard shape: the envelope IS the artifact. Publish the
         # canonical envelope once instead of aiming two payloads at one file
@@ -3803,6 +4158,13 @@ def main(argv: list[str] | None = None) -> int:
             # the packet size only rather than a headroom figure we cannot measure.
             packet = len(Path(args.task_file).read_bytes())
             print(f"preflight OK: packet {packet} bytes would launch")
+            fields, _ = parse_task_packet(Path(args.task_file))
+            if {"route_profile", "speed", "model_name"} & set(fields):
+                lane = context["authority"]["lane"]
+                row = _runtime_row(Path(args.repo_root), context["authority"]["specialist"])
+                if (line := speed_line(Path(args.repo_root), row, lane, fields)) is not None:
+                    print(line)
+                print(f"profile_id: {packet_profile_id(Path(args.repo_root), row, lane, fields)}")
         elif command == "blocked":
             attempt_id, generation = args.attempt_id, args.generation
             if args.context_file is not None:

@@ -60,10 +60,13 @@ class ClearancePolicyTests(unittest.TestCase):
             os.environ,
             {
                 "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
                 "CHRONO_VAULT_CLEARANCE": "internal",
             },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
 
     def _record(self, token: str, sensitivity: str) -> dict:

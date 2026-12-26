@@ -12,13 +12,14 @@ executes it using another, so a nested or crafted path passes auth as a "safe" r
 execution to a privileged one. Chain with a downstream injection (SQLi/command) reachable only through
 the confused route for pre-auth RCE.
 
-**Source:** corpus A §I.2 — Assetnote "wp2shell" (CVE-2026-63030 / CVE-2026-60137): WordPress
+**Source:** public advisory — Assetnote "wp2shell" (CVE-2026-63030 / CVE-2026-60137): WordPress
 `/wp-json/batch/v1` validated nested routes in one loop and executed in another; a `wp_parse_url()`
 path discrepancy let an unauthenticated batch sub-request execute against a privileged admin route,
 chained to `author__not_in` SQLi → admin creation → webshell.
 **Impact class:** RCE / privilege escalation (intrinsic).
 **Governing method:** Phase-3a hypothesis lane of `systematic-attacking`; **leads** only into the
-verification spine. Authorized in-scope targets only.
+verification spine. In-scope targets only, and no live request before the person's explicit yes for
+that program.
 
 ## Method
 1. Map every place a request's path/route is parsed more than once: gateway vs. origin, batch/GraphQL/

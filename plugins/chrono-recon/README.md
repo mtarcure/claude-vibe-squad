@@ -55,7 +55,7 @@ curl -s -X POST http://127.0.0.1:9876/mcp/chrono-recon/dns_enumerate_tool \
 
 ## Dependencies
 
-- mcp>=1.27.0 — MCP framework
+- mcp>=1.27.0,<2 — MCP framework
 - dnspython==2.7.* — DNS resolution
 - python-whois==0.9.* — WHOIS lookups
 - httpx>=0.27 — HTTP client (for crt.sh, wayback, github APIs)

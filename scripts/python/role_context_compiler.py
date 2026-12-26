@@ -116,7 +116,7 @@ def compile_role_context(
     *,
     specialist: str,
     lane: str,
-    mode_profile: str = "project",
+    mode_profile: str = "modeless",
 ) -> CompiledRoleContext:
     """Compile canonical role and lane overlay into one deterministic packet."""
 

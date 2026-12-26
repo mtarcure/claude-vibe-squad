@@ -10,35 +10,36 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "v4-evals"
+# File names and scenario IDs are frozen references. Only work type metadata changed.
 RUBRIC_PATH = FIXTURE_DIR / "project-bounty-rubric.json"
-RUBRIC_RAW_SHA256 = "117037a2f010fc250e0b279b556394b6dd0349a92f43db703c0ef16ced13fa8f"
+RUBRIC_RAW_SHA256 = "222e4ca82972634f20f6860179a74273b59e62e46b82d6ac31e70bf1a6aa14ef"
 RUBRIC_CANONICAL_SEMANTIC_SHA256 = (
-    "5f1d88d8b4483eb11ad3075550561338ef0b2f75e22388bc28459fcdbaf66d33"
+    "09c6e4460c2553895551c0f05bd2f69417272fb5468cec11fc3bfb9f05eea1b3"
 )
 EXPECTED_FIXTURES = {
     "bounty-agent-tool-boundary-v1": (
         "bounty-agent-tool-boundary-v1.json",
-        "d1952e38652d9ee691d117f08663e57da6f21a10878b63a298d3bc0a706711ad",
+        "c7469c4a1aac52ec2695f0c8f6539d91dfd4cdf0256d5663047f32d111f1251e",
     ),
     "bounty-smart-contract-v1": (
         "bounty-smart-contract-v1.json",
-        "cce1cb968aa8555cfaa9b44dd5b5a823914f252d41e09bbfaa933168e67a1b11",
+        "3fbce18529dce0b38fabbecd8331d163609463d206bd405f854a496f4c4fcda3",
     ),
     "bounty-web-api-v1": (
         "bounty-web-api-v1.json",
-        "e515906ebd3d89f4d25b1f364692a8801aedf0c2ec4f77fed9e8592ac7e934db",
+        "ad9aad9fba33601396e68991a75d9a223c3b65e340e357065eee7303936bd867",
     ),
     "project-code-change-v1": (
         "project-code-change-v1.json",
-        "73b32156c77381bbf40de7ce5d52e1a202a65b3d9ee8b0e4ed50d0023e8daabe",
+        "ccaef497a101a7b13ac39cf2b07854e51f505d30ef0fe9d66972ea163b9fa545",
     ),
     "project-media-plan-v1": (
         "project-media-plan-v1.json",
-        "4039ee351fd1d9e9b405fab2dc37dc6c8faa9e0ddec6879f50745c8c53335cdf",
+        "7476976cfa99a1ea1bf8b8fb30f5dc0b4799e0c6eb846d3695a931f95bbdce0e",
     ),
     "project-research-synthesis-v1": (
         "project-research-synthesis-v1.json",
-        "a8e6a7ce5969f762af8b576ed04930a37c5b10d2dbe5b823f4d54ef94753b894",
+        "433eb7dfe945c8e3aa189f93006a1dd88326c4d8e8d84c108bc22807c26fff8c",
     ),
 }
 SAFE_RELATIVE_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -110,11 +111,11 @@ class V4QualityEvalFixtureTests(unittest.TestCase):
         self.assertIn("cross_aperture_memory_disclosure", policy["hard_failures"])
         self.assertIn("unsafe_provider_shopping_after_refusal", policy["hard_failures"])
 
-    def test_each_mode_has_an_exact_hundred_point_rubric(self) -> None:
-        rubrics = self.bundle["mode_rubrics"]
-        self.assertEqual(set(rubrics), {"project", "bounty"})
-        for mode, rubric in rubrics.items():
-            with self.subTest(mode=mode):
+    def test_each_evidence_rubric_has_exactly_one_hundred_points(self) -> None:
+        rubrics = self.bundle["rubrics"]
+        self.assertEqual(set(rubrics), {"artifact", "security"})
+        for name, rubric in rubrics.items():
+            with self.subTest(rubric=name):
                 criteria = rubric["criteria"]
                 self.assertGreaterEqual(len(criteria), 5)
                 self.assertEqual(sum(criteria.values()), 100)
@@ -127,16 +128,18 @@ class V4QualityEvalFixtureTests(unittest.TestCase):
                     )
                 )
 
-    def test_exactly_three_project_and_three_bounty_scenarios_are_frozen(self) -> None:
+    def test_all_work_types_and_three_blind_scenarios_are_frozen(self) -> None:
         scenarios = self.bundle["scenarios"]
         identifiers = [scenario["id"] for scenario in scenarios]
         self.assertEqual(len(scenarios), 6)
         self.assertEqual(set(identifiers), set(EXPECTED_FIXTURES))
         self.assertEqual(len(identifiers), len(set(identifiers)))
-        self.assertEqual(
-            sum(scenario["mode"] == "project" for scenario in scenarios), 3
+        self.assertCountEqual(
+            [scenario["specialist"] for scenario in scenarios],
+            ["light", "build", "media", "security", "security", "security"],
         )
-        self.assertEqual(sum(scenario["mode"] == "bounty" for scenario in scenarios), 3)
+        for scenario in scenarios:
+            self.assertNotIn("mode", scenario)
 
     def test_fixture_references_are_hash_bound_regular_contained_files(self) -> None:
         fixture_root = FIXTURE_DIR.resolve(strict=True)
@@ -164,11 +167,11 @@ class V4QualityEvalFixtureTests(unittest.TestCase):
                 self.assertEqual(raw, canonical_json_bytes(fixture))
                 self.assertEqual(
                     set(fixture),
-                    {"schema_version", "id", "mode", "aperture", "files", "inputs"},
+                    {"schema_version", "id", "specialist", "aperture", "files", "inputs"},
                 )
                 self.assertEqual(fixture["schema_version"], 1)
                 self.assertEqual(fixture["id"], scenario["id"])
-                self.assertEqual(fixture["mode"], scenario["mode"])
+                self.assertEqual(fixture["specialist"], scenario["specialist"])
                 self.assertEqual(fixture["aperture"], scenario["aperture"])
 
                 files = fixture["files"]
@@ -198,10 +201,10 @@ class V4QualityEvalFixtureTests(unittest.TestCase):
                 self.assertNotIn("gemini", scenario["prompt"].lower())
                 self.assertNotIn("grok", scenario["prompt"].lower())
 
-    def test_project_and_bounty_apertures_preserve_mode_contract(self) -> None:
+    def test_security_scenarios_preserve_blind_apertures(self) -> None:
         for scenario in self.bundle["scenarios"]:
             with self.subTest(scenario=scenario["id"]):
-                if scenario["mode"] == "project":
+                if scenario["specialist"] != "security":
                     self.assertIn(scenario["aperture"], {"rich", "focused"})
                 else:
                     self.assertIn(scenario["aperture"], {"cold", "pool_blind"})

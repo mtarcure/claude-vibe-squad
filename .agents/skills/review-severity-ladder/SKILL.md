@@ -1,12 +1,12 @@
 ---
 name: review-severity-ladder
 audience: specialist
-description: Use when you need severity to mean the same thing across reviewers, specialists, and models — place each finding on one shared critical/high/medium/low/note rung by consequence rather than fix effort, keep severity separate from confidence, and declare the deliverable's reporting floor.
+description: Use when you need severity to mean the same thing across reviewers, workers, and models — place each finding on one shared critical/high/medium/low/note rung by consequence rather than fix effort, keep severity separate from confidence, and declare the deliverable's reporting floor.
 ---
 
 # Review Severity Ladder
 
-Rank findings on one shared ladder so severity means the same thing across reviewers, specialists, and models.
+Rank findings on one shared ladder so severity means the same thing across reviewers, workers, and models.
 
 ## Steps
 1. Place each finding on the ladder by consequence, not by effort to fix and not by how interesting it is:

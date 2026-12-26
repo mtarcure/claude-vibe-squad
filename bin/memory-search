@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# One ranked keyword search over Chrono's private notes, decisions.jsonl and the vault notes.
+#
+#   bin/memory-search [--source private|decisions|vault] [--limit N] [--json] WORDS...
+#   bin/memory-search --check-index      every private note is listed in the index
+#   bin/memory-search --rebuild          throw the search file away and build it again
+#
+# Full detail and output shape: scripts/python/memory_search.py (module docstring).
+# Pure stdlib (SQLite full-text), no server. The search file is derived from the
+# notes and rebuilt by itself when any of them changes.
+
+set -uo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=../shared/repo-root.sh disable=SC1091
+source "$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/shared/repo-root.sh"
+
+# The code comes from this checkout; VAULT_ROOT (which fixtures override) is only
+# where the data lives.
+repo_root="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${repo_root}/scripts/python${PYTHONPATH:+:${PYTHONPATH}}" \
+    exec python3 -m memory_search "$@"

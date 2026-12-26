@@ -210,5 +210,34 @@ class WatcherSnippetHonesty(unittest.TestCase):
             self.assertEqual(result.returncode, 3)
 
 
+class WatcherIsOnlyForOtherSessionsTest(unittest.TestCase):
+    """In Chrono's own window the board types a notice. Told "this session gets no board alert",
+    Chrono tried to attach a watcher in 3 of 3 rehearsals and warned the owner for nothing."""
+
+    def _printed(self, pane: str | None) -> str:
+        text = SEND_TASK_SH.read_text(encoding="utf-8")
+        start = text.index("# The board's own notice wakes Chrono's window.")
+        block = text[start:text.index("\nWATCHER\n", start) + len("\nWATCHER\n")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "shared").mkdir()
+            (root / "shared/chrono-pane.sh").write_text('chrono_pane_has_coordinator() { [[ "$1" == "%7" ]]; }\n')
+            env = {"PATH": "/usr/bin:/bin", "VAULT_ROOT": directory, "TASK_ID": "TASK-X", "MAILBOX_NAMESPACE": "coding"}
+            if pane is not None:
+                env["TMUX_PANE"] = pane
+            done = subprocess.run(["/bin/bash", "-c", f"set -euo pipefail\nmain() {{\n{block}}}\nmain\n"],
+                                  env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_chronos_window_is_told_the_board_wakes_it(self) -> None:
+        self.assertEqual(self._printed("%7").strip(), "The board wakes you when it ends: attach no watcher.")
+
+    def test_any_other_session_still_gets_the_watcher(self) -> None:
+        for pane in (None, "%3"):
+            with self.subTest(pane=pane):
+                self.assertIn("ATTACH A WATCHER", self._printed(pane))
+
+
 if __name__ == "__main__":
     unittest.main()

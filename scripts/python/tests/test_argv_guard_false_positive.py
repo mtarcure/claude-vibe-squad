@@ -902,6 +902,115 @@ class PidfileSingleWriterTests(_PollerGuardHarness, unittest.TestCase):
         self.assertNotIn("rc=0", result.stdout)
 
 
+class RestartReplacesThePollerTests(_PollerGuardHarness, unittest.TestCase):
+    """`--restart-watchers` replaces the status poller too: an old copy would go on running the
+    code from before an update.
+
+    Runs the launcher's own functions and its decision-and-start block against processes this
+    test started under a throwaway root. tmux is a stub, so no real server is ever asked.
+    """
+
+    SOURCES = (*_PollerGuardHarness.SOURCES, (LAUNCH_SQUAD, "replace_vs_lane_status_poller"))
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(prefix="poller-restart-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.pidfile = self.root / "vs-lane-status.pid"
+
+    def _own(self, proc: subprocess.Popen) -> subprocess.Popen:
+        def stop() -> None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+        self.addCleanup(stop)
+        return proc
+
+    def _restart(self, recorded: int | None, session: bool = True) -> subprocess.CompletedProcess:
+        (self.root / "bin").mkdir(exist_ok=True)
+        script = self.root / "bin/vs-lane-status.sh"
+        if not script.exists():
+            script.write_text("#!/bin/bash\nsleep 30\n", encoding="utf-8")
+        (self.root / "vs-daemon.status").write_text("online", encoding="utf-8")
+        if recorded is not None:
+            self.pidfile.write_text(f"{recorded}\n", encoding="utf-8")
+        done = self._run(
+            self.root,
+            f"tmux() {{ [[ \"$1\" == has-session ]] && return {0 if session else 1}; return 9; }}\n"
+            "SESSION=poller-restart-selftest\nRESTART_WATCHERS=1\n"
+            + PidfileSingleWriterTests._spawn_block(),
+            vault_root=self.root,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        now = self._recorded()
+        if now not in (None, recorded):
+            # KILL, not TERM: one of these tests starts a helper that ignores TERM, and it
+            # would run on for days in a folder that is long gone.
+            self.addCleanup(lambda: subprocess.run(["kill", "-KILL", str(now)], capture_output=True))
+        return done
+
+    def _recorded(self) -> int | None:
+        return int(self.pidfile.read_text(encoding="utf-8")) if self.pidfile.exists() else None
+
+    def _args(self, pid: int | None) -> str:
+        return subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+    def assert_a_new_one_runs(self, *others: int) -> None:
+        self.assertNotIn(self._recorded(), (None, *others))
+        self.assertEqual(self._args(self._recorded()), f"bash {self.root}/bin/vs-lane-status.sh")
+
+    def test_the_recorded_poller_is_stopped_and_a_new_one_recorded(self) -> None:
+        old = self._own(self._spawn_fake_poller(self.root))
+        done = self._restart(old.pid)
+        self.assertIsNotNone(old.poll(), "the old copy still runs")
+        self.assertIn(str(old.pid), done.stdout)
+        self.assert_a_new_one_runs(old.pid)
+
+    def test_one_that_does_not_listen_to_term_is_stopped_too(self) -> None:
+        (self.root / "bin").mkdir()
+        script = self.root / "bin/vs-lane-status.sh"
+        script.write_text("#!/bin/bash\ntrap '' TERM\necho ready\nwhile :; do sleep 0.2; done\n", encoding="utf-8")
+        old = self._own(subprocess.Popen(["bash", str(script)], stdout=subprocess.PIPE))
+        self.assertEqual(old.stdout.readline(), b"ready\n")
+        old.stdout.close()
+        self._restart(old.pid)
+        self.assertIsNotNone(old.poll(), "the old copy still runs")
+        self.assert_a_new_one_runs(old.pid)
+
+    def test_a_process_that_is_not_the_poller_is_left_alone_and_named_once(self) -> None:
+        other = tempfile.TemporaryDirectory(prefix="poller-other-root-")
+        self.addCleanup(other.cleanup)
+        for stranger in (subprocess.Popen(["sleep", "30"]), self._spawn_fake_poller(Path(other.name))):
+            self._own(stranger)
+            with self.subTest(args=stranger.args):
+                before = self._recorded()
+                done = self._restart(stranger.pid)
+                self.assertIsNone(stranger.poll(), "a process that is not ours was stopped")
+                self.assertEqual(sum(f"PID {stranger.pid} " in line for line in done.stderr.splitlines()), 1)
+                self.assert_a_new_one_runs(stranger.pid, before or 0)
+
+    def test_an_untracked_old_copy_is_replaced_as_well(self) -> None:
+        old = self._own(self._spawn_fake_poller(self.root))
+        self._restart(None)
+        self.assertIsNotNone(old.poll(), "the old copy still runs")
+        self.assert_a_new_one_runs(old.pid)
+
+    def test_a_dead_one_is_started_again(self) -> None:
+        dead = subprocess.Popen(["true"])
+        dead.wait(timeout=5)
+        self._restart(dead.pid)
+        self.assert_a_new_one_runs(dead.pid)
+
+    def test_without_a_session_nothing_is_stopped_or_started(self) -> None:
+        old = self._own(self._spawn_fake_poller(self.root))
+        self._restart(old.pid, session=False)
+        self.assertIsNone(old.poll())
+        self.assertEqual(self._recorded(), old.pid)
+        self.pidfile.unlink()
+        self._restart(None, session=False)
+        self.assertIsNone(self._recorded())
+
+
 class PortableMtimeTests(unittest.TestCase):
     """Drive the launcher's exact BSD/GNU mtime adapter with hostile stat output."""
 

@@ -384,6 +384,17 @@ class MonitorThrashTests(unittest.TestCase):
         self.assertEqual(output.count("ALERT:"), 1)
         self.assertNotIn("ALERT:", self.detect())
 
+    def test_repeated_id_alert_that_waits_for_the_window_raises_no_second_alert(self):
+        self.task(1)
+        self.rows.append(dict(self.rows[0]))
+        output = self.run_functions(
+            ["task_body_hash", "detect_thrash"],
+            # What the real one does when Chrono's window is not safe to type into.
+            'send_alert() { printf "ALERT:%s\\n" "$1"; touch "$2.waiting"; return 1; }\ndetect_thrash')
+        self.assertIn("ALERT:security namespace received same task 2x", output)
+        self.assertEqual(output.count("ALERT:"), 1)
+        self.assertIn("ALERT:security namespace received same task 2x", self.detect())  # next round
+
     def test_repeated_id_alert_needs_no_packet(self):
         self.task(1, durable=False, location=None)
         self.rows.extend([dict(self.rows[0]), dict(self.rows[0])])

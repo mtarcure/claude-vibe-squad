@@ -6,16 +6,15 @@ status: authored
 # Dedup / Prior-Art / Novelty Check
 
 Before spending effort on a lead and again immediately before submitting a finding, prove the
-vulnerability (and the specific composite chain) is not already known — so the squad never burns a
-report on a duplicate. This operationalizes `systematic-attacking` Phase 1 and its pre-submit refresh
+vulnerability (and the specific composite chain) is not already known — so no report is
+spent on a duplicate. This operationalizes `systematic-attacking` Phase 1 and its pre-submit refresh
 into a concrete, evidence-producing gate.
 
-**Source:** corpus B §11 (Cyfrin **Solodit** — 49k+ aggregated real-world smart-contract findings)
-plus public advisory databases (GHSA, CVE, OSV) and program disclosure history; corpus A
-elite-vs-average (narrow-and-deep continuous prior-art discipline).
-**Impact class enabler:** protects report acceptance rate; a `duplicate`/`likely-duplicate` verdict
-routes a lead for differentiation. This gate does not itself kill or demote - campaign disposition,
-and the single Phase-5 candidate-kill point, is owned by `shared/modes/bounty.md`.
+**Sources:** Cyfrin **Solodit** (aggregated public smart-contract findings), public advisory databases
+(GHSA, CVE, OSV) and the program's disclosure history.
+A `duplicate`/`likely-duplicate` verdict sends a lead back to find what is different about it. This
+check drops nothing itself: a candidate is dropped only at the proof stage (Phases 5–6 of
+`systematic-attacking`), for a quoted reason.
 **Governing method:** the dedup gate of `systematic-attacking` (Phase 1 + pre-submit).
 
 ## Method
@@ -29,8 +28,7 @@ and the single Phase-5 candidate-kill point, is owned by `shared/modes/bounty.md
 3. Classify: `novel` / `variant-of-known` (cite the closest prior finding + what differs) /
    `likely-duplicate` / `duplicate`. Composite chains get a *separate* verdict — a chain of known
    primitives can still be a novel composition, and a novel-looking chain can be a known composite.
-4. Return the novelty verdict with evidence; do not kill or demote - that is the campaign's call
-   (`shared/modes/bounty.md`, Phase 5). An exact collision leaves the active queue but is preserved
+4. Return the novelty verdict with evidence; do not drop the lead yourself. An exact collision leaves the active queue but is preserved
    as an inner-link primitive for the chainer ('differentiate, don't veto'). For `variant-of-known`,
    document the delta that makes it independently submittable.
 5. Refresh the check immediately before submission (new disclosures land daily); attach the dated
@@ -38,7 +36,7 @@ and the single Phase-5 candidate-kill point, is owned by `shared/modes/bounty.md
 
 ## Acceptance
 - Every lead carries a dated novelty verdict with the prior-art sources queried named.
-- Every lead carries a dated novelty verdict before deep effort; disposition (kill/demote) is the
-  campaign's Phase-5 decision, not this gate's, and exact collisions are preserved as chain primitives.
+- Every lead carries a dated novelty verdict before deep effort; whether to drop it is
+  decided at the proof stage, not here, and exact collisions are preserved as chain primitives.
 - The pre-submit refresh is recorded with its date; a failed prior-art service attempt is logged as
   `needs_tool` — even when the manual search succeeded — never silently skipped.

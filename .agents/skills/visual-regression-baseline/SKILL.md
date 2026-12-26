@@ -15,7 +15,7 @@ vs. accidental drift — a deterministic diff, not a screenshot glance.
    breakpoints (mobile/tablet/desktop), theme variants (light/dark), and salient interaction states
    (hover/focus/error/empty/loading). Each entry is one named, reproducible capture.
 2. **Establish the baseline.** On the known-good build, capture each entry to an immutable, named reference
-   (via `chrome-devtools`/`playwright` `take_screenshot`/`browser_take_screenshot`, fresh Chrome). Record the
+   (via `chrome-devtools`/`playwright` `take_screenshot`/`browser_take_screenshot`, in a fresh profile, never a signed-in one). Record the
    capture conditions with it: viewport size, device-scale factor, color scheme, locale, and the app
    build/commit. A baseline without its conditions is not a baseline.
 3. **Neutralize non-determinism BEFORE diffing.** Freeze or mask sources of pixel noise that are not the
@@ -47,8 +47,8 @@ vs. accidental drift — a deterministic diff, not a screenshot glance.
   until reviewed, and a masked/tolerated delta is documented, not hidden.
 
 ## When to invoke
-- The S4 required visual-verify gate of `project/web-app` and `project/game-production` (and any card that must
-  judge a UI/render change).
+- The visual check of a web app or game before it is accepted (and any other work that must judge a UI/render
+  change).
 
 ## When NOT to invoke
 - No visual surface under test (headless/backend-only work).

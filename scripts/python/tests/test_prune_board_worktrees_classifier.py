@@ -134,6 +134,8 @@ class PromotionTests(unittest.TestCase):
 # status. No shell cleanup flag is used; every mutation boundary is replaced.
 CLEANUP_HARNESS = r'''
 import ast, json, pathlib, sys, types
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parents[1] / "scripts/python"))
+from disk_hygiene import check_wallet_entries, Retained
 source = pathlib.Path(sys.argv[1]).read_text().split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
 tree = ast.parse(source)
 start = next(i for i, node in enumerate(tree.body)
@@ -187,12 +189,52 @@ def prepare_removal(wt):
     assert cases[wt.name] != "unsafe", "unsafe worktree reached chmod"
     if cases[wt.name] == "chmod-failed":
         raise OSError("fixture chmod denied")
+    if cases[wt.name] == "late-wallet":
+        (wt / "wallet.enc").write_bytes(b"wallet appeared during preflight")
     return 0
 report = next(node for node in tree.body
               if isinstance(node, ast.FunctionDef) and node.name == "report_repos")
-exec(compile(ast.Module(body=[report], type_ignores=[]), sys.argv[1], "exec"))
+wallet_guard = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "wallet_safe")
+exec(compile(ast.Module(body=[report, wallet_guard], type_ignores=[]), sys.argv[1], "exec"))
 exec(compile(ast.Module(body=tree.body[start:], type_ignores=[]), sys.argv[1], "exec"))
 '''
+
+
+class WalletScanTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="prune-wallet-scan-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_shared_name_rule_covers_nested_files_and_an_empty_wallet_home(self):
+        from disk_hygiene import check_wallet_entries, Retained
+
+        for name in ("wallet.key", "wallet.enc", "wallet-key-x", "test.gloam.enc",
+                     "login.keychain-db", ".oak"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.root) as candidate:
+                path = Path(candidate) / "one/two/three" / name
+                path.parent.mkdir(parents=True)
+                if name == ".oak":
+                    path.mkdir()
+                else:
+                    path.write_bytes(b"fixture")
+                with self.assertRaisesRegex(Retained, "protected wallet entry"):
+                    check_wallet_entries(Path(candidate))
+        check_wallet_entries(self.root)  # Empty-tree control after fixtures close.
+
+    def test_scan_error_raises_instead_of_reporting_no_wallet(self):
+        from disk_hygiene import check_wallet_entries
+
+        check_wallet_entries(self.root)
+
+        def unreadable(*args, **kwargs):
+            kwargs["onerror"](PermissionError("fixture unreadable subtree"))
+            return iter(())
+
+        with mock.patch("disk_hygiene.os.fwalk", side_effect=unreadable):
+            with self.assertRaisesRegex(OSError, "fixture unreadable subtree"):
+                check_wallet_entries(self.root)
 
 
 class PreservationTests(unittest.TestCase):
@@ -209,8 +251,9 @@ class PreservationTests(unittest.TestCase):
         self.out = self.root / "rescued"
         self.dest = self.out / "TASK-test/d-1234/only-result"
         self.ns = {name: __import__(name) for name in ("os", "stat", "shutil", "hashlib", "pathlib", "json", "tempfile")}
-        from disk_hygiene import RESCUE_BULK_NAMES
+        from disk_hygiene import RESCUE_BULK_NAMES, RESCUE_BULK_PATHS
         self.ns["RESCUE_BULK_NAMES"] = RESCUE_BULK_NAMES
+        self.ns["RESCUE_BULK_PATHS"] = RESCUE_BULK_PATHS
         self.ns["residue"] = lambda wt: [(self.src, "file")]
         nodes = [node for node in TREE.body if isinstance(node, ast.FunctionDef)
                  and node.name in ("_digest", "rescue_selection", "preserve")]
@@ -225,7 +268,7 @@ class PreservationTests(unittest.TestCase):
         self.assertTrue(self.preserve(verify_only=True))
 
     def test_bulk_manifest_failure_or_changed_size_retains_source(self):
-        bulk = self.wt / "dist/bundle"
+        bulk = self.wt / "__pycache__/bundle"
         bulk.parent.mkdir()
         bulk.write_bytes(b"build output")
         self.ns["residue"] = lambda wt: [(self.src, "file"), (bulk, "file")]
@@ -240,7 +283,7 @@ class PreservationTests(unittest.TestCase):
         self.assertTrue(self.src.exists())
 
     def test_manifest_symlink_is_not_overwritten(self):
-        bulk = self.wt / "dist/bundle"
+        bulk = self.wt / "__pycache__/bundle"
         bulk.parent.mkdir()
         bulk.write_bytes(b"build output")
         self.ns["residue"] = lambda wt: [(self.src, "file"), (bulk, "file")]
@@ -291,9 +334,10 @@ class CleanupStatusTests(unittest.TestCase):
                                  "retained fixture")
             return result
 
-    def test_all_refusals_are_reported_before_nonzero_exit(self):
+    def test_all_refusals_are_reported_and_are_not_a_failure(self):
         result = self.run_tail({"d-1": "refused", "d-2": "refused"})
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("kept for safety: 2 folder(s); failed: 0", result.stdout)
         self.assertEqual(result.stdout.count("RETAINED (git refused removal)"), 2)
         self.assertIn("fixture refusal: d-1", result.stdout)
         self.assertIn("fixture refusal: d-2", result.stdout)
@@ -319,6 +363,14 @@ class CleanupStatusTests(unittest.TestCase):
         self.assertIn("pruned 2;", result.stdout)
         self.assertNotIn("RETAINED", result.stdout)
 
+    def test_wallet_appearing_during_preflight_retains_only_that_candidate(self):
+        result = self.run_tail({"d-1": "late-wallet", "d-2": "success"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RETAINED (wallet protection)", result.stdout)
+        self.assertNotIn("REMOVE d-1", result.stdout)
+        self.assertIn("REMOVE d-2", result.stdout)
+        self.assertIn("pruned 1;", result.stdout)
+
     def test_no_candidates_control_exits_zero(self):
         result = self.run_tail({})
         self.assertEqual(result.returncode, 0)
@@ -326,7 +378,7 @@ class CleanupStatusTests(unittest.TestCase):
 
     def test_owner_change_and_permission_failure_retain_without_removal(self):
         result = self.run_tail({"d-1": "unresolved", "d-2": "chmod-failed"})
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 0)
         self.assertIn("fixture owner changed", result.stdout)
         self.assertIn("fixture chmod denied", result.stdout)
         self.assertNotIn("REMOVE", result.stdout)

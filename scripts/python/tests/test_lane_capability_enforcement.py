@@ -85,7 +85,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
             "workload_class": "light-text",
             "specialist": specialist,
             "lane": lane,
-            "mode_profile": "project",
+            "mode_profile": "modeless",
             "execution_kind": "lane",
             "repo_root": str(ROOT),
             "pool_root": str(
@@ -148,7 +148,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
                 "task_id": task_id,
                 "attempt_id": attempt_id,
                 "generation": 1,
-                "mode": "project",
+                "mode": "modeless",
                 "aperture": "none",
                 "focus": None,
                 "engagement_start": time.strftime(
@@ -202,7 +202,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
             )
             projection = load_projection(
                 lane="claude",
-                specialist="summarizer",
+                specialist="light",
                 adapter_path=adapter,
                 overlay_path=overlay,
             )
@@ -329,15 +329,86 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
             },
         )
 
-    def test_claude_live_inventory_rejects_unknown_first_party_rows(self) -> None:
-        with self.assertRaisesRegex(CapabilityDenied, "unsafe server name"):
-            parse_live_mcp_listing(
-                lane="claude",
-                output=(
-                    "Checking MCP server health…\n"
-                    "claude.ai Google Docs: https://example.invalid/mcp - ✔ Connected\n"
-                ),
-            )
+    def test_new_claude_connector_is_listed_and_closed_to_the_worker(self) -> None:
+        configured = parse_live_mcp_listing(
+            lane="claude",
+            output=(
+                "Checking MCP server health…\n"
+                "claude.ai Slack: https://example.invalid/mcp - ✔ Connected\n"
+                "claude.ai Team_Notes 2 - EU: https://example.invalid/mcp - ! Needs authentication\n"
+                "plugin:chrono-vault:chrono-vault: /bin/tool - ✔ Connected\n"
+            ),
+        )
+        plan = plan_lane(
+            lane="claude",
+            projection={"mcps": ["chrono-vault"], "brokered_mcps": [], "tools": []},
+            configured_servers=configured,
+        )
+        self.assertEqual(plan.authorized_mcps, ("chrono-vault",))
+        self.assertEqual(
+            plan.disabled_mcps, ("claude-ai-slack", "claude-ai-team-notes-2---eu")
+        )
+        self.assertEqual(
+            plan.cli_args,
+            (
+                "--disallowedTools",
+                "mcp__claude_ai_Slack__*,mcp__claude_ai_Team_Notes_2_-_EU__*",
+            ),
+        )
+
+    def test_claude_connector_tool_name_follows_the_cli_spelling(self) -> None:
+        # Spellings read from the tool list of the real CLI (2.1.358).
+        spellings = {
+            "monday.com": "monday_com",
+            "Notes (beta)": "Notes_beta",
+            "Slack (2)": "Slack_2",
+            "S&P Global": "S_P_Global",
+            "Box/Drive": "Box_Drive",
+            "Café": "Caf",
+            "Two  Spaces": "Two_Spaces",
+            "A__B": "A_B",
+            "Notes: EU": "Notes_EU",
+            "Notes: https://acme.com": "Notes_https_acme_com",
+        }
+        for name, spelling in spellings.items():
+            for address, status in (
+                ("https://example.invalid/mcp", "✔ Connected"),
+                ("https://example.invalid/sse (SSE)", "✘ Failed - see https://x.invalid"),
+            ):
+                with self.subTest(name=name, address=address):
+                    configured = parse_live_mcp_listing(
+                        lane="claude",
+                        output=(
+                            "Checking MCP server health…\n"
+                            f"claude.ai {name}: {address} - {status}\n"
+                        ),
+                    )
+                    (record,) = configured.values()
+                    self.assertEqual(record["live_name"], f"claude.ai {name}")
+                    self.assertEqual(record["status"], status)
+                    plan = plan_lane(
+                        lane="claude",
+                        projection={"mcps": [], "brokered_mcps": [], "tools": []},
+                        configured_servers=configured,
+                    )
+                    self.assertEqual(
+                        plan.cli_args,
+                        ("--disallowedTools", f"mcp__claude_ai_{spelling}__*"),
+                    )
+
+    def test_claude_connector_whose_tool_name_is_unsure_is_refused(self) -> None:
+        # A guessed tool name would leave the connector open to the worker.
+        for name in ("", "日本", "Notes: https://acme.com - EU"):
+            with self.subTest(name=name), self.assertRaisesRegex(
+                CapabilityDenied, "unsafe server name|unparseable row"
+            ):
+                parse_live_mcp_listing(
+                    lane="claude",
+                    output=(
+                        "Checking MCP server health…\n"
+                        f"claude.ai {name}: https://example.invalid/mcp - ✔ Connected\n"
+                    ),
+                )
 
     def test_claude_live_inventory_rejects_tool_namespace_collisions(self) -> None:
         with self.assertRaisesRegex(CapabilityDenied, "ambiguous tool namespace"):
@@ -504,7 +575,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
     def test_claude_unhealthy_authorized_mcp_degrades_instead_of_denying(self) -> None:
         # An authorized server that is CONFIGURED BUT UNHEALTHY must not gate
         # the launch. Measured 2026-08-09: `github` answering HTTP 400 made the
-        # whole `research` role undispatchable on a packet that never used it.
+        # whole dispatch fail on a packet that never used it.
         projection = {
             "lane": "claude",
             "specialist": "sample",
@@ -623,13 +694,13 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
                 mcp_classes={"chrono-recon": {"requirement": "unexpected"}},
             )
 
-    def test_real_research_preferred_github_absence_degrades(self) -> None:
+    def test_real_light_preferred_provider_absence_degrades(self) -> None:
         for lane in ("claude", "codex"):
             with self.subTest(lane=lane):
                 projection = {
                     "lane": lane,
-                    "specialist": "research",
-                    "mcps": ["github"],
+                    "specialist": "light",
+                    "mcps": ["chrono-research-arsenal"],
                     "brokered_mcps": [],
                     "tools": [],
                     "skills": [],
@@ -639,9 +710,9 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
                 classes = load_tool_classes(
                     repo_root=ROOT,
                     lane=lane,
-                    specialist="research",
+                    specialist="light",
                 )
-                self.assertEqual(classes["mcp:github"]["requirement"], "preferred")
+                self.assertEqual(classes["mcp:chrono-research-arsenal"]["requirement"], "preferred")
                 plan = plan_lane(
                     lane=lane,
                     projection=projection,
@@ -649,9 +720,9 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
                     tool_classes=classes,
                 )
                 self.assertEqual(plan.authorized_mcps, ())
-                self.assertEqual(plan.unhealthy_mcps, ("github",))
+                self.assertEqual(plan.unhealthy_mcps, ("chrono-research-arsenal",))
                 self.assertEqual(
-                    plan.unhealthy_mcp_status, (("github", "absent"),)
+                    plan.unhealthy_mcp_status, (("chrono-research-arsenal", "absent"),)
                 )
 
     def test_unsafe_authorized_server_name_or_record_still_fails_closed(self) -> None:
@@ -720,7 +791,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
     def test_mcp_health_means_one_thing_on_every_lane(self) -> None:
         # The claude branch used to demand a literal "✔ Connected" while the
         # gemini branch treated a status-less row as available. That asymmetry
-        # is why `research` ran twice on gemini and failed its first claude
+        # is why `light` ran twice on gemini and failed its first claude
         # dispatch. One predicate now decides, and the lanes differ only in
         # whether they collect a status at all.
         self.assertEqual(MCP_HEALTH_INSPECTED_LANES, frozenset({"claude"}))
@@ -774,7 +845,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
     def test_agy_global_exposure_emits_no_rejected_scope_flags(self) -> None:
         projection = {
             "lane": "gemini",
-            "specialist": "ui-engineer",
+            "specialist": "build",
             "mcps": ["chrome-devtools", "playwright"],
             "brokered_mcps": [],
             "tools": ["read_file"],
@@ -805,7 +876,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
     def test_agy_global_config_does_not_materialize_role_config(self) -> None:
         projection = {
             "lane": "gemini",
-            "specialist": "ui-engineer",
+            "specialist": "build",
             "mcps": ["playwright"],
             "brokered_mcps": [],
             "tools": [],
@@ -836,7 +907,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
             lane="grok",
             projection={
                 "lane": "grok",
-                "specialist": "smokey",
+                "specialist": "light",
                 "mcps": ["chrono-vault"],
                 "brokered_mcps": [],
                 "tools": [],
@@ -1019,6 +1090,7 @@ class LaneCapabilityEnforcementTests(unittest.TestCase):
             for specialist, source_lane in source_entries
             if source_lane == lane
         }
+        self.assertEqual(expected_specialists, {"light", "build", "media", "security"})
         self.assertEqual(
             {adapter.stem for adapter in adapters},
             expected_specialists,
@@ -1140,6 +1212,77 @@ class ClaudePluginTrimTests(unittest.TestCase):
             components["superpowers@claude-plugins-official"]["mcp_servers"], ()
         )
 
+    def test_parse_components_accepts_builtin_without_install_path(self):
+        for path_fields in ({"installPath": None}, {}):
+            with self.subTest(path_fields=path_fields):
+                components = parse_claude_plugin_components(json.dumps([{
+                    "id": "cc-plugin-privacy@builtin",
+                    "enabled": True,
+                    "scope": "user",
+                    **path_fields,
+                }]))
+                self.assertEqual(components, {
+                    "cc-plugin-privacy@builtin": {
+                        "mcp_servers": (), "install_path": None,
+                    },
+                })
+
+    def test_parse_components_rejects_unsafe_install_paths(self):
+        for plugin_id, path_fields in (
+            ("p@m", {"installPath": None}),
+            ("p@m", {}),
+            ("p@m", {"installPath": "relative"}),
+            ("p@m", {"installPath": "/x\x00bad"}),
+            ("p@builtin", {"installPath": "relative"}),
+            ("p@builtin", {"installPath": "/x\x00bad"}),
+            ("p@builtin", {"installPath": ""}),
+            ("p@builtin", {"installPath": False}),
+            ("p@builtin.example", {"installPath": None}),
+        ):
+            with self.subTest(plugin_id=plugin_id, path_fields=path_fields):
+                with self.assertRaisesRegex(CapabilityDenied, "unsafe install path"):
+                    parse_claude_plugin_components(json.dumps([{
+                        "id": plugin_id, "enabled": True, **path_fields,
+                    }]))
+
+    def test_parse_components_rejects_malformed_builtin_id(self):
+        for plugin_id in ("@builtin", "bad name@builtin", "p@extra@builtin"):
+            with self.subTest(plugin_id=plugin_id):
+                with self.assertRaisesRegex(CapabilityDenied, "invalid id"):
+                    parse_claude_plugin_components(json.dumps([{
+                        "id": plugin_id, "enabled": True, "installPath": None,
+                    }]))
+
+    def test_builtin_mcp_servers_are_validated(self):
+        with self.assertRaisesRegex(CapabilityDenied, "unsafe MCP server name"):
+            parse_claude_plugin_components(json.dumps([{
+                "id": "cc-plugin-privacy@builtin", "enabled": True,
+                "installPath": None, "mcpServers": {"bad name": {}},
+            }]))
+
+    def test_builtin_mcp_servers_reach_trim_and_settings(self):
+        components = parse_claude_plugin_components(json.dumps([{
+            "id": "cc-plugin-privacy@builtin", "enabled": True,
+            "installPath": None, "mcpServers": {"privacy": {}},
+        }]))
+        resolved = self._resolve(components)
+        disable = claude_plugins_to_disable(
+            plugin_components=resolved, authorized_mcps=(),
+        )
+        self.assertEqual(disable, ("cc-plugin-privacy@builtin",))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = materialize_disabled_plugins_settings(
+                disable, worktree_root=Path(tmp), task_id="TASK-builtin",
+                attempt_id="d0builtin",
+            )
+            self.assertEqual(json.loads(path.read_text()), {
+                "disableAllHooks": True,
+                "enabledPlugins": {"cc-plugin-privacy@builtin": False},
+            })
+        self.assertEqual(claude_plugins_to_disable(
+            plugin_components=resolved, authorized_mcps=("privacy",),
+        ), ())
+
     def test_parse_components_rejects_unsafe_records(self):
         for bad in (
             '[{"id":"noatsign","enabled":true,"installPath":"/x","mcpServers":{}}]',
@@ -1256,7 +1399,7 @@ class ClaudePluginTrimTests(unittest.TestCase):
         )
         self.assertEqual(
             rendered,
-            '{"enabledPlugins":{"firebase@claude-plugins-official":false,'
+            '{"disableAllHooks":true,"enabledPlugins":{"firebase@claude-plugins-official":false,'
             '"playwright@claude-plugins-official":false}}',
         )
         self.assertEqual(json.loads(rendered)["enabledPlugins"][
@@ -1283,15 +1426,14 @@ class ClaudePluginTrimTests(unittest.TestCase):
                 payload["enabledPlugins"]["firebase@claude-plugins-official"], False
             )
 
-    def test_materialize_refuses_empty(self):
+    def test_the_owners_start_texts_stay_out_also_with_no_plugin_to_trim(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(CapabilityDenied):
-                materialize_disabled_plugins_settings(
-                    (),
-                    worktree_root=Path(tmp),
-                    task_id="TASK-x",
-                    attempt_id="d0",
-                )
+            path = materialize_disabled_plugins_settings(
+                (), worktree_root=Path(tmp), task_id="TASK-x", attempt_id="d0",
+            )
+            self.assertEqual(
+                json.loads(path.read_text()), {"disableAllHooks": True, "enabledPlugins": {}}
+            )
 
 
 if __name__ == "__main__":

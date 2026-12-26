@@ -366,8 +366,8 @@ class ProductHygieneGateTests(unittest.TestCase):
 
     def test_current_drift_documentation_passes_but_stale_names_and_fill_values_fail(self) -> None:
         self._track(
-            "docs/adding-a-specialist.md",
-            "Also validated: no `<FILL:...>` placeholders remain, and every skill exists.\n",
+            "docs/model-runtime-map.md",
+            "The four work types are light, build, media and security.\n",
         )
         self._track(
             "shared/current-tools.md",

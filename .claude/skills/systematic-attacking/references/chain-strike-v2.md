@@ -1,9 +1,7 @@
 # chain-strike v2 — the Chaining method
 
 Reference doc for **Phase 4 (Chaining)** of the `systematic-attacking` skill. This is the
-rewritten successor to the standalone `chain-strike` skill, reconciled per two independent
-advisory reviews (Sol / gpt-5.6 and Fable) and the design in
-`docs/2026-07-25-systematic-attacking-and-mode-consolidation-spec.md` §B.3.
+rewritten successor to an older standalone `chain-strike` skill.
 
 It is **target-agnostic**. It defines *how* to compose attacker primitives into a proven,
 maximum-blast-radius chain; it does **not** carry the domain checklists (those live in the
@@ -12,8 +10,8 @@ never copies them).
 
 > **Do not redefine "finding" here.** This doc uses the host skill's one vocabulary:
 > **primitive** (a bounded attacker capability or environmental fact — carries *capability,
-> not severity*), **lead** ("there may be impact here"), **candidate** (a lead/primitive-path
-> whose PoC + negative control pass in a sandbox), **finding** (a candidate reproduced
+> not severity*), **lead** ("there may be impact here"), **candidate** (a composed
+> chain that reaches an accepted impact, not proven yet), **finding** (a candidate reproduced
 > end-to-end, negative-controlled, over the impact bar, cross-family reproduced). **Only
 > findings carry CVSS and may be submitted.** If any word here seems to conflict with the
 > host `SKILL.md`, the host wins.
@@ -22,24 +20,23 @@ never copies them).
 
 ## 0. What this replaces, and what it keeps
 
-The original `chain-strike` was **not sufficient** as the Chaining phase (unanimous across
-both advisors). This v2 keeps what worked and rips out the spine that produced duplicate,
-severity-laundered submissions.
+The original `chain-strike` was **not sufficient** as the Chaining phase. This v2 keeps the good parts
+and drops those that invite duplicates and inflated severity.
 
-**Keep (≈60%):**
+**Kept:**
 - The core question — *does A **enable / supply / amplify** B?* — as the driver of composition.
 - Pattern tables **as prompts** (hypothesis seeds), never as a severity scoresheet.
 - The demand for **end-to-end reproduction** of the whole chain, not per-link hand-waving.
 - The anti-pattern instinct (forced chains, theoretical chains, duplicate-root-cause) — now expanded.
 
-**Subtract (the failure spine):**
+**Dropped:**
 - Any *independent* definition of "a finding" (the host owns it).
 - **Per-item severity** and **severity arithmetic** ("Medium + Low → Critical"). Forbidden. There
   is no severity until one score at the realized terminus.
 - The **pairwise N×N matrix** ("is A related to B?"). "Related to" is not an edge.
 - A standalone `attack-chains.md` output. Output conforms to the host candidate/finding artifact.
 
-**Add (the new spine):** typed primitives incl. environmental ones · a typed directed
+**Added:** typed primitives incl. environmental ones · a typed directed
 dependency **graph** whose edges are falsifiable proof obligations · impact-first
 **bidirectional** search to the *shortest reliable* path · **causal** negative controls at
 link and chain level · **chain-level dedup** · bounded chaining · one terminus score.
@@ -254,11 +251,6 @@ lowers the success rate or reaches out of scope, it makes the submission *weaker
 <a id="terminal-impact"></a>
 ## 7. Terminal impact — score once, from the terminus (depth discipline)
 
-*(This section folds in the `chain-impact-rescore` method as content. Existing references may
-retarget the `#terminal-impact` anchor. That standalone skill is retired and no longer loadable —
-its file now sits at `shared/skills/_retired/chain-impact-rescore.md`, and its method was also
-merged into the live `chain-construct` skill. The method is absorbed here, not owned here.)*
-
 The depth axis of chaining: **every primitive is a link, never a terminus.** A defense that kills
 a primitive *in isolation* routinely falls when a separate primitive forces its precondition —
 isolation-review misses chains by construction. So for each primitive — **including criticals** —
@@ -279,7 +271,7 @@ keep asking *what does this enable next?* until you hit real terminal impact.
 **Score once, at the end.** The chain's severity **is its realized terminus** — never the sum,
 average, or max of its links. State the terminal impact concretely: *whose* funds, *how much*,
 *how repeatably*, at *what privilege*. Scoring happens once, in host Phase 6, from that terminus
-(never summed). This is the depth analogue of the impact bar and feeds impact-validator G1.
+(never summed). This is the depth analogue of the impact bar and feeds G1.
 
 **Terminal-impact gate:** a chain is submittable only when it **ends** in funds-moved /
 secret-read / user-data-accessed / code-executed / cross-tenant compromise at scale /
@@ -292,17 +284,12 @@ breaks and why. **Reachability, disclosure, "could-lead-to" are not termini.**
 <a id="coverage-map"></a>
 ## 8. Coverage map — breadth over the terminus set
 
-*(This section folds in the `attack-coverage-map` method as content, re-anchored from detection
-coverage to **offensive** coverage. Existing references may retarget the `#coverage-map` anchor.
-That standalone skill is retired (2026-08-19) and no longer loadable — its file now sits at
-`shared/skills/_retired/attack-coverage-map.md`. The method is absorbed here.)*
-
 Depth (§7) chases one primitive down. **Breadth** asks: across the *whole* authorized
 HIGH/CRIT terminus set, which termini do we already have a path to, and where are the gaps worth
 the next unit of effort? This keeps the campaign from over-investing one path while a shorter one
 sits unexplored.
 
-**Method (adapted from the coverage-map skill):**
+**Method:**
 1. **Choose the reference set** — the in-scope HIGH/CRIT termini (from host Phase 2's pre-registered
    impact bar), optionally cross-referenced to a TTP matrix (ATT&CK / the program's technique set)
    so the breadth is systematic, not ad-hoc.
@@ -458,7 +445,7 @@ it counts. Default to skepticism:
 
 ## 12. Anti-patterns (expanded)
 
-Kill any chain exhibiting these. The first three are inherited from `chain-strike` v1; the rest are
+Do not promote a chain that shows any of these. The first three are inherited from `chain-strike` v1; the rest are
 the v2 additions that block the characteristic false-submit.
 
 **Inherited:**

@@ -32,7 +32,6 @@ mkdir -p \
     "$TEST_REPO/bin" \
     "$TEST_REPO/scripts/hooks" \
     "$TEST_REPO/scripts/python" \
-    "$TEST_REPO/shared/capabilities/project" \
     "$TEST_REPO/shared/registries"
 cp "$ROOT/.githooks/pre-commit" "$TEST_REPO/.githooks/pre-commit"
 cp "$ROOT/scripts/hooks/pre-commit" "$TEST_REPO/scripts/hooks/pre-commit"
@@ -95,8 +94,8 @@ fi
 
 # A staged capability change must run the validator and its self-test exactly.
 printf '%s\n' '# staged capability fixture' \
-    > "$TEST_REPO/shared/capabilities/project/selftest.md"
-git -C "$TEST_REPO" add shared/capabilities/project/selftest.md
+    > "$TEST_REPO/shared/registries/selftest.md"
+git -C "$TEST_REPO" add shared/registries/selftest.md
 (
     cd "$TEST_REPO"
     : > "$SPECIALIST_CALL_LOG"

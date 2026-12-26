@@ -83,27 +83,27 @@ def _result_hash(result: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- #
 class LineageTests(unittest.TestCase):
     def test_root_lineage_seeds_and_includes_requester_in_visited(self) -> None:
-        root = root_lineage("TASK-P", "backend-engineer")
+        root = root_lineage("TASK-P", "build")
         self.assertEqual(root.originating_parent, "TASK-P")
         self.assertEqual(root.chain_depth, 0)
-        self.assertEqual(root.visited_specialists, ("backend-engineer",))
+        self.assertEqual(root.visited_specialists, ("build",))
         self.assertEqual(root.total_delegations, 0)
 
     def test_advance_rejects_depth_exceeded(self) -> None:
-        root = root_lineage("TASK-P", "backend-engineer")
-        hop1 = advance(root, "database-engineer", DEFAULT_BUDGET)
+        root = root_lineage("TASK-P", "build")
+        hop1 = advance(root, "light", DEFAULT_BUDGET)
         self.assertEqual(hop1.chain_depth, 1)
         with self.assertRaisesRegex(DelegationDenied, "depth"):
-            advance(hop1, "security-analyst", DEFAULT_BUDGET)
+            advance(hop1, "security", DEFAULT_BUDGET)
 
     def test_advance_rejects_cycle_revisit(self) -> None:
-        root = root_lineage("TASK-P", "backend-engineer")
+        root = root_lineage("TASK-P", "build")
         budget = LineageBudget(max_depth=5, max_children_per_delegation=1, max_total_delegations=10)
         with self.assertRaisesRegex(DelegationDenied, "cycle"):
-            advance(root, "backend-engineer", budget)
-        hop1 = advance(root, "database-engineer", budget)
+            advance(root, "build", budget)
+        hop1 = advance(root, "light", budget)
         with self.assertRaisesRegex(DelegationDenied, "cycle"):
-            advance(hop1, "database-engineer", budget)
+            advance(hop1, "light", budget)
 
     def test_advance_rejects_global_budget_exhausted(self) -> None:
         root = root_lineage("TASK-P", "s0")
@@ -122,8 +122,8 @@ class LineageTests(unittest.TestCase):
         cap must still bite on hop 2 even though hop 2's "parent" (the
         child task from hop 1) is a different task than the root."""
         budget = LineageBudget(max_depth=2, max_children_per_delegation=1, max_total_delegations=1)
-        root = root_lineage("TASK-ROOT", "backend-engineer")
-        hop1 = advance(root, "database-engineer", budget)
+        root = root_lineage("TASK-ROOT", "build")
+        hop1 = advance(root, "light", budget)
         self.assertEqual(hop1.total_delegations, 1)
         # Round-trip through JSON exactly as it would cross a process/lane boundary.
         carried = lineage_mod.lineage_from_dict(json.loads(json.dumps(lineage_mod.lineage_to_dict(hop1))))
@@ -132,7 +132,7 @@ class LineageTests(unittest.TestCase):
         # not the root), must still be denied: total_delegations is GLOBAL,
         # not reset because the acting parent changed.
         with self.assertRaisesRegex(DelegationDenied, "budget"):
-            advance(carried, "security-analyst", budget)
+            advance(carried, "security", budget)
 
     def test_lineage_from_dict_rejects_a_forged_negative_lineage(self) -> None:
         """REJECT defect 1 (HIGH), repro 2: codex admitted a JSON lineage with
@@ -143,7 +143,7 @@ class LineageTests(unittest.TestCase):
         forged = {
             "originating_parent": "TASK-P",
             "chain_depth": -100,
-            "visited_specialists": ["backend-engineer"],
+            "visited_specialists": ["build"],
             "total_delegations": -100,
         }
         with self.assertRaises(DelegationDenied):
@@ -156,14 +156,14 @@ class LineageTests(unittest.TestCase):
         forged = {
             "originating_parent": "TASK-P",
             "chain_depth": 0,
-            "visited_specialists": ["backend-engineer", "database-engineer", "security-analyst"],
+            "visited_specialists": ["build", "light", "security"],
             "total_delegations": 0,
         }
         with self.assertRaises(DelegationDenied):
             lineage_mod.lineage_from_dict(forged)
 
     def test_lineage_sha256_detects_tamper(self) -> None:
-        root = root_lineage("TASK-P", "backend-engineer")
+        root = root_lineage("TASK-P", "build")
         digest = lineage_sha256(root)
         tampered = DelegationLineage(
             originating_parent=root.originating_parent,
@@ -230,7 +230,7 @@ class CoordinationStoreTests(unittest.TestCase):
         self.state_dir = Path(self.temp_dir.name) / "_state"
         self.clock = MutableClock(1_000.0)
         self.store = CoordinationStore(state_dir=self.state_dir, clock=self.clock)
-        self.root = root_lineage("TASK-P", "backend-engineer")
+        self.root = root_lineage("TASK-P", "build")
         self.authority = _authority(read_paths=("/repo/a",), data_class="internal")
 
     def _checkpoint(self, **overrides: Any):
@@ -238,8 +238,8 @@ class CoordinationStoreTests(unittest.TestCase):
             parent_task_id="TASK-P",
             parent_attempt_id="d-aaaa",
             parent_generation=1,
-            requester_specialist="backend-engineer",
-            target_specialist="database-engineer",
+            requester_specialist="build",
+            target_specialist="light",
             question="What is the current schema for the users table?",
             lineage=self.root,
             budget=DEFAULT_BUDGET,
@@ -347,14 +347,14 @@ class CoordinationStoreTests(unittest.TestCase):
             )
 
     def test_sweep_expired_does_not_touch_settled_or_cancelled(self) -> None:
-        settled = self._checkpoint(target_specialist="database-engineer", ttl_seconds=10)
+        settled = self._checkpoint(target_specialist="light", ttl_seconds=10)
         self.store.dispatched(settled["delegation_id"])
         settled_payload = {"status": "complete"}
         self.store.inject_result(
             settled["delegation_id"], parent_generation=1,
             result=settled_payload, result_sha256=_result_hash(settled_payload),
         )
-        cancelled = self._checkpoint(target_specialist="security-analyst", ttl_seconds=10)
+        cancelled = self._checkpoint(target_specialist="security", ttl_seconds=10)
         self.store.cancel(cancelled["delegation_id"], reason="operator abort")
         self.clock.value = 1_500.0
         expired = self.store.sweep_expired()
@@ -416,8 +416,8 @@ class CoordinationStoreTests(unittest.TestCase):
                 parent_task_id="TASK-CHILD-1",  # a DIFFERENT acting parent than the root
                 parent_attempt_id="d-bbbb",
                 parent_generation=1,
-                requester_specialist="database-engineer",
-                target_specialist="security-analyst",
+                requester_specialist="light",
+                target_specialist="security",
                 question="Another bounded sub-question",
                 lineage=child_lineage,
                 budget=budget,
@@ -426,10 +426,10 @@ class CoordinationStoreTests(unittest.TestCase):
 
     def test_concurrency_cap_blocks_a_second_simultaneous_delegation_from_the_same_acting_parent(self) -> None:
         budget = LineageBudget(max_depth=1, max_children_per_delegation=1, max_total_delegations=5)
-        first = self._checkpoint(target_specialist="database-engineer", budget=budget)
+        first = self._checkpoint(target_specialist="light", budget=budget)
         self.assertEqual(first["state"], "checkpointed")
         with self.assertRaisesRegex(DelegationDenied, "concurrency"):
-            self._checkpoint(target_specialist="security-analyst", budget=budget)
+            self._checkpoint(target_specialist="security", budget=budget)
         # Settling the first frees the slot for a genuinely new delegation.
         self.store.dispatched(first["delegation_id"])
         first_payload = {"status": "complete"}
@@ -437,7 +437,7 @@ class CoordinationStoreTests(unittest.TestCase):
             first["delegation_id"], parent_generation=1,
             result=first_payload, result_sha256=_result_hash(first_payload),
         )
-        second = self._checkpoint(target_specialist="security-analyst", budget=budget)
+        second = self._checkpoint(target_specialist="security", budget=budget)
         self.assertEqual(second["state"], "checkpointed")
 
     def test_child_delegating_further_does_not_consume_its_ancestors_concurrency_slot(self) -> None:
@@ -445,15 +445,15 @@ class CoordinationStoreTests(unittest.TestCase):
         to T1 must NOT block T1 (a different acting parent, same lineage
         root) from independently issuing its own delegation to T2."""
         budget = LineageBudget(max_depth=2, max_children_per_delegation=1, max_total_delegations=5)
-        to_t1 = self._checkpoint(target_specialist="database-engineer", budget=budget)
+        to_t1 = self._checkpoint(target_specialist="light", budget=budget)
         self.assertEqual(to_t1["state"], "checkpointed")  # still in flight for P
         child_lineage = lineage_mod.lineage_from_dict(to_t1["lineage"])
         to_t2 = self.store.checkpoint(
             parent_task_id="TASK-CHILD-T1",
             parent_attempt_id="d-cccc",
             parent_generation=1,
-            requester_specialist="database-engineer",
-            target_specialist="security-analyst",
+            requester_specialist="light",
+            target_specialist="security",
             question="A sub-question from T1",
             lineage=child_lineage,
             budget=budget,
@@ -479,7 +479,7 @@ class CoordinationStoreTests(unittest.TestCase):
                     parent_task_id="TASK-P",
                     parent_attempt_id="d-aaaa",
                     parent_generation=1,
-                    requester_specialist="backend-engineer",
+                    requester_specialist="build",
                     target_specialist=f"specialist-{index:03d}",
                     question=f"question {index}",
                     lineage=self.root,
@@ -523,7 +523,7 @@ class TrustedLedgerRegressionTests(unittest.TestCase):
         # storing its own branch-local total_delegations=1. The trusted
         # ledger must cap admissions at 2 for the whole root, period.
         budget = LineageBudget(max_depth=1, max_children_per_delegation=1, max_total_delegations=2)
-        root = root_lineage("TASK-ROOT", "backend-engineer")
+        root = root_lineage("TASK-ROOT", "build")
         admitted = 0
         denied = 0
         for index in range(3):
@@ -532,7 +532,7 @@ class TrustedLedgerRegressionTests(unittest.TestCase):
                     parent_task_id="TASK-ROOT",
                     parent_attempt_id="d-aaaa",
                     parent_generation=1,
-                    requester_specialist="backend-engineer",
+                    requester_specialist="build",
                     target_specialist=f"sibling-{index:03d}",
                     question=f"sibling question {index}",
                     lineage=root,
@@ -558,13 +558,13 @@ class TrustedLedgerRegressionTests(unittest.TestCase):
         budget = LineageBudget(max_depth=1, max_children_per_delegation=1, max_total_delegations=2)
         denied = 0
         for index in range(3):
-            forged_root = root_lineage(f"forged-origin-{index}", "backend-engineer")
+            forged_root = root_lineage(f"forged-origin-{index}", "build")
             with self.assertRaises(DelegationDenied):
                 self.store.checkpoint(
                     parent_task_id="TASK-ROOT",
                     parent_attempt_id="d-aaaa",
                     parent_generation=1,
-                    requester_specialist="backend-engineer",
+                    requester_specialist="build",
                     target_specialist=f"sibling-{index:03d}",
                     question=f"sibling question {index}",
                     lineage=forged_root,
@@ -583,7 +583,7 @@ class TrustedLedgerRegressionTests(unittest.TestCase):
         forged = DelegationLineage(
             originating_parent="some-other-root",
             chain_depth=1,
-            visited_specialists=("backend-engineer", "database-engineer"),
+            visited_specialists=("build", "light"),
             total_delegations=1,
         )
         budget = LineageBudget(max_depth=2, max_children_per_delegation=1, max_total_delegations=5)
@@ -592,8 +592,8 @@ class TrustedLedgerRegressionTests(unittest.TestCase):
                 parent_task_id="TASK-CHILD-1",
                 parent_attempt_id="d-aaaa",
                 parent_generation=1,
-                requester_specialist="database-engineer",
-                target_specialist="security-analyst",
+                requester_specialist="light",
+                target_specialist="security",
                 question="q",
                 lineage=forged,
                 budget=budget,
@@ -610,13 +610,13 @@ class ContinuationOrderingAndHashRegressionTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.state_dir = Path(self.temp_dir.name) / "_state"
         self.store = CoordinationStore(state_dir=self.state_dir)
-        self.root = root_lineage("TASK-P", "backend-engineer")
+        self.root = root_lineage("TASK-P", "build")
         self.authority = _authority(read_paths=("/repo/a",), data_class="internal")
 
     def _checkpoint(self):
         return self.store.checkpoint(
             parent_task_id="TASK-P", parent_attempt_id="d-aaaa", parent_generation=1,
-            requester_specialist="backend-engineer", target_specialist="database-engineer",
+            requester_specialist="build", target_specialist="light",
             question="q", lineage=self.root, budget=DEFAULT_BUDGET, authority=self.authority,
         )
 
@@ -655,14 +655,14 @@ class IdempotencyGenerationRegressionTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.state_dir = Path(self.temp_dir.name) / "_state"
         self.store = CoordinationStore(state_dir=self.state_dir)
-        self.root = root_lineage("TASK-P", "backend-engineer")
+        self.root = root_lineage("TASK-P", "build")
         self.authority = _authority(read_paths=("/repo/a",), data_class="internal")
 
     def _checkpoint(self, *, parent_attempt_id: str, parent_generation: int):
         return self.store.checkpoint(
             parent_task_id="TASK-P", parent_attempt_id=parent_attempt_id,
             parent_generation=parent_generation,
-            requester_specialist="backend-engineer", target_specialist="database-engineer",
+            requester_specialist="build", target_specialist="light",
             question="identical question", lineage=self.root, budget=DEFAULT_BUDGET,
             authority=self.authority,
         )
@@ -744,10 +744,10 @@ class DelegationIdContainmentRegressionTests(unittest.TestCase):
 
     def test_a_genuine_delegation_id_still_round_trips(self) -> None:
         authority = _authority(read_paths=("/repo/a",), data_class="internal")
-        root = root_lineage("TASK-P", "backend-engineer")
+        root = root_lineage("TASK-P", "build")
         record = self.store.checkpoint(
             parent_task_id="TASK-P", parent_attempt_id="d-aaaa", parent_generation=1,
-            requester_specialist="backend-engineer", target_specialist="database-engineer",
+            requester_specialist="build", target_specialist="light",
             question="q", lineage=root, budget=DEFAULT_BUDGET, authority=authority,
         )
         self.assertEqual(self.store.get(record["delegation_id"])["delegation_id"], record["delegation_id"])
@@ -764,13 +764,13 @@ class TTLValidationRegressionTests(unittest.TestCase):
         self.state_dir = Path(self.temp_dir.name) / "_state"
         self.clock = MutableClock(1_000.0)
         self.store = CoordinationStore(state_dir=self.state_dir, clock=self.clock)
-        self.root = root_lineage("TASK-P", "backend-engineer")
+        self.root = root_lineage("TASK-P", "build")
         self.authority = _authority(read_paths=("/repo/a",), data_class="internal")
 
     def _checkpoint(self, **overrides: Any):
         kwargs: dict[str, Any] = dict(
             parent_task_id="TASK-P", parent_attempt_id="d-aaaa", parent_generation=1,
-            requester_specialist="backend-engineer", target_specialist="database-engineer",
+            requester_specialist="build", target_specialist="light",
             question="q", lineage=self.root, budget=DEFAULT_BUDGET, authority=self.authority,
         )
         kwargs.update(overrides)
@@ -915,7 +915,7 @@ class BoardIntegrationTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.state_dir = Path(self.temp_dir.name) / "_state"
         self.store = CoordinationStore(state_dir=self.state_dir)
-        self.root = root_lineage("TASK-P", "backend-engineer")
+        self.root = root_lineage("TASK-P", "build")
 
     def test_delegation_board_task_is_a_real_board_router_boardtask(self) -> None:
         import board_router as br
@@ -923,7 +923,7 @@ class BoardIntegrationTests(unittest.TestCase):
         authority = _authority(read_paths=("/repo/a",), resources=(("git_refs", "refs/heads/v2"),))
         record = self.store.checkpoint(
             parent_task_id="TASK-P", parent_attempt_id="d-aaaa", parent_generation=1,
-            requester_specialist="backend-engineer", target_specialist="database-engineer",
+            requester_specialist="build", target_specialist="light",
             question="q", lineage=self.root, budget=DEFAULT_BUDGET, authority=authority,
         )
         board_task = coord_mod.delegation_board_task(record)
@@ -948,13 +948,13 @@ class BoardIntegrationTests(unittest.TestCase):
         authority = _authority(read_paths=("/repo/a",), resources=claim)
         record_a = self.store.checkpoint(
             parent_task_id="TASK-P", parent_attempt_id="d-aaaa", parent_generation=1,
-            requester_specialist="backend-engineer", target_specialist="database-engineer",
+            requester_specialist="build", target_specialist="light",
             question="q1", lineage=self.root, budget=DEFAULT_BUDGET, authority=authority,
         )
-        another_root = root_lineage("TASK-Q", "frontend-engineer")
+        another_root = root_lineage("TASK-Q", "media")
         record_b = self.store.checkpoint(
             parent_task_id="TASK-Q", parent_attempt_id="d-bbbb", parent_generation=1,
-            requester_specialist="frontend-engineer", target_specialist="security-analyst",
+            requester_specialist="media", target_specialist="security",
             question="q2", lineage=another_root, budget=DEFAULT_BUDGET, authority=authority,
         )
         task_a = coord_mod.delegation_board_task(record_a)
@@ -975,7 +975,7 @@ class BoardIntegrationTests(unittest.TestCase):
         authority = _authority(read_paths=("/repo/shared.py",))
         record = self.store.checkpoint(
             parent_task_id="TASK-P", parent_attempt_id="d-aaaa", parent_generation=1,
-            requester_specialist="backend-engineer", target_specialist="database-engineer",
+            requester_specialist="build", target_specialist="light",
             question="q1", lineage=self.root, budget=DEFAULT_BUDGET, authority=authority,
         )
         delegation_task = coord_mod.delegation_board_task(record)

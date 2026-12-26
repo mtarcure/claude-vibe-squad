@@ -18,7 +18,7 @@ source "${VAULT_ROOT}/shared/lead-windows.sh"
 
 # Operator-facing lane facts come from the two routing authorities, never from
 # a copied count or list in this banner. If the authorities disagree, print no
-# guessed roster; validate-specialists/doctor will name the underlying defect.
+# guessed list. The routing checks will name the underlying defect.
 routed_lanes_from_map() {
     awk -F '\t' '
         NR == 1 {
@@ -170,25 +170,33 @@ printf '\n'
 if [[ "${ROUTED_LANE_COUNT}" -gt 0 ]]; then
     printf '  %s%s▎ vibe-squad%s  %s· %s lanes standing by%s\n\n' "$CYAN" "$B" "$R" "$DIM" "${ROUTED_LANE_COUNT}" "$R"
 else
-    printf '  %s%s▎ vibe-squad%s  %s· lane roster unavailable%s\n\n' "$CYAN" "$B" "$R" "$DIM" "$R"
+    printf '  %s%s▎ vibe-squad%s  %s· lane list unavailable%s\n\n' "$CYAN" "$B" "$R" "$DIM" "$R"
 fi
 printf '  %sYou are talking to %s%schrono%s%s — the coordinator.%s\n' "$TEXT" "$R" "$CYAN" "$R" "$TEXT" "$R"
 if [[ "${ROUTED_LANE_COUNT}" -gt 0 ]]; then
-    printf '  %sPeers (%s) carry routed specialist work.%s\n\n' "$DIM" "${ROUTED_LANE_LIST}" "$R"
+    printf '  %sChrono sends jobs to %s.%s\n\n' "$DIM" "${ROUTED_LANE_LIST}" "$R"
 fi
 printf '  %s──────────────────────────────────────────────%s\n' "$DIM" "$R"
 printf '  %sfan-out%s  %s"send this to every lane"%s\n'    "$TEXT" "$R" "$DIM" "$R"
 printf '  %sroute%s    %s"ask gemini about X"%s\n'         "$TEXT" "$R" "$DIM" "$R"
 printf '  %sstatus%s   %s"what is each lane on?"%s\n'      "$TEXT" "$R" "$DIM" "$R"
 printf '  %speek%s     %sC-b g key guide (%s / %s) · C-b Space reset · C-b d detach%s\n' "$TEXT" "$R" "$DIM" "${CHRONO_WINDOW}" "${WATCHERS_WINDOW}" "$R"
-printf '  %scancel%s   %sbin/vs-cancel-spawn.sh <attempt.log> — stop one live specialist%s\n' "$TEXT" "$R" "$DIM" "$R"
+printf '  %scancel%s   %sbin/vs-cancel-spawn.sh <attempt.log> — stop one worker%s\n' "$TEXT" "$R" "$DIM" "$R"
 printf '  %s──────────────────────────────────────────────%s\n\n' "$DIM" "$R"
 
 sleep 1
 
-# Launch Claude Code as the coordinator. acceptEdits (not bypass) because the
-# operator watches this pane directly; --add-dir grants the vault. Keep
-# OPENAI_API_KEY (media), drop the rest so Claude uses the Max-plan session.
+# Launch Claude Code as the coordinator in bypassPermissions mode, the operator's
+# choice on 2026-10-28. Under acceptEdits the operator kept replacing this
+# coordinator with a hand-started bypass session, and a hand-started session
+# never writes the coordinator pidfile above, so the board could not reach it.
+# --add-dir grants the vault. Keep OPENAI_API_KEY (media), drop the rest so
+# Claude uses the Max-plan session.
+#
+# Effort is set HERE, at launch: a top-level `effortLevel` in the settings file
+# is ignored by current models. Chrono runs at `high`; its helper agents default
+# to Sonnet at medium through Claude Code's own variables. These are defaults
+# only: a model named when a helper starts still wins, and _FORCE is not set.
 #
 # LIFE-03: when a per-session capture file was prepared, tee claude's stderr
 # into it so the next crash-on-exit leaves a durable trace; the trailing `>&2`
@@ -199,19 +207,27 @@ sleep 1
 # is the unchanged, pre-LIFE-03 launch -- the fail-safe path a broken capture
 # falls back to, so instrumentation can never break the normal launch or exit.
 _vs_exit_log="$(prepare_coordinator_exit_log "${_vs_session}" "${_vs_shape}" "${_vs_target}" "$$" 2>/dev/null || true)"
+# Phone access (Claude Code's Remote Control) from the start, for an owner who wants it:
+# the first line of this private file is the name shown on the phone. No file, no change.
+_vs_remote=""
+IFS= read -r _vs_remote 2>/dev/null < "${CHRONO_REMOTE_CONTROL_FILE:-${VAULT_ROOT}/_state/chrono/remote-control}" || true
 if [[ -n "${_vs_exit_log}" ]]; then
     exec env -u ANTHROPIC_API_KEY -u GEMINI_API_KEY -u GOOGLE_API_KEY \
+        CLAUDE_CODE_SUBAGENT_MODEL=sonnet CLAUDE_CODE_SUBAGENT_EFFORT=medium \
         "${HOME}/.local/bin/claude" \
-            --permission-mode acceptEdits \
+            --permission-mode bypassPermissions \
             --model opus \
-            --effort xhigh \
+            --effort high \
             --add-dir "${VAULT_ROOT}" \
+            ${_vs_remote:+--remote-control "${_vs_remote}"} \
         2> >(tee -a "${_vs_exit_log}" >&2)
 else
     exec env -u ANTHROPIC_API_KEY -u GEMINI_API_KEY -u GOOGLE_API_KEY \
+        CLAUDE_CODE_SUBAGENT_MODEL=sonnet CLAUDE_CODE_SUBAGENT_EFFORT=medium \
         "${HOME}/.local/bin/claude" \
-            --permission-mode acceptEdits \
+            --permission-mode bypassPermissions \
             --model opus \
-            --effort xhigh \
-            --add-dir "${VAULT_ROOT}"
+            --effort high \
+            --add-dir "${VAULT_ROOT}" \
+            ${_vs_remote:+--remote-control "${_vs_remote}"}
 fi

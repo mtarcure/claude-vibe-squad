@@ -28,6 +28,9 @@ from scripts.python.tests.supervisor_lifecycle import (  # noqa: E402
     cleanup_supervisors_before_root,
 )
 import registry_reconciler as rr  # noqa: E402
+from capability_dispatch import resolve_snapshot  # noqa: E402
+from validate_capabilities import policy_fixture  # noqa: E402
+from scripts.python.tests.dispatch_checkout import install_dispatch_assets  # noqa: E402
 from verification_contract import (  # noqa: E402
     derive_verification_contract,
     verification_contract_sha256,
@@ -54,6 +57,7 @@ def envelope(frontmatter: dict[str, str], body: str = "done") -> str:
 
 
 def install_board_rail_fixture(root: Path) -> None:
+    install_dispatch_assets(root)
     for relative in (
         "scripts/python/registry_reconciler.py",
         "scripts/python/repo_root.py",
@@ -155,37 +159,18 @@ class CapabilityDispatchSnapshotTests(ManagedSupervisorTestCase):
 
     def test_degraded_blueprint_requires_exact_typed_acknowledgement(self) -> None:
         root = self._managed_root("capability-inspector-")
-        (root / "shared/registries").mkdir(parents=True)
-        shutil.copy2(
-            REPO_ROOT / "shared/registries/skill-tool-registry.tsv",
-            root / "shared/registries/skill-tool-registry.tsv",
-        )
-        shutil.copy2(
-            REPO_ROOT / "shared/specialist-runtime-map.tsv",
-            root / "shared/specialist-runtime-map.tsv",
-        )
-        card = root / "shared/capabilities/project/degraded-fixture.md"
-        card.parent.mkdir(parents=True)
-        card.write_text(
-            """---
-id: project/degraded-fixture
-mode: project
-title: Degraded fixture
-capability_state: degraded-blueprint
-state_reason: Vercel is not authenticated.
-state_evidence: Unit fixture.
-overlays: []
-gates: []
-cost_note: subscription
----
-| Step | Specialists | Tools `(lane · state · cost_tier)` | Skills `(type)` | Gate / Overlay |
-|---|---|---|---|---|
-| **S0** Intake | `Chrono` | — | — | — |
-| **S3** Produce | `Chrono` | `Vercel` (local · partial · subscription) | — | — |
-| **S7** Capture | `Chrono` | — | — | — |
-""",
+        install_dispatch_assets(root)
+        (root / "shared/registries/skill-tool-registry.tsv").write_text(
+            "name\trecord_kind\ttype\tlanes\tverified_state\tcost_tier\n"
+            "Fixture CLI\ttool\tlocal-cli\tlocal\tpartial\tsubscription\n",
             encoding="utf-8",
         )
+        card = root / "shared/capabilities/modeless/degraded-fixture.md"
+        card.parent.mkdir(parents=True)
+        card.write_text(policy_fixture(
+            "degraded-fixture", "degraded-blueprint",
+            "`Fixture CLI` (local · partial · subscription)",
+        ), encoding="utf-8")
 
         held = subprocess.run(
             [
@@ -194,7 +179,7 @@ cost_note: subscription
                 "--root",
                 str(root),
                 "--mode",
-                "project",
+                "modeless",
                 "--capability",
                 "degraded-fixture",
             ],
@@ -209,7 +194,7 @@ cost_note: subscription
                 "--root",
                 str(root),
                 "--mode",
-                "project",
+                "modeless",
                 "--capability",
                 "degraded-fixture",
                 "--ack",
@@ -225,21 +210,24 @@ cost_note: subscription
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertEqual(json.loads(allowed.stdout)["dispatch_decision"], "allow")
 
-    def test_actual_dispatch_injects_and_registers_snapshot(self) -> None:
+    def test_inspection_pins_the_card_but_dispatch_cannot_assume_its_authority(self) -> None:
         root = self._managed_root("capability-dispatch-")
-        for relative in (
-            "shared/registries/skill-tool-registry.tsv",
-            "shared/specialist-runtime-map.tsv",
-            "shared/capabilities/project/web-app.md",
-            "scripts/python/capability_dispatch.py",
-            "scripts/python/validate_capabilities.py",
-            "scripts/python/verification_contract.py",
-        ):
-            source = REPO_ROOT / relative
-            destination = root / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
         install_board_rail_fixture(root)
+        (root / "shared/registries/skill-tool-registry.tsv").write_text(
+            "name\trecord_kind\n", encoding="utf-8",
+        )
+        card = root / "shared/capabilities/modeless/application.md"
+        card.parent.mkdir(parents=True)
+        gates = ["public_release", "production_mutation", "credential_change"]
+        card.write_text(policy_fixture("application", "live", "—").replace(
+            "gates: []", f"gates: [{', '.join(gates)}]"), encoding="utf-8")
+        snapshot = resolve_snapshot(root, "modeless", "application")
+        self.assertEqual(snapshot["capability_id"], "modeless/application")
+        self.assertEqual(snapshot["capability_gates"], gates)
+        self.assertEqual(snapshot["capability_derived_state"], "live")
+        self.assertEqual(snapshot["capability_card_sha256"], hashlib.sha256(card.read_bytes()).hexdigest())
+        self.assertEqual(snapshot["dispatch_decision"], "allow")
+
         wrapper = root / "bin/registry-reconciler.sh"
         wrapper.parent.mkdir(parents=True, exist_ok=True)
         wrapper.write_text(
@@ -254,15 +242,15 @@ cost_note: subscription
                 {
                     "id": task_id,
                     "to_model": "gpt-codex",
-                    "specialist": "none",
+                    "specialist": "build",
                     "source_namespace": "shared",
                     "compatibility_namespace": "coding",
-                    "mode": "project",
-                    "run_id": "PRJ-CAPABILITY-SNAPSHOT",
-                    "capability": "web-app",
+                    "risk": "[]",
+                    "run_id": "RUN-CAPABILITY-SNAPSHOT",
+                    "capability": "application",
                     "write_scope": "[]",
                     "parallel_safe": "false",
-                    "direct_lane_work_allowed": "true",
+                    "direct_lane_work_allowed": "false",
                     "mandatory_review": "false",
                     "review_model": "none",
                     "reviews": "none",
@@ -289,6 +277,18 @@ cost_note: subscription
             check=False,
         )
 
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("modeless dispatch cannot carry a capability card", result.stderr)
+        self.assertFalse((root / "_state/active-tasks.json").exists())
+        self.assertFalse((root / f"departments/coding/inbox/{task_id}.md").exists())
+
+        # The same packet without a card still registers its immutable
+        # verification contract and never imports the inspected tool authority.
+        packet.write_text(packet.read_text().replace("capability: application\n", ""))
+        result = subprocess.run(
+            [str(SEND_TASK), str(packet)], cwd=REPO_ROOT, env=env, text=True,
+            capture_output=True, check=False,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         registry = json.loads((root / "_state/active-tasks.json").read_text())
         entry = registry[task_id]
@@ -296,17 +296,12 @@ cost_note: subscription
             root / f"departments/coding/inbox/{task_id}.md"
         ).read_text(encoding="utf-8")
         delivered_frontmatter = self._frontmatter(delivered)
-        self.assertEqual(entry["capability_id"], "project/web-app")
-        self.assertEqual(entry["capability_derived_state"], "live")
-        self.assertEqual(
-            entry["capability_gates"],
-            ["public_release", "production_mutation", "credential_change"],
-        )
-        self.assertRegex(entry["capability_card_sha256"], r"^[0-9a-f]{64}$")
-        self.assertIn(
-            f"capability_card_sha256: {entry['capability_card_sha256']}", delivered
-        )
-        self.assertIn("immutable completion contract", delivered)
+        self.assertIsNone(entry.get("capability_id"))
+        self.assertIsNone(entry.get("capability_card_sha256"))
+        self.assertNotIn("capability_card_sha256:", delivered)
+        self.assertEqual(entry["verification_contract"]["capability"],
+                         {"id": None, "card_sha256": None, "derived_state": None})
+        self.assertIn("## Verification contract", delivered)
         self.assertEqual(entry["author_family"], "openai")
         self.assertEqual(delivered_frontmatter["author_family"], "openai")
         self.assertEqual(
@@ -333,8 +328,6 @@ class VerificationContractDispatchTests(ManagedSupervisorTestCase):
     def _root(self) -> Path:
         root = self._managed_root("verification-contract-dispatch-")
         for relative in (
-            "shared/registries/skill-tool-registry.tsv",
-            "shared/specialist-runtime-map.tsv",
             "scripts/python/verification_contract.py",
         ):
             source = REPO_ROOT / relative
@@ -356,26 +349,28 @@ class VerificationContractDispatchTests(ManagedSupervisorTestCase):
         root: Path,
         *,
         task_id: str,
-        mode: str = "project",
-        run_id: str | None = "PRJ-DISPATCH-TEST",
+        mode: str | None = None,
+        run_id: str | None = "RUN-DISPATCH-TEST",
         result_type: str | None = None,
         reserved: tuple[str, str] | None = None,
     ) -> Path:
         fields = {
             "id": task_id,
             "to_model": "gpt-codex",
-            "specialist": "none",
+            "specialist": "build",
             "source_namespace": "shared",
             "compatibility_namespace": "coding",
-            "mode": mode,
+            "risk": "[]",
             "write_scope": "[]",
             "parallel_safe": "false",
-            "direct_lane_work_allowed": "true",
+            "direct_lane_work_allowed": "false",
             "mandatory_review": "false",
             "review_model": "none",
             "reviews": "none",
             "return_artifact": "_state/result.md",
         }
+        if mode is not None:
+            fields["mode"] = mode
         if run_id is not None:
             fields["run_id"] = run_id
         if result_type is not None:
@@ -428,11 +423,11 @@ class VerificationContractDispatchTests(ManagedSupervisorTestCase):
 
     def test_result_type_and_run_id_admission(self) -> None:
         cases = (
-            ("project normal", "project", "PRJ-NORMAL", None, True),
-            ("bounty dry", "bounty", "BTY-DRY", "dry_run", True),
-            ("missing run", "project", None, None, False),
-            ("project dry", "project", "PRJ-DRY", "dry_run", False),
-            ("invalid result", "bounty", "BTY-BAD", "partial", False),
+            ("normal", None, "RUN-NORMAL", None, True),
+            ("explicit internal sentinel", "modeless", "RUN-NORMAL", "normal", True),
+            ("missing run", None, None, None, False),
+            ("dry result", None, "RUN-DRY", "dry_run", False),
+            ("invalid result", None, "RUN-BAD", "partial", False),
         )
         for index, (label, mode, run_id, result_type, succeeds) in enumerate(cases):
             with self.subTest(label=label):
@@ -467,18 +462,14 @@ class VerificationContractDispatchTests(ManagedSupervisorTestCase):
             (root / "departments/coding/inbox" / f"{task_id}.md").exists()
         )
 
-    def test_unrelated_mode_remains_dispatchable_without_v1_contract(self) -> None:
+    def test_unrecognized_mode_cannot_bypass_the_pinned_contract(self) -> None:
         root = self._root()
-        task_id = "TASK-2026-07-17-9698-content-untyped"
-        result = self._dispatch(
-            root,
-            self._packet(root, task_id=task_id, mode="content", run_id=None),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        delivered = (root / "departments/coding/inbox" / f"{task_id}.md").read_text()
-        self.assertNotIn("verification_contract:", delivered)
-        registry = json.loads((root / "_state/active-tasks.json").read_text())
-        self.assertNotIn("verification_contract", registry[task_id])
+        task_id = "TASK-2026-07-17-9698-invalid-mode"
+        result = self._dispatch(root, self._packet(root, task_id=task_id, mode="invalid"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("light, build, media or security", result.stderr)
+        self.assertFalse((root / f"departments/coding/inbox/{task_id}.md").exists())
+        self.assertFalse((root / "_state/active-tasks.json").exists())
 
     def test_same_task_registration_contract_hash_is_identity(self) -> None:
         root = self._root()
@@ -491,7 +482,7 @@ class VerificationContractDispatchTests(ManagedSupervisorTestCase):
         task_id = "TASK-2026-07-17-9697-contract-identity"
         entry = {
             "compatibility_namespace": "coding",
-            "specialist": "none",
+            "specialist": "build",
             "to_model": "gpt-codex",
             "source_namespace": "shared",
             "return_artifact": "_state/result.md",
@@ -541,22 +532,23 @@ class CapabilityReconciliationTests(ManagedSupervisorTestCase):
         authority_fence: bool = True,
     ) -> tuple[Path, Path, dict[str, str], str, str]:
         root = self._managed_root("capability-reconcile-")
-        original = b"dispatched card bytes\n"
+        original = policy_fixture("application", "live", "—").replace(
+            "gates: []", "gates: [public_release]").encode("utf-8")
         pinned = hashlib.sha256(original).hexdigest()
-        card = root / "shared/capabilities/project/web-app.md"
+        card = root / "shared/capabilities/modeless/application.md"
         card.parent.mkdir(parents=True)
         card.write_bytes(b"changed card bytes\n" if mutate_card else original)
         task_id = "TASK-2026-07-17-9997-capability-reconcile"
         entry = {
             "compatibility_namespace": "coding",
-            "specialist": "test-engineer",
+            "specialist": "build",
             "to_model": "claude",
-            "source_namespace": "coding",
+            "source_namespace": "shared",
             "review_model": "gpt-codex" if mandatory_review else "none",
             "mandatory_review": "true" if mandatory_review else "false",
             "status": initial_status,
-            "capability_id": "project/web-app",
-            "capability_card_path": "shared/capabilities/project/web-app.md",
+            "capability_id": "modeless/application",
+            "capability_card_path": "shared/capabilities/modeless/application.md",
             "capability_card_sha256": pinned,
             "capability_derived_state": "live",
             "capability_gates": ["public_release"],
@@ -950,7 +942,7 @@ class RegistryReconcilerContractTests(unittest.TestCase):
     def test_missing_review_class_is_refused_not_defaulted_to_standard(self) -> None:
         entry = {
             "compatibility_namespace": "coding",
-            "specialist": "backend-engineer",
+            "specialist": "build",
             "to_model": "claude",
             "mandatory_review": "true",
             "review_model": "gpt-codex",
@@ -968,7 +960,7 @@ class RegistryReconcilerContractTests(unittest.TestCase):
     def test_equivalent_review_class_retry_is_idempotent_not_conflicting(self) -> None:
         entry = {
             "compatibility_namespace": "coding",
-            "specialist": "backend-engineer",
+            "specialist": "build",
             "to_model": "claude",
             "mandatory_review": "true",
             "review_model": "gpt-codex",
@@ -987,7 +979,7 @@ class RegistryReconcilerContractTests(unittest.TestCase):
         # Keep that prerequisite valid so only review_class varies below.
         contract = derive_verification_contract({
             "task_id": "TASK-2026-09-07-0001-review-class",
-            "run_id": "RUN-REVIEW-CLASS", "mode": "project",
+            "run_id": "RUN-REVIEW-CLASS", "mode": "modeless",
             "result_type": "review", "to_model": "claude",
             "review_required": True,
             "review_subject_sha256": "a" * 64,
@@ -996,7 +988,7 @@ class RegistryReconcilerContractTests(unittest.TestCase):
             "judged_state_mutation": False,
         })
         entry = {
-            "specialist": "code-reviewer",
+            "specialist": "build",
             "to_model": "claude",
             "review_model": "gpt-codex",
             "mandatory_review": "true",
@@ -1033,7 +1025,8 @@ class RegistryReconcilerContractTests(unittest.TestCase):
         self.assertTrue(rr.close_task(task_id, reason))
         self.assertFalse(rr.close_task(task_id, reason))
         entry = json.loads(self.registry.read_text(encoding="utf-8"))[task_id]
-        self.assertEqual(entry["status"], "superseded")
+        # The default close status is "closed"; "superseded" must be asked for.
+        self.assertEqual(entry["status"], "closed")
         self.assertEqual(entry["closure_reason"], reason)
         self.assertEqual(entry["closed_from_status"], "needs_review")
         self.assertEqual(entry["lifecycle_closed_by"], "chrono-explicit")

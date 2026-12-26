@@ -27,9 +27,13 @@ class OutboxWatcherResumeNoticeTests(unittest.TestCase):
             '  list-windows) echo chrono; exit 0 ;;\n'
             '  send-keys) printf "<%s>" "$@" >> "$SEND_LOG"; '
             'printf "\\n" >> "$SEND_LOG"; exit 0 ;;\n'
+            # An idle Claude Code window: an empty box with the cursor in it.
+            '  display-message) [[ "$*" != *pane_in_mode* ]] || { echo "0 2 1"; exit 0; } ;;\n'
+            '  capture-pane) printf "────────\\n❯ \\n────────\\n"; exit 0 ;;\n'
             'esac\n' + original
         )
-        self.fixture.env.update(VAULT_ROOT=str(self.root), SQUAD_SESSION="squad", SEND_LOG=str(self.sends))
+        self.fixture.env.update(VAULT_ROOT=str(self.root), SQUAD_SESSION="squad", SEND_LOG=str(self.sends),
+                                CHRONO_NOTIFY_VERIFY_SETTLE_SECONDS="0")
 
     def notify(self, event="resume-control"):
         return subprocess.run(

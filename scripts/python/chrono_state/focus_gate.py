@@ -45,6 +45,11 @@ _REPAIR_PROGRAM = (
 )
 _OUTPUT_STANDARD_REL = "docs/standards/operator-facing-output-standard.md"
 _OUTPUT_STANDARD_PATH = Path(__file__).parents[3] / _OUTPUT_STANDARD_REL
+_OWNER_RULES_REL = "Chrono/taste/owner.md"
+OWNER_RULES_HEADING = "OWNER'S RULES (they hold all day):"
+_DATED_RULE = re.compile(r"\d{4}-\d\d-\d\d \|")
+# Claude Code keeps 10,000 characters of a hook's plain output.
+HOOK_TEXT_LIMIT = 10_000
 
 _READ_ONLY_TOOLS = frozenset(
     {
@@ -185,13 +190,14 @@ def is_harness_notice(prompt: object) -> bool:
     task = r"TASK-[A-Za-z0-9][A-Za-z0-9._-]*"
     state = r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*"
     namespace = r"[a-z][a-z0-9_-]{0,63}"
+    saved = r"blocked, work saved on [A-Za-z0-9][A-Za-z0-9._/-]*"
     details = r"; details: _state/chrono-queue\.md\."
     count = rf"{state}=[0-9]+"
-    action = rf"(?:review-required|needs-review|needs-human|blocked|coordination-requested): {task}(?:, {task})*"
+    action = rf"(?:review-required|needs-review|needs-human|blocked|{saved}|coordination-requested): {task}(?:, {task})*"
     lane = r"(?:codex|gpt-codex|claude|gemini|grok) lane \([^()\r\n]+\)"
     age = r"(?:[0-9]+|\?)"
     patterns = (
-        rf"{state}: {task}{details}(?: Coordination requested; see queue\.)?",
+        rf"(?:{state}|{saved}): {task}{details}(?: Coordination requested; see queue\.)?",
         rf"BOARD DIGEST: {count}(?:, {count})*(?:; action: {action}(?:; {action})*)?"
         rf"{details}(?: Coordination requested in [0-9]+ notice\(s\); see queue\.)?",
         rf"MONITOR: task {task} → {lane} idle [0-9]+m, no response yet "
@@ -305,7 +311,7 @@ def _active_item(
 
 
 def _operator_output_reminder() -> str:
-    """Read the canonical excerpt at prompt time; keep no policy copy here."""
+    """Read the canonical excerpt at session start; keep no policy copy here."""
 
     standard = _OUTPUT_STANDARD_PATH.read_text(encoding="utf-8")
     start = "<!-- focus-gate-reminder:start -->"
@@ -328,6 +334,67 @@ ANCHOR_MECHANISM = (
     "approval, claim step, schedule, or safety layer), quote the operator "
     "sentence that asked for it in your message; if none exists, do not add it."
 )
+
+
+def fixed_reminders() -> str:
+    """The two rule lines and an optional output reminder for SessionStart.
+
+    ``chrono-focus-gate.sh --reminders`` prints them at session start and after a
+    summary. Public installs omit the output standard. A broken standard still
+    warrants a warning.
+    """
+
+    rules = "\n".join((ANCHOR_CLASSIFY, ANCHOR_MECHANISM))
+    try:
+        output_line = _operator_output_reminder()
+    except FileNotFoundError:
+        return rules
+    except Exception as exc:  # noqa: BLE001 — the two rule lines still go out
+        output_line = _fail_open(
+            f"could not read the operator output reminder from {_OUTPUT_STANDARD_REL}: {exc}"
+        ).message
+    return f"{rules}\n{output_line}"
+
+
+def owner_rules(room: int) -> str:
+    """The owner's standing rules from the private vault, in at most *room* characters.
+
+    A summary drops a file Chrono has read, so the hook sends the text itself.
+    No vault or no file prints nothing. Each rule line starts with its date: when
+    the text is too long the oldest go first, and the last line says how many.
+    """
+
+    vault = os.environ.get("CHRONO_VAULT_ROOT", "")
+    path = Path(vault, _OWNER_RULES_REL)
+    try:
+        if not vault or not path.is_file():
+            return ""
+        lines = path.read_text(encoding="utf-8").strip().splitlines()
+    except Exception as exc:  # noqa: BLE001 — the fixed reminders still go out
+        return _fail_open(f"could not read the owner's rules: {type(exc).__name__}").message
+    text = "\n".join((OWNER_RULES_HEADING, *lines))
+    if len(text) <= room:
+        return text
+    oldest_first = sorted(
+        (line[:10], number) for number, line in enumerate(lines) if _DATED_RULE.match(line)
+    )
+    gone: set[int] = set()
+    for _, number in oldest_first:
+        gone.add(number)
+        note = f"({len(gone)} oldest rules left out, no room; all are in $CHRONO_VAULT_ROOT/{_OWNER_RULES_REL})"
+        kept = [line for at, line in enumerate(lines) if at not in gone]
+        text = "\n".join((OWNER_RULES_HEADING, *kept, note))
+        if len(text) <= room:
+            return text
+    return f"{OWNER_RULES_HEADING}\n(all left out, no room; read $CHRONO_VAULT_ROOT/{_OWNER_RULES_REL})"
+
+
+def session_reminders() -> str:
+    """Print the fixed reminders followed by the owner's rules at SessionStart."""
+
+    fixed = fixed_reminders()
+    rules = owner_rules(HOOK_TEXT_LIMIT - len(fixed) - 2)  # two line breaks
+    return f"{fixed}\n{rules}" if rules else fixed
 
 
 def _charters_dir(ledger_path: Path) -> Path:
@@ -373,8 +440,6 @@ def _active_context(projection: workboard.WorkboardProjection) -> str:
             f"WHY: {why}",
             f"NEXT ACTION: {next_action}",
             f"NEXT ACTION SOURCE: {source}",
-            ANCHOR_CLASSIFY,
-            ANCHOR_MECHANISM,
         )
     )
 
@@ -575,7 +640,73 @@ def _simple_shell_is_read_only(command: object) -> bool:
         argument == "-o" or argument.startswith("--output") for argument in arguments
     ):
         return False
+    if executable == "sed":
+        # sed reads unless asked to edit in place or to `w`rite a file from
+        # its script; `sed -n '1,40p' file` is how charters are usually read.
+        return not any(
+            argument.startswith(("-i", "-I", "--in-place"))
+            or re.search(r"(?:^|[^\w])[wW]\s", argument)
+            for argument in arguments
+        )
     return executable in _READ_ONLY_SHELL_COMMANDS
+
+
+# Active charters change only through sanctioned paths, whatever the focus state.
+# Receipts go through bin/charter-append.sh, never
+# by hand or by a python read-modify-write. Between 2026-10-25 and 2026-10-27,
+# 233 of 270 receipts were written that way, with invented timestamps, which
+# defeats the stale-anchor check and left one malformed line. Now it is refused.
+_CHARTER_RAIL_MARK = "thread-charters/active"
+_CHARTER_FILE_RE = re.compile(r"[^\s'\"`;|&<>()]*thread-charters/active/[^\s'\"`;|&<>()]+")
+_CHARTER_SANCTIONED_MARKS = ("charter-append.sh", "charter.sh", "thread_charters")
+_CHARTER_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+_RECEIPT_LINE_RE = re.compile(
+    r"(?m)^\s*-\s*[^|\n]*\|\s*(?:FOLD|DROP|DECLINE|QUEUE|DECISION)\b"
+)
+_CHARTER_REFUSAL = (
+    "Active charters are not edited by shell or editor writes. "
+    "Receipts: bin/charter-append.sh <thread-id> <KIND> '<request> — why: …; resume: …' "
+    "(it stamps the time itself). DONE-WHEN ticks: the Edit tool on the checkbox line. "
+    "Starting, parking, resuming, closing: bin/charter.sh. A read-modify-write of "
+    "the file invents timestamps and breaks the resume anchor."
+)
+
+
+def _charter_write_refusal(
+    tool_name: str, tool_input: Mapping[str, Any], ledger_path: Path | str | None
+) -> str | None:
+    """Return the refusal text when a tool call would hand-edit an active charter."""
+
+    if tool_name in _SHELL_TOOLS:
+        command = tool_input.get("command")
+        if not isinstance(command, str) or _CHARTER_RAIL_MARK not in command:
+            return None
+        if any(mark in command for mark in _CHARTER_SANCTIONED_MARKS):
+            return None
+        if _simple_shell_is_read_only(command):
+            return None
+        ledger = Path(ledger_path) if ledger_path is not None else workboard.WORKBOARD_PATH
+        charters_dir = _charters_dir(ledger)
+        named = [Path(match) for match in _CHARTER_FILE_RE.findall(command)]
+        # Creating a charter that does not exist yet is how a thread starts.
+        if named and not any(
+            path.exists() or (charters_dir / path.name).exists() for path in named
+        ):
+            return None
+        return _CHARTER_REFUSAL
+    if tool_name in _CHARTER_EDIT_TOOLS:
+        file_path = tool_input.get("file_path")
+        if not isinstance(file_path, str):
+            return None
+        if _CHARTER_RAIL_MARK not in file_path.replace("\\", "/"):
+            return None
+        texts = [tool_input.get(key) for key in ("new_string", "content", "new_source")]
+        edits = tool_input.get("edits")
+        if isinstance(edits, list):
+            texts.extend(edit.get("new_string") for edit in edits if isinstance(edit, dict))
+        if any(isinstance(text, str) and _RECEIPT_LINE_RE.search(text) for text in texts):
+            return _CHARTER_REFUSAL
+    return None
 
 
 def tool_disposition(tool_name: str, tool_input: Mapping[str, Any] | None = None) -> str:
@@ -626,6 +757,11 @@ def decide(
             # This cost optimization must fail open to the original anchor.
             pass
 
+    if hook_event == PRE_TOOL_USE:
+        refusal = _charter_write_refusal(tool_name, tool_input or {}, ledger_path)
+        if refusal is not None:
+            return GateDecision(False, refusal, "charter-write")
+
     view, issues, failure = _validated_projection(ledger_path, projection)
     if failure is not None:
         return failure
@@ -639,15 +775,6 @@ def decide(
             context = _active_context(view) if view.active_work_id else _pause_context(view)
         except Exception as exc:
             return _fail_open(f"could not render the active focus: {exc}")
-        try:
-            context += "\n" + _operator_output_reminder()
-        except Exception as exc:
-            # An optional documentation excerpt must not discard the focus anchor.
-            warning = _fail_open(
-                "could not read the operator output reminder from "
-                f"{_OUTPUT_STANDARD_REL}: {exc}"
-            )
-            return GateDecision(True, context + "\n" + warning.message, warning.state)
         return GateDecision(True, context, "valid")
 
     if not issues:
@@ -731,11 +858,19 @@ def _payload_mapping(value: object) -> Mapping[str, Any]:
 def _cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate the Chrono focus hook")
     parser.add_argument("--ledger", type=Path, default=workboard.WORKBOARD_PATH)
+    parser.add_argument(
+        "--reminders",
+        action="store_true",
+        help="print the fixed reminders and the owner's rules at SessionStart without reading input",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _cli_parser().parse_args(argv)
+    if args.reminders:
+        print(session_reminders())
+        return 0
     try:
         payload = _payload_mapping(json.load(sys.stdin))
     except Exception as exc:

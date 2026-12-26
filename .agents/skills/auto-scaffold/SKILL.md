@@ -1,15 +1,14 @@
 ---
 name: auto-scaffold
 audience: specialist
-description: "Use during Project Phase 6 “Local deliver” when the verified repo still lacks one or more standard handoff files—README, CHANGELOG, LICENSE, or the agent-context file. Generate only approved missing files from what the work actually produced; never overwrite an existing file."
+description: "Use at the local delivery step of a project, when the verified repo still lacks one or more standard handoff files—README, CHANGELOG, LICENSE, or the agent-context file. Generate only approved missing files from what the work actually produced; never overwrite an existing file."
 ---
 
 # Auto-Scaffold
 
 Generate the standard repository files at delivery so a project arrives usable rather than as a bare tree
-of source. This runs during **Phase 6 “Local deliver”** of the S0–S7 project lifecycle, after verification
-and before local handoff. The reciprocal missing-standard-files trigger lives in `shared/modes/project.md`;
-that mode contract decides when this skill is loaded.
+of source. This runs at local delivery, after verification and before local handoff, when standard files
+are missing.
 
 This skill **writes files**. That makes it a gated action, and the gate is not a formality — see
 Approval below.

@@ -1,32 +1,32 @@
 ---
 name: blind-rediscovery
-description: Operational checklist + helper for blind-rediscovery fan-out work. Splits per-target dossiers into _blind/ (voice-readable, no prior-finding refs) and _curated/ (operator-only, prior findings + comparisons). Use when running Stage 3 hypothesis exploration on a target with prior chrono work.
+description: Operational checklist + helper for blind-rediscovery fan-out work. Splits per-target dossiers into _blind/ (voice-readable, no prior-finding refs) and _curated/ (operator-only, prior findings + comparisons). Use when exploring hypotheses on a target that was already worked on before.
 type: skill
 ---
 
 # Blind rediscovery — operational checklist
 
-When chrono runs blind rediscovery (e.g. "does v1.3 reproduce findings from a prior daemon run?") the validation signal IS voice independence. If a fan-out voice reads a Stage N dossier that names prior findings by ID/class, the experiment is invalid.
+When Chrono runs a blind rediscovery ("do fresh workers find again what an earlier run found?") the validation signal IS voice independence. If a fan-out voice reads a Stage N dossier that names prior findings by ID/class, the experiment is invalid.
 
-This skill operationalizes the `_blind/` vs `_curated/` split codified in `CLAUDE.md` "Dossier authoring convention" so the discipline becomes a checklist, not just prose.
+This skill operationalizes the `_blind/` vs `_curated/` split as a checklist.
 
 ## When to use
 
-- Running Stage 3 hypothesis exploration on a target with EXISTING saved findings
-- Validating a v1.3 system pass against legacy daemon work from a predecessor project
+- Exploring hypotheses on a target with EXISTING saved findings
+- Comparing a new way of working with an older one on the same target
 - Any case where "did the voices arrive at this independently?" is the core question
 
 ## When NOT to use
 
-- Resuming a known finding for PoC drafting (Stage 4) — voices need the prior work
-- New target with no prior chrono history — there's nothing to contaminate
+- Resuming a known finding for PoC drafting — voices need the prior work
+- New target with no prior history — there's nothing to contaminate
 - Bulk-mechanical refactor / lint pass — no judgment, no voice independence to preserve
 
 ## Directory layout
 
 For a target with the slug `<target>`. The casing is load-bearing: `dispatch_context_builder.
-enforce_blind_floor()` keys the dispatch-level floor on exactly this path, and the maintainer's
-volume is case-insensitive, so a lowercase `chrono/` here would resolve locally and fail on a
+enforce_blind_floor()` keys the dispatch-level floor on exactly this path, and many
+Mac volumes ignore case, so a lowercase `chrono/` here would resolve locally and fail on a
 case-sensitive filesystem.
 
 ```
@@ -45,16 +45,14 @@ $CHRONO_VAULT_ROOT/Chrono/dossiers/<target>/
 
 ## What the dispatcher already guarantees
 
-Since 2026-08-17 the `_blind/` directory is not only a convention — it is enforced. When a packet
+The `_blind/` directory is not only a convention — it is enforced. When a packet
 declares `target: <target>` and that dossier has a `_blind/` directory, `build_context` forces
-`memory_aperture: cold` for every role whose specialist brief declares `blind_discovery: true`,
-regardless of what the packet asked for. The briefs under `departments/*/specialists/` and
-`shared/specialists/` are the roster; grep them for the key rather than trusting a list copied
-into prose. See `shared/protocol.md` § The
+`memory_aperture: cold` for every work type whose brief in `shared/specialists/` declares
+`blind_discovery: true` (today: `security`), regardless of what the packet asked for. See `shared/protocol.md` § The
 blindness floor.
 
 `target:` is free text and stays free text — the floor reads dossier slugs *out of* whatever the
-field contains (`examplechain/<target>@0000aaaa`, `<target> / example-chain-node @ 1111bbbb`, `Target`),
+field contains (`example-org/<target>@0000aaaa`, `<target> / some-repo @ 1111bbbb`, `Target`),
 so it fires on the live packet convention without the packet having to change vocabulary. A
 `target:` that names no blinded dossier leaves the aperture alone; it is never a dispatch error.
 Naming the dossier slug plainly is still the clearest thing to write.
@@ -72,7 +70,7 @@ Before assembling the fan-out brief, verify ALL of:
 
 - [ ] `_blind/` exists; voice-readable dossiers live there
 - [ ] `_curated/` exists; prior-findings + comparison docs live there
-- [ ] `_blind/stage-N-*.md` files contain NO references to: prior finding IDs (`fnd_*`), prior attack classes (e.g. "stale BRIDGE_PROVIDER_ROLE"), or prior PoC sketches
+- [ ] `_blind/stage-N-*.md` files contain NO references to: prior finding IDs (`fnd_*`), prior attack classes (a bug class named as already found), or prior PoC sketches
 - [ ] `_blind/stage-N-*.md` files DO contain: scope manifest, codebase map (architectural only), program rules, in-scope vuln class taxonomy
 - [ ] Brief explicitly tells voices to read ONLY `_blind/` paths
 - [ ] Brief explicitly forbids reading `_curated/` paths (use exact `Do NOT read /path/to/_curated/` framing)
@@ -89,7 +87,7 @@ After voices return their independent outputs, the synthesis stage IS allowed to
 
 ## If contamination is discovered mid-pass
 
-If a voice's output reveals it had access to prior-finding hints (the "GPT-5.5 explicit caveat" pattern from 2026-04-30 Dexalot Stage 3):
+If a voice's output reveals it had access to prior-finding hints (it says so itself, or uses our own names for a finding):
 
 1. Flag in the synthesis dossier — that voice's contaminated targets cannot count as independent rediscovery
 2. The voice's INDEPENDENT targets (those not in priors) still count
@@ -106,7 +104,5 @@ If yes — the dossier is contaminated. Move the prior-finding refs to `_curated
 
 ## Cross-references
 
-- `CLAUDE.md` "Dossier authoring convention — `_blind/` vs `_curated/`" section
-- `feedback_chrono_blind_rediscovery_methodology` (auto-memory) — durable rule
-- `docs/phase9-cleanup-2026-04-30.md` — Dexalot Stage 3 contamination case study
-- `plugins/chrono-vault/skills/fan-out/SKILL.md` — when fan-out vs single-dispatch
+- `shared/protocol.md` § The blindness floor
+- `guides/bug-hunting.md` — "Old notes steer the hunt"

@@ -32,14 +32,10 @@ first-party rather than third-party. Whether each publishes is decided by the ex
 | `plugins/chrono-research-arsenal/` | AGPL-3.0-or-later | Declared in its `.claude-plugin/plugin.json` (`"license": "AGPL-3.0-or-later"`). Publishes. |
 | `plugins/chrono-vault/` | AGPL-3.0-or-later | Declared in its `.claude-plugin/plugin.json` (`"license": "AGPL-3.0-or-later"`). Publishes. |
 | `plugins/chrono-dedup/` | AGPL-3.0-or-later | Declared in its `.claude-plugin/plugin.json` (`"license": "AGPL-3.0-or-later"`). Private source only; the export policy withholds the whole tree (`plugins/*-dedup/**`). |
-| `plugins/security-mcp-stack/` | MIT (root default) | Has no `plugin.json`, so it declares no licence of its own and is covered by the root MIT licence. Publishes, except three operator-specific inputs the export policy withholds (`held-solodit.json`, `snyk-preactivation-targets.json`, `preactivate-security-stack.sh`). |
-
-`plugins/security-mcp-stack/` is listed for completeness only: with no manifest it carries no licence
-exception, so the root MIT licence applies to it as it does to any other original material.
 
 Publication and licensing are separate decisions: the four catalogued plugins publish under their
 declared AGPL-3.0-or-later notices, while the same licence does not override the policy withholding
-`chrono-dedup`. There are five public plugin directories including `security-mcp-stack`.
+`chrono-dedup`.
 No source download for `chrono-dedup` is supplied in this checkout; obtaining a separate source
 release requires contacting the maintainer. Public capability declarations retain it only as
 requiring operator installation, with manual prior-art searches as the fallback.

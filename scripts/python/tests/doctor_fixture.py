@@ -31,11 +31,13 @@ import shutil
 # unknown, which reads like a finding about the tree under test.
 DOCTOR_HELPERS = (
     Path("bin") / "doctor-log-home.sh",
+    Path("bin") / "scrub-tmux-provider-env.sh",
     Path("shared") / "repo-root.sh",
     Path("shared") / "launch-dependencies.sh",
     Path("shared") / "lead-windows.sh",
     Path("shared") / "namespaces.sh",
     Path("shared") / "process-identity.sh",
+    Path("scripts") / "python" / "daily_check.py",
 )
 
 # Satisfy doctor's ps liveness canary, then report an empty process table, so a
@@ -95,6 +97,7 @@ def install_doctor_helpers(repo_root: Path, fixture_root: Path) -> None:
     shutil.copy2(repo_root / "bin" / "doctor.sh", fixture_root / "bin" / "doctor.sh")
     (fixture_root / "bin" / "doctor.sh").chmod(0o755)
     for helper in DOCTOR_HELPERS:
+        (fixture_root / helper).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo_root / helper, fixture_root / helper)
 
 

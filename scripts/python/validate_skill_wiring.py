@@ -5,13 +5,7 @@ WHY THIS EXISTS
   The claude board load path for project skills is the repo-root ``.claude/skills/``
   directory. Proven live 2026-08-18 (TASK-2099-01-01-0009-example-skill-discovery) by invoking
   ``Skill(probe-canary)``: the runtime resolved the bare name and printed its base
-  directory under ``<worktree>/.claude/skills/probe-canary``. The pre-existing home
-  validator (``scripts/python/validate_capability_homes.py`` -> ``actual_skill_names()``)
-  models the claude skills root as ``model-lanes/claude/.claude/skills``, which holds
-  no skills and is NOT a load path. THIS validator uses the corrected path model.
-  (Correcting the old validator's model is a separate follow-up: that file is not in
-  this task's write scope; it should be retired or repointed at ``.claude/skills`` so
-  the two do not disagree — one fact, one home.)
+  directory under ``<worktree>/.claude/skills/probe-canary``.
 
 WHAT IT ENFORCES (hard failures -> exit 1)
   1. Integrity of every wired skill under ``<root>/.claude/skills/<name>/SKILL.md``:
@@ -58,7 +52,7 @@ WHAT IT ENFORCES (hard failures -> exit 1)
      by a board worker without operator-authorized deletion are carried in ``PENDING_DEMOTION``
      as a LOUD note rather than a hard failure (same "don't red-line CI on blocked rollout
      work" stance as the backlog note below); they clear the moment the operator deletes them.
-  6. Retirement liveness: current capability cards, modes/profiles, specialist briefs,
+  6. Retirement liveness: current capability cards, protocol, routing rules, work-type briefs,
      capability projections and live skill bodies must not demand a retired-only skill.
      Registry state ``no`` does not remove a skill from this census. Retained archive
      rows and historical mentions are legal; a real same-name live provider clears
@@ -106,14 +100,14 @@ from pathlib import Path
 
 from disk_hygiene import local_config_section
 from chrono_state.thread_charters import CHARTERS_REL, clip, load_active_charters
-from validate_capabilities import Validator, retired_skill_references, table_cells
+from validate_capabilities import Validator, registry_publication_state, retired_skill_references, table_cells
 from specialist_capability_source import CapabilitySourceError, SOURCE_RELATIVE, load_source
 
 MIN_DESC_LEN = 40
 CLAUDE_SKILLS_REL = ".claude/skills"  # CORRECTED claude load path (repo-root); proven 2026-08-18
 FLAT_SKILLS_REL = "shared/skills"     # legacy flat home, retained during the pilot
 REGISTRY_REL = "shared/registries/skill-tool-registry.tsv"
-DEMAND_DIRS = ("shared/capabilities", "shared/specialists", "shared/modes", "departments")
+DEMAND_DIRS = ("shared/capabilities", "shared/specialists")
 
 # Skills that legitimately live in the load path with no demand reference (infra/canary).
 INFRA_WIRED = {"probe-canary"}
@@ -742,8 +736,11 @@ def check_retired_skill_demand(root: Path) -> tuple[list[str], list[str]]:
     genuine same-name replacement already delivered to a runtime skill home.
     This is a repository wiring check, not proof of invocation on every lane.
     """
-    if not (root / REGISTRY_REL).is_file():
-        return [], []  # Small standalone load-path fixtures have no registry.
+    publication = registry_publication_state(root)
+    if publication == "not-published":
+        return [], ["Private registry absent. Checking published skill files and mirrors only."]
+    if publication != "published":
+        return [f"retirement census unavailable: {REGISTRY_REL} ({publication})"], []
     root = root.resolve()
     try:
         validator = Validator(root)
@@ -779,8 +776,7 @@ def check_retired_skill_demand(root: Path) -> tuple[list[str], list[str]]:
     paths = set(skill_paths)
     for pattern in (
         "shared/capabilities/**/*.md", "shared/specialists/*.md",
-        "shared/modes/*.md", "shared/mode-profiles/**/*.md",
-        "departments/*/specialists/*.md", "shared/skills/*.md",
+        "shared/protocol.md", "shared/routing.md", "shared/skills/*.md",
         "shared/skills/*/SKILL.md",
     ):
         paths.update(root.glob(pattern))
@@ -894,7 +890,8 @@ def run(root: Path, verbose: bool = True) -> int:
     authored = registry_authored(root)
     demanded = demand_referenced(root, authored)
     backlog = sorted(demanded - set(wired))
-    orphan = sorted(set(wired) - demanded - INFRA_WIRED)
+    # An unpublished registry cannot establish that a skill lacks demand.
+    orphan = sorted(set(wired) - demanded - INFRA_WIRED) if (root / REGISTRY_REL).is_file() else []
     charter_reports = thread_charter_reports(root)
 
     # `verbose` is off only for the self-test's internal expected-failure runs, so a real

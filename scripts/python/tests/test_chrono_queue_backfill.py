@@ -1,4 +1,5 @@
-"""Backfill keeps only queue lines whose task is still open."""
+"""Backfill keeps only queue lines whose task is still open or whose notice is waiting or fresh."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import subprocess
@@ -46,6 +47,28 @@ class ChronoQueueBackfill(unittest.TestCase):
         kept, archived = self._run([line], {"T-DONE": {"status": "closed"}})
         self.assertNotIn("T-DONE", kept)
         self.assertIn("T-DONE", archived)
+
+    def test_line_of_a_waiting_notice_is_kept(self) -> None:
+        """The notice will name this row, so it must still be here when it arrives."""
+        line = "2026-08-16T00:00:00Z | AUTO-CLOSED | coding/T-WAITS | done"
+        waiting = {"T-WAITS|AUTO-CLOSED|1": {"state": "AUTO-CLOSED", "outcome": "held"}}
+        kept, archived = self._run(
+            [line], {"T-WAITS": {"status": "closed", "notification_pending_events": waiting}}
+        )
+        self.assertIn("T-WAITS", kept)
+        self.assertNotIn("T-WAITS", archived)
+
+    def test_line_stays_a_quarter_of_an_hour_after_its_notice(self) -> None:
+        """The watcher sweeps and then runs this, so a notice may be a second old."""
+        line = "2026-08-16T00:00:00Z | AUTO-CLOSED | coding/T-TOLD | done"
+        for minutes, stays in ((0, True), (14, True), (16, False)):
+            told = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+            with self.subTest(minutes=minutes):
+                kept, archived = self._run(
+                    [line], {"T-TOLD": {"status": "closed", "notification_last_emitted_at": told.isoformat()}}
+                )
+                self.assertEqual("T-TOLD" in kept, stays)
+                self.assertEqual("T-TOLD" in archived, not stays)
 
     def test_task_absent_from_registry_is_archived(self) -> None:
         line = "2026-08-16T00:00:00Z | complete | coding/T-GHOST | done"

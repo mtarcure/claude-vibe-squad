@@ -49,7 +49,7 @@ class PrivacyBoundaryTests(unittest.TestCase):
         outbox = self.root / "departments/coding/outbox"
         outbox.mkdir(parents=True, exist_ok=True)
         path = outbox / "TASK-privacy-control-response.md"
-        metadata = {"specialist": "backend-engineer", "status": "complete", "mode": "build", **fields}
+        metadata = {"specialist": "build", "status": "complete", "mode": "build", **fields}
         path.write_text("---\n" + "\n".join(f"{k}: {json.dumps(v)}" for k, v in metadata.items()) +
                         "\n---\n\nCaptureControl preserves useful retry behavior and reusable failure context for later readers.\n")
         return path

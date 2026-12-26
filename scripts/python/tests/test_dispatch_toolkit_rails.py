@@ -12,28 +12,23 @@ ROOT = Path(__file__).resolve().parents[3]
 TOOLKIT = ROOT / "shared" / "dispatch-toolkit.sh"
 RUNTIME_MAP = ROOT / "shared" / "specialist-runtime-map.tsv"
 
-UNIVERSAL_EVIDENCE_RAIL_MARKER = "The packet's premise is a claim, not a fact"
-UNIVERSAL_EVIDENCE_RAIL_ITEMS = (
-    UNIVERSAL_EVIDENCE_RAIL_MARKER,
-    "A null, absent, or negative result needs a positive control",
-    "Report what you measured and what you could not measure",
-)
+UNIVERSAL_EVIDENCE_RAIL_MARKER = "needs a positive control"
 SECURITY_ONLY_DOCTRINE_MARKER = "## Verdict discipline"
 
-# These are deliberately the review's observable markers, not source-line
-# locations. The oracle below renders the same toolkit output that send-task.sh
-# appends to every packet, so a marker that remains in a dead source branch does
-# not satisfy the test.
+# Shortened 2026-12-23 (v3 spec section 2): the toolkit keeps the rules that
+# protect, and the launch wrapper keeps where-to-write. The rails below are what
+# the toolkit itself must still deliver; test_fixed_text.py pins the rest and the
+# word ceiling. These are observable markers in the rendered output, not source
+# lines, so a marker left in a dead branch does not satisfy the test.
 REQUIRED_BRIEF_MARKERS = (
-    "single digits",
-    "target allowlist",
-    "dry_run status",
-    "only writer",
-    "sole writer",
-    "COORDINATION REQUESTED",
-    "OPERATOR DECISION REQUIRED",
-    "residue your own run generated",
-    *UNIVERSAL_EVIDENCE_RAIL_ITEMS,
+    "needs_human",
+    "authorized_delete_paths",
+    "never stop a program by its name",
+    "pkill",
+    "follow the code",
+    "do not create board tasks",
+    "spec-1.5-no-delete-rule",
+    UNIVERSAL_EVIDENCE_RAIL_MARKER,
 )
 
 
@@ -46,7 +41,7 @@ def render_assembled_brief(specialist: str) -> str:
             str(TOOLKIT),
             "coding",
             "gpt-codex",
-            "project",
+            "modeless",
             specialist,
         ],
         cwd=ROOT,
@@ -72,7 +67,8 @@ def specialist_safety(specialist: str) -> tuple[str, str]:
 def assert_required_brief_markers(brief: str) -> None:
     """Fail closed when any universal worker rail is absent from delivery."""
 
-    missing = [marker for marker in REQUIRED_BRIEF_MARKERS if marker not in brief]
+    lowered = brief.lower()
+    missing = [m for m in REQUIRED_BRIEF_MARKERS if m.lower() not in lowered]
     if missing:
         raise AssertionError(
             "assembled dispatch brief missing required rail marker(s): "
@@ -84,15 +80,15 @@ class DispatchToolkitRailTests(unittest.TestCase):
     def test_required_rails_reach_medium_specialist_without_security_doctrine(
         self,
     ) -> None:
-        self.assertEqual(specialist_safety("systems-engineer"), ("medium", "false"))
-        brief = render_assembled_brief("systems-engineer")
+        self.assertEqual(specialist_safety("build"), ("medium", "false"))
+        brief = render_assembled_brief("build")
         assert_required_brief_markers(brief)
         self.assertIn(UNIVERSAL_EVIDENCE_RAIL_MARKER, brief)
         self.assertNotIn(SECURITY_ONLY_DOCTRINE_MARKER, brief)
 
     def test_universal_rail_still_reaches_high_safety_specialist(self) -> None:
-        self.assertEqual(specialist_safety("architect"), ("high", "false"))
-        brief = render_assembled_brief("architect")
+        self.assertEqual(specialist_safety("security"), ("high", "true"))
+        brief = render_assembled_brief("security")
         assert_required_brief_markers(brief)
         self.assertIn(UNIVERSAL_EVIDENCE_RAIL_MARKER, brief)
         self.assertIn(SECURITY_ONLY_DOCTRINE_MARKER, brief)

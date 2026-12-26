@@ -1,28 +1,23 @@
 #!/bin/bash
 # Squad — single-command interface to the Claude-Vibe-Squad lifecycle.
 #
-# Setup (one-time):
-#   ln -s ~/Obsidian-Claude-Vibe-Squad/bin/squad ~/.local/bin/squad
-#   (or add ~/Obsidian-Claude-Vibe-Squad/bin to your PATH)
+# Run these commands from the repository root. For a shortcut on your PATH
+# you can link the command from that directory.
+#   mkdir -p ~/.local/bin
+#   ln -s "$PWD/bin/squad" ~/.local/bin/squad
 #
 # Usage:
-#   squad           — launch / attach (alias: `squad up`, `squad start`)
-#   squad up --safe — suppress the first-run warning and skip doctor; permissions are unchanged
-#   squad stop      — stop + verify the daemon, update live state, then kill the session (aliases: `down`, `close`)
-#   squad restart   — stop, reap survivors, VERIFY the squad is down, then launch
-#                     (`stop && up` is not equivalent: it relaunches onto a
-#                     daemon and a status poller that both survived the stop)
-#   squad status    — print where-are-we summary (no attach)
-#   squad doctor [--deep] — run health check + MCP/runtime audit; --deep includes publication checks
-#   squad mcp-audit — run the MCP/runtime audit
-#   squad attach    — attach to existing session (no launch)
-#   squad detach    — detach the current client (same as Ctrl-b d inside tmux)
-#   squad help      — show this help
-#
-# The launchd daemon is OPTIONAL. `squad up` runs without one; it adds the live
-# daemon segment in the status bar and the documented HTTP tool bridge, and
-# nothing else. Add it whenever you want it, or never:
-#   bash bin/install-routines.sh --daemon-only
+#   bin/squad up      — launch or attach (also bin/squad or bin/squad start)
+#   bin/squad up --safe — suppress the first-run warning and skip doctor without changing permissions
+#   bin/squad stop    — stop the daemon and session (also down or close)
+#                       Board workers keep running.
+#   bin/squad restart — stop, reap survivors, verify shutdown, then launch
+#   bin/squad status  — show current status without attaching
+#   bin/squad doctor [--deep] — check health and MCPs. Add --deep for publication checks.
+#   bin/squad mcp-audit — run the MCP audit
+#   bin/squad attach  — attach to an existing session
+#   bin/squad detach  — detach the current client (Ctrl-b d inside tmux)
+#   bin/squad help    — show this help
 
 set -uo pipefail
 
@@ -366,7 +361,7 @@ squad_restart() {
         echo "✗ REFUSING TO RELAUNCH: the squad is not fully down (see above)." >&2
         echo "  Launching now would adopt whatever is still running, which is the" >&2
         echo "  defect this verb exists to prevent -- not a state to build on." >&2
-        echo "  Fix the named survivor, then run: squad restart" >&2
+        echo "  Fix the named survivor, then run bin/squad restart" >&2
         return 1
     fi
 
@@ -412,7 +407,7 @@ case "${cmd}" in
         if tmux has-session -t squad 2>/dev/null; then
             tmux attach -t squad
         else
-            echo "No squad session running. Start with: squad up"
+            echo "No squad session running. Start with bin/squad up"
             exit 1
         fi
         ;;
@@ -427,11 +422,11 @@ case "${cmd}" in
     help|-h|--help)
         # Range tracks the comment header above; extending the header without
         # extending this truncates the help silently.
-        sed -n '2,26p' "$0" | sed 's/^# //; s/^#//'
+        sed -n '2,20p' "$0" | sed 's/^# //; s/^#//'
         ;;
     *)
         echo "unknown subcommand: ${cmd}"
-        echo "usage: squad [up [--safe|--unsafe]|stop|restart|status|doctor [--deep]|mcp-audit|attach|detach|help]"
+        echo "usage: bin/squad [up [--safe|--unsafe]|stop|restart|status|doctor [--deep]|mcp-audit|attach|detach|help]"
         exit 1
         ;;
 esac

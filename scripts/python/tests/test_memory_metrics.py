@@ -4,7 +4,7 @@ from pathlib import Path
 from scripts.python.memory_metrics import (
     DEFAULT_NOTE_TYPES, DEFAULT_STATUSES, NEGATIVE_OUTCOMES, PROMOTION_EVENT,
     QUEUE_FILES, reachability, utilisation_breadth, negative_feedback_rate,
-    autocapture_write_failures, promotion_events, promotion_throughput,
+    autocapture_failure_reasons, autocapture_write_failures, promotion_events, promotion_throughput,
 )
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -290,13 +290,7 @@ class VocabularyPinTests(unittest.TestCase):
 
 
 class AutocaptureWriteFailureTests(unittest.TestCase):
-    """I5: a broken distillation lane writes no note and moves no metric.
-
-    `reachability` and `utilisation_breadth` describe the notes that exist,
-    not the ones that were never written, so "gemini is unauthenticated for
-    three weeks and memory quietly stops growing" moved nothing at all --
-    the 2026-07-25 shape, reintroduced by the fix for it.
-    """
+    """Vault outages and mechanical fallbacks both remain countable events."""
 
     def _repo(self, rows: list[dict]) -> Path:
         root = Path(tempfile.mkdtemp())
@@ -320,6 +314,26 @@ class AutocaptureWriteFailureTests(unittest.TestCase):
         ])
         self.assertEqual(autocapture_write_failures(root, days=7), 2)
 
+    def test_reasons_preserve_fallbacks_vault_outages_and_unknown_events(self):
+        root = self._repo([
+            {"reason": reason, "at": self._at(days)}
+            for reason, days in (
+                ("vault_unavailable", 1),
+                ("distillation_failed:quota", 1),
+                ("distillation_failed:quota", 2),
+                ("spool_graduation_failed:timeout", 2),
+                ("future_reason", 1),
+                ("vault_unavailable", 30),
+            )
+        ])
+        self.assertEqual(autocapture_failure_reasons(root, days=7), {
+            "vault_unavailable": 1,
+            "distillation_failed:quota": 2,
+            "spool_graduation_failed:timeout": 1,
+            "future_reason": 1,
+        })
+        self.assertEqual(autocapture_write_failures(root, days=7), 5)
+
     def test_an_absent_log_is_zero_not_an_error(self):
         self.assertEqual(
             autocapture_write_failures(Path(tempfile.mkdtemp()), days=7), 0
@@ -330,6 +344,7 @@ class AutocaptureWriteFailureTests(unittest.TestCase):
         (root / "_state").mkdir()
         (root / "_state" / "autocapture-failures.jsonl").write_text(
             "not json\n"
+            + "null\n[]\n42\n"
             + json.dumps({"reason": "no timestamp"})
             + "\n"
             + json.dumps({"reason": "ok", "at": self._at(1)})

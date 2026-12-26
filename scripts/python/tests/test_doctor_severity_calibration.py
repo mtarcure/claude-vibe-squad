@@ -444,12 +444,12 @@ class InstructionDriftSeverityTest(DoctorCalibrationRunner):
         )
 
     def test_stale_roster_count_on_a_live_surface_is_an_issue(self):
-        """README claiming 73 specialists over a 4-row registry is false."""
+        """A one-digit work-type count must match the four map rows."""
 
         def setup(root, _local_bin, _environment):
             seed_instruction_surfaces(root, specialists=4)
             (root / "README.md").write_text(
-                "# Fixture\n\nShips 73 specialists across four lanes.\n",
+                "# Fixture\n\nShips 5 work types across four lanes.\n",
                 encoding="utf-8",
             )
 
@@ -645,17 +645,19 @@ class StandingWarningActionabilityTest(DoctorCalibrationRunner):
 
     def test_vault_root_warning_points_at_the_doc_that_answers_it(self):
         """It pointed at the do-not-commit policy, which never names the var."""
-        _result, summary, _report = self.run_doctor()
+        _result, summary, report = self.run_doctor()
         vault_warnings = [
             warning
             for warning in summary["warnings"]
             if "CHRONO_VAULT_ROOT unset" in warning
         ]
         self.assertEqual(len(vault_warnings), 1, summary["warnings"])
-        self.assertIn("docs/getting-started.md", vault_warnings[0])
+        self.assertIn("docs/getting-started.md sections 2 and 4", vault_warnings[0])
         self.assertNotIn("private-config", vault_warnings[0])
         # And it states the consequence, which is the part a reader acts on.
         self.assertIn("record/recall are off", vault_warnings[0])
+        self.assertIn("optional MCP keys go in ~/.config/shell/secrets.zsh", " ".join(summary["warnings"]))
+        self.assertIn("MCPS list in scripts/bootstrap-mcps.sh", report)
 
     def test_orphaned_lane_cli_is_warned_about_by_pid(self):
         """A `codex exec` reparented to init: nothing will ever reap it."""

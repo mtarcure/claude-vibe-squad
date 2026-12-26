@@ -1,15 +1,7 @@
 #!/bin/bash
-# Vibecoding-check — Layer 2 mode-exit verifier wrapper.
-# Modes invoke this before declaring "done". See specialists/vibecoding-check.md.
-#
-# Usage:
-#   bash bin/vibecoding-check.sh --run-id <id>
-#
-# Exit codes:
-#   0 — pass; mode may advance
-#   1 — pass-after-autofix
-#   2 — retry tier; mode should re-run failing phase
-#   3 — operator surface; mode pauses, state in _state/vibecoding-check/<id>.md
+# Verify a run manifest against its pinned contract and evidence.
+# Pass --run-id <id>. Exit 0 is a pass, 1 a pass after repair, 2 a retry,
+# and 3 requests operator intervention.
 
 set -uo pipefail
 
@@ -31,7 +23,7 @@ source "$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null 
 # caller's working directory instead.
 if ! vibecoding_self="$(vs_resolve_symlink "${BASH_SOURCE[0]}")" \
     || ! vibecoding_code_root="$(cd -- "$(dirname -- "${vibecoding_self}")/.." && pwd -P)"; then
-    echo "ERROR: cannot resolve the vibecoding-check code root beside this wrapper." >&2
+    echo "ERROR: cannot resolve the verifier code root beside this wrapper." >&2
     exit 1
 fi
 

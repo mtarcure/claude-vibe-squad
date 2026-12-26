@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""bin/allowance -- what is left on Claude, Codex, the Google plan and its separate Claude pool.
+
+Plain report by default, `--json` for Chrono, `--only claude,codex,google,grok` to read fewer.
+Grok cannot be read by a script yet (`grok usage` says to run /usage inside grok), so it says unknown.
+
+Each reader is a read-only command that makes no model call and no change:
+
+  Claude  claude -p "/usage" --output-format stream-json --verbose --safe-mode
+          --no-session-persistence --tools ""            (about 2 s)
+  Codex   codex app-server over stdio: initialize, then account/rateLimits/read   (about 2.5 s)
+  Google  agy usage --json                                                         (about 4 s)
+
+Provider keys are stripped from every reader's environment: with a key set, these CLIs bill or
+read the key instead of the subscription (commands checked 2026-12-23).
+A reader that fails prints "unknown" with the reason and the others still print.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from typing import Any, Mapping
+
+# Names only. Never printed, never passed on.
+KEY_VARS = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY",
+)
+SERVICES = ("claude", "codex", "google", "grok")
+TIMEOUT_SECONDS = 30
+WINDOW_NAMES = {10080: "weekly", 300: "5-hour", 60: "hourly"}
+DEFAULT_DIRS = (
+    "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
+)
+
+
+class Unreadable(RuntimeError):
+    """A reader could not produce a number. The message says why, in plain words."""
+
+
+def clean_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    return {k: v for k, v in environ.items() if k not in KEY_VARS}
+
+
+def find_program(name: str, environ: Mapping[str, str]) -> str:
+    found = shutil.which(name, path=environ.get("PATH", ""))
+    if found:
+        return found
+    if environ.get("ALLOWANCE_NO_DEFAULT_PATHS") != "1":
+        for directory in DEFAULT_DIRS:
+            candidate = os.path.join(os.path.expanduser(directory), name)
+            if os.access(candidate, os.X_OK):
+                return candidate
+    raise Unreadable(f"{name} is not installed on this Mac")
+
+
+def left_percent(*, used: float | None = None, remaining_fraction: float | None = None) -> int:
+    """Whole percent left, clamped to 0..100. Pass what the command reported."""
+
+    value = (100 - used) if used is not None else (remaining_fraction or 0) * 100
+    whole = int(value + 0.5)
+    if value > 0 and whole == 0:
+        whole = 1  # never print 0% while something is left
+    return max(0, min(100, whole))
+
+
+def run_reader(argv: list[str], environ: Mapping[str, str]) -> str:
+    try:
+        done = subprocess.run(
+            argv, capture_output=True, text=True, timeout=TIMEOUT_SECONDS,
+            env=clean_environment(environ), stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise Unreadable(f"{os.path.basename(argv[0])} did not answer in {TIMEOUT_SECONDS} seconds") from exc
+    except OSError as exc:
+        raise Unreadable(f"{os.path.basename(argv[0])} could not start: {exc.strerror}") from exc
+    if done.returncode != 0:
+        raise Unreadable(f"{os.path.basename(argv[0])} stopped with exit code {done.returncode}")
+    return done.stdout
+
+
+# --- Claude -----------------------------------------------------------------
+
+def parse_claude(stream: str) -> list[dict[str, Any]]:
+    limits = None
+    for line in stream.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        report = message.get("usage_report") if isinstance(message, dict) else None
+        if isinstance(report, dict):
+            limits = (report.get("rate_limits") or {}).get("limits")
+            break
+    if not isinstance(limits, list) or not limits:
+        raise Unreadable("Claude printed no usage report (it only does on a claude.ai sign-in)")
+    rows = []
+    for limit in limits:
+        scope = ((limit.get("scope") or {}).get("model") or {}).get("display_name")
+        window = str(limit.get("group") or limit.get("kind") or "limit").replace("_", " ")
+        rows.append({
+            "label": f"{window}, {scope} only" if scope else f"{window}, all models",
+            "left_percent": left_percent(used=float(limit.get("percent", 100))),
+            "resets": limit.get("resets_at"),
+            "active": bool(limit.get("is_active", True)),
+        })
+    return rows
+
+
+def read_claude(environ: Mapping[str, str]) -> dict[str, Any]:
+    out = run_reader(
+        [find_program("claude", environ), "-p", "/usage", "--output-format", "stream-json", "--verbose",
+         "--safe-mode", "--no-session-persistence", "--tools", ""], environ)
+    return {"rows": parse_claude(out)}
+
+
+# --- Codex ------------------------------------------------------------------
+
+def _epoch_to_iso(seconds: Any) -> str | None:
+    if not isinstance(seconds, (int, float)):
+        return None
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat()
+
+
+def parse_codex(result: Mapping[str, Any]) -> dict[str, Any]:
+    buckets = result.get("rateLimitsByLimitId") or {}
+    bucket = buckets.get("codex") or result.get("rateLimits") or {}
+    rows = []
+    for slot in ("primary", "secondary"):
+        window = bucket.get(slot)
+        if not isinstance(window, dict):
+            continue
+        minutes = window.get("windowDurationMins")
+        rows.append({
+            "label": WINDOW_NAMES.get(minutes, f"{minutes}-minute window"),
+            "left_percent": left_percent(used=float(window.get("usedPercent", 100))),
+            "resets": _epoch_to_iso(window.get("resetsAt")),
+        })
+    if not rows:
+        raise Unreadable("Codex returned no rate-limit window")
+    credits = result.get("rateLimitResetCredits") or {}
+    return {"rows": rows, "earned_resets": int(credits.get("availableCount") or 0)}
+
+
+def read_codex(environ: Mapping[str, str]) -> dict[str, Any]:
+    program = find_program("codex", environ)
+    requests = (
+        {"method": "initialize", "id": 0,
+         "params": {"clientInfo": {"name": "allowance", "title": "allowance", "version": "1"}}},
+        {"method": "initialized", "params": {}},
+        {"method": "account/rateLimits/read", "id": 1},
+    )
+    process = subprocess.Popen(
+        [program, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, env=clean_environment(environ))
+    # A read blocks for as long as Codex says nothing, so the limit has to end the process.
+    timed_out = threading.Event()
+    limit = threading.Timer(TIMEOUT_SECONDS, lambda: (timed_out.set(), process.kill()))
+    limit.start()
+    result = None
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        for message in requests:
+            process.stdin.write(json.dumps(message) + "\n")
+        process.stdin.flush()
+        for line in process.stdout:
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                continue
+            if reply.get("id") == 1:
+                if "error" in reply:
+                    raise Unreadable("Codex refused the rate-limit read")
+                result = reply.get("result") or {}
+                break
+    except (BrokenPipeError, OSError) as exc:
+        raise Unreadable("Codex closed before it answered") from exc
+    finally:
+        limit.cancel()
+        process.kill()
+        process.wait()
+    if result is None:
+        raise Unreadable(f"Codex did not answer in {TIMEOUT_SECONDS} seconds" if timed_out.is_set()
+                         else "Codex closed before it answered")
+    return parse_codex(result)
+
+
+# --- Google plan (agy) ------------------------------------------------------
+
+GROUP_NAMES = {"gemini models": "Gemini models", "claude and gpt models": "Claude pool in the Google plan"}
+WINDOW_LABELS = {"weekly": "weekly", "5h": "5-hour"}
+
+
+def parse_google(text: str) -> list[dict[str, Any]]:
+    try:
+        groups = json.loads(text)["command"]["data"]["groups"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Unreadable("agy printed no usage groups") from exc
+    parsed = []
+    for group in groups:
+        rows = [{
+            "label": WINDOW_LABELS.get(bucket.get("window"), str(bucket.get("window"))),
+            "left_percent": left_percent(remaining_fraction=float(bucket.get("remaining_fraction", 0))),
+            "resets": bucket.get("reset_time") or None,
+        } for bucket in group.get("buckets", [])]
+        name = str(group.get("name", "")).strip()
+        parsed.append({"name": GROUP_NAMES.get(name.lower(), name), "rows": rows})
+    if not parsed:
+        raise Unreadable("agy printed no usage groups")
+    return parsed
+
+
+def read_google(environ: Mapping[str, str]) -> dict[str, Any]:
+    return {"groups": parse_google(run_reader([find_program("agy", environ), "usage", "--json"], environ))}
+
+
+READERS = {"claude": read_claude, "codex": read_codex, "google": read_google}
+
+
+def collect(only: tuple[str, ...], environ: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+    report: dict[str, dict[str, Any]] = {}
+    for name in SERVICES:
+        if name not in only:
+            continue
+        if name == "grok":
+            report[name] = {"status": "unknown",
+                            "why": "the grok command cannot show it from a script yet; run /usage inside grok"}
+            continue
+        try:
+            report[name] = {"status": "ok", **READERS[name](environ)}
+        except Unreadable as exc:
+            report[name] = {"status": "unknown", "why": str(exc)}
+        except (AttributeError, KeyError, TypeError, ValueError):  # one changed reply must not hide the rest
+            report[name] = {"status": "unknown", "why": "its reply has a shape this script does not know"}
+    return report
+
+
+# --- printing ---------------------------------------------------------------
+
+def _row_text(row: Mapping[str, Any]) -> str:
+    text = f"{row['label']}: {row['left_percent']}% left"
+    if row.get("resets"):
+        text += f", resets {row['resets'].replace('T', ' ').replace('+00:00', '').replace('Z', '')} UTC"
+    if row.get("active") is False:
+        text += " (not the limit right now)"
+    return text
+
+
+def render(report: Mapping[str, Mapping[str, Any]]) -> str:
+    lines: list[str] = []
+    titles = {"claude": "Claude", "codex": "Codex", "google": "Google plan", "grok": "Grok"}
+    for name in SERVICES:
+        data = report.get(name)
+        if data is None:
+            continue
+        if data["status"] != "ok":
+            lines.append(f"{titles[name]}: unknown ({data['why']})")
+            continue
+        lines.append(titles[name])
+        for row in data.get("rows", []):
+            lines.append(f"  {_row_text(row)}")
+        if data.get("earned_resets"):
+            count = data["earned_resets"]
+            lines.append(f"  {count} earned reset{'s' if count != 1 else ''} available")
+        for group in data.get("groups", []):
+            lines.append(f"  {group['name']}")
+            lines.extend(f"    {_row_text(row)}" for row in group["rows"])
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--json", action="store_true", help="print one JSON object for Chrono")
+    parser.add_argument("--only", default=",".join(SERVICES), help="comma list of claude,codex,google,grok")
+    args = parser.parse_args(argv)
+    only = tuple(item.strip() for item in args.only.split(",") if item.strip())
+    unknown = sorted(set(only) - set(SERVICES))
+    if unknown:
+        parser.error(f"unknown service(s): {', '.join(unknown)}")
+    report = collect(only, os.environ)
+    sys.stdout.write(json.dumps(report, indent=2) + "\n" if args.json else render(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

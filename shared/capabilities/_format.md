@@ -1,11 +1,9 @@
 # Capability file format (canonical schema)
 
-Every `shared/capabilities/<mode>/<capability>.md` file conforms to this schema. It instantiates the
-`shared/capabilities/_skeleton.md` S0–S7 spine. This doc locks the format so Phase-1b (the remaining ~27)
-is mechanical. The four exemplars (`project/web-app`, `bounty/smart-contract-web3`, `project/image`,
-`project/self-extension-agent-tooling`) are the reference implementations. These card files are
-maintainer-local and withheld from the public release, which carries generated method-only versions under
-`shared/capabilities/public/` without the lane, state, and cost annotations this schema defines.
+The optional local card inspector reads `shared/capabilities/modeless/<capability>.md`.
+No cards ship with the four work types. The inspector checks structured evidence
+against a local registry. It cannot enable a tool, grant authority or dispatch work.
+See `shared/capabilities/_skeleton.md` for the verification steps.
 
 ## Ground truth (authority for the machine columns)
 
@@ -19,7 +17,7 @@ for the local-CLI cost-tier row-class at `d1f3c5f`; see the `—` note below).
 
 Those rows describe the configured maintainer-host ceiling; they do not prove fresh-clone availability.
 The advertised `capability_state` is the zero-key/default-install state. A card may say `live` only when the
-production role planner can admit its required specialists with no private MCP configuration, vault binding,
+runtime can admit its required specialists with no private MCP configuration, vault binding,
 provider credential, authenticated subscription session, or host-only executable. Otherwise it must say
 `needs_tool` (or `degraded-blueprint` only when the zero-key checkout can actually produce that blueprint)
 and name every additional prerequisite category. Preserve the configured-host ceiling in `state_reason` so
@@ -29,13 +27,12 @@ the conservative default does not erase what a configured installation can do.
 
 ```yaml
 ---
-id: <mode>/<capability>            # matches the file path; the closed `capability:` packet value
-mode: project | bounty            # the two work modes. The retired domain modes (content/outreach/research/maintenance/incident) folded into `project`; legacy ids resolve via validate_capabilities.CAPABILITY_ALIASES
-profile_family: <family>          # OPTIONAL — groups a folded domain under project (content · research · outreach · operations); engineering cards omit it
+id: modeless/<capability>
+mode: modeless
 title: <Human-readable title>
 capability_state: live | lane-gated | degraded-blueprint | needs_tool   # zero-key/default-install state
 state_reason: <one line — zero-key result, required setup, then configured-host ceiling>
-state_evidence: <fresh-install planner evidence plus registry / api-catalog evidence for the ceiling>
+state_evidence: <fresh-install evidence plus registry / api-catalog evidence for the ceiling>
 overlays: [review, truth-rights, impact, accessibility, privacy, memory]  # only those that apply
 gates: [<operator_gate tokens>]   # public_release · paid_media · production_mutation · credential_change · delete · cleanup · live_outreach (+ manual-hold notes for offensive_execution/malware_detonation)
 cost_note: <which steps are subscription / metered / free-local, + budget guard for metered>
@@ -45,7 +42,7 @@ cost_note: <which steps are subscription / metered / free-local, + budget guard 
 - **`capability_state` is a zero-key conservative default.** `bin/validate-capabilities.sh` still checks the
   configured-host tool ceiling from the registry, but that is only an upper bound. If any core-step tool is
   not live (`yes`/`lane-live`), the capability cannot be `live`; even when every tuple is registry-live, the
-  card remains `needs_tool` when the production role planner needs configuration absent from a fresh clone.
+  card remains `needs_tool` when the runtime needs configuration absent from a fresh clone.
   Never assert `live` without fresh-install `state_reason`/`state_evidence`.
 
 ## Step blocks (S0–S7)
@@ -58,20 +55,21 @@ Present them as one 5-column table:
 
 ### Specialists — canonical IDs + three sentinels only
 - Every specialist token is **backticked**. The validator rule: a backticked specialist token must be
-  either a **canonical roster ID** (exists in `shared/specialist-runtime-map.tsv`) **or** one of exactly
-  three whitelisted **backticked sentinels** — no other non-roster token is allowed. No phantom roster IDs.
+  either a **work type** (exists in `shared/specialist-runtime-map.tsv`) **or** one of exactly
+  three whitelisted **backticked sentinels** — no other non-roster token is allowed. Use `light`, `build`, `media` or `security`.
 - **The three sentinels** (`` `Chrono` `` / `` `operator` `` / `` `cross-family-reviewer` ``):
   - `Chrono` — the controller/orchestrator (owns S0 intake, dispatch, S7 capture-recording).
   - `operator` — the human at a gate.
   - `cross-family-reviewer` — the independent review lane (the review overlay's reviewer).
-- When Chrono delegates work, name the sentinel **and** the real roster specialist(s) separately (e.g.
-  `Chrono`, `triage`). Never use free phrases like "Chrono direct", "cross-family reproducer", or
+- When Chrono delegates work, name the sentinel **and** the work type separately (e.g.
+  `Chrono`, `light`). Never use free phrases like "Chrono direct", "cross-family reproducer", or
   "Chrono + contributing specialists".
 
 ### Tools — one tool = one tuple = one lane
 - Grammar: `` `tool` (lane · state · cost_tier) ``. **`lane` is a single value** from the closed enum:
-  `claude | codex | gemini | all | local | none | unknown` (`all` = the 3 card-citable model lanes, matching the
-  registry; `unknown` only for catalog-absent/unregistered tools).
+  `claude | codex | gemini | all | local | none | unknown`. The registry's `all` covers Claude,
+  Codex and Gemini. Grok handles all four work types, but its tool claims remain blocked until
+  verified. Use `unknown` only for catalog-absent or unregistered tools.
 - **`state`** is the registry's `verified_state`: `yes | lane-live | partial | needs-research |
   catalog-absent | no`. Only `yes` and `lane-live` (with its lane caveat) are **live-capable**; `partial`,
   `needs-research`, `catalog-absent`, and `no` fail closed → the step is `needs_tool`/degraded-blueprint.
@@ -126,7 +124,7 @@ The operator_gate token(s) and/or the overlay firing at that step.
 
 ## Overlays (declared in frontmatter; fired at named steps)
 review (S5, mandatory at `safety_level:high`/`heightened_risk`, cross-family) · truth-rights (fires at
-**S4 Verify**, content/publish) · impact G1–G4 (S4→S5, bounty) · accessibility (S4, UI/media) · privacy
+**S4 Verify**, content/publish) · impact (S4→S5, security) · accessibility (S4, UI/media) · privacy
 (any step, PII) · memory (S0 recall + S7 record). See `_skeleton.md` for triggers/owners.
 
 ## Honesty rules (enforced later by the validator; hold now by authoring discipline)

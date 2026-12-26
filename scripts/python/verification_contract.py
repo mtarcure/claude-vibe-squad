@@ -13,29 +13,14 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 CONTRACT_VERSION = "verification-contract/v1"
-SUPPORTED_TYPED_MODES = frozenset({"project", "bounty"})
-# The third engagement state: a packet that declared no mode at all. `modeless`
-# is an AFFIRMATIVE token, never an absence and never an alias for `project`. A
-# dropped/empty `mode` field is not one of these tokens and so fails closed
-# (rejected) here -- the only place a packet's *absence* of a mode becomes the
-# `modeless` token is the single controller translation site (the prepared-packet
-# dispatcher), never a silent `.get()` default. On every AUTHORITY axis a modeless
-# contract takes the INTERSECTION of the typed modes, i.e. the narrower value
-# where they disagree:
-#   - result_type latitude: the project set (no `dry_run`; dry_run is bounty-only)
-#   - capability card (tool projection): forbidden -- cards are mode-scoped under
-#     shared/capabilities/<mode>/, so a modeless packet resolves none (see below)
-#   - memory write floor: forced to `restricted` in clearance.apply_record_policy
-#   - launch timeout budget: the 5400s cap, never bounty's 7200s (board-supervisor)
-# It is deliberately routed to the *project-shaped* contract body (same
-# verification kinds and phase set as ordinary internal work) because "work on
-# our own system / simple research" is exactly project-shaped work; the only
-# field that reveals the state is `mode: "modeless"` itself, which a reader can
-# distinguish from `"project"` at a glance.
+# The dispatcher emits this wire value only after validating the packet. An
+# absent field inside a contract is corruption and must never default to it.
 MODELESS_MODE = "modeless"
-SUPPORTED_MODES = SUPPORTED_TYPED_MODES | frozenset({MODELESS_MODE})
-# Modes whose contract body is the ordinary internal-work shape. `bounty` is the
-# only mode that is NOT project-shaped.
+SUPPORTED_TYPED_MODES: frozenset[str] = frozenset()
+SUPPORTED_MODES = frozenset({MODELESS_MODE})
+# Previously issued v1 contracts are immutable. Their validators must still
+# reconstruct them byte for byte, including the narrower evidence policies.
+ARCHIVED_CONTRACT_MODES = frozenset({"project", "bounty"})
 _PROJECT_SHAPED_MODES = frozenset({"project", MODELESS_MODE})
 REQUIRED_PHASE_IDS = tuple(f"S{i}" for i in range(8))
 LANE_TO_AUTHOR_FAMILY = {
@@ -189,15 +174,19 @@ def _capability_from_admission(admission: Mapping[str, object]) -> dict[str, obj
 
 
 def normalize_authorized_delete_path(value: object) -> str:
-    """Validate one operator-authorized deletion target, file-precise.
+    """Validate one operator-authorized deletion target.
 
-    Deletion authority is enumerated, never inferred: this accepts exactly one
-    canonical, repo-relative, literal FILE path. Directory entries (trailing
-    slash), globs, pathspec magic, traversal, and absolute paths are all
-    rejected here so the contract itself cannot carry an entry that stands for
-    more than one file. Whether the path is *actually* a blob rather than a
-    tree is re-checked against the immutable base tree at integration time,
-    where a git object store is available.
+    Deletion authority is enumerated, never inferred: this accepts one
+    canonical, repo-relative, literal path, either a FILE (``a/b.py``) or an
+    explicit DIRECTORY marked by exactly one trailing slash (``a/legacy/``).
+    A directory entry never stands for "whatever is there later": integration
+    expands it, against the immutable base tree, into the exact list of tracked
+    files beneath it (see ``worktree_isolation.freeze_delete_authorization``).
+    Globs, pathspec magic, traversal, absolute paths and a bare directory name
+    (no slash) are rejected, so a directory can only be named on purpose.
+    Whether a slash-less path is *actually* a blob rather than a tree is
+    re-checked against the base tree at integration time, where a git object
+    store is available.
     """
 
     if not isinstance(value, str) or not value or "\x00" in value:
@@ -218,11 +207,7 @@ def normalize_authorized_delete_path(value: object) -> str:
             "authorized_delete_paths entry must be a literal path, not pathspec "
             f"magic or a pattern: {value!r}"
         )
-    if value.endswith("/"):
-        raise ContractError(
-            f"authorized_delete_paths entry must name a file, not a directory: {value!r}"
-        )
-    segments = value.split("/")
+    segments = (value[:-1] if value.endswith("/") else value).split("/")
     if any(segment in {"", ".", ".."} for segment in segments):
         raise ContractError(
             f"authorized_delete_paths entry is not a canonical path: {value!r}"
@@ -421,6 +406,25 @@ def _plan_review_policy(
 def derive_verification_contract(admission: dict[str, object]) -> dict[str, object]:
     if not isinstance(admission, dict):
         raise ContractError("admission must be an object")
+    if admission.get("mode") != MODELESS_MODE:
+        raise ContractError(
+            f"unsupported mode: {admission.get('mode')!r}. "
+            "Use specialist: light, build, media or security and omit mode."
+        )
+    return _derive_checked(admission)
+
+
+def reconstruct_archived_contract(admission: dict[str, object]) -> dict[str, object]:
+    """Reproduce a historical v1 receipt. This is never an admission path."""
+    if not isinstance(admission, dict):
+        raise ContractError("admission must be an object")
+    mode = admission.get("mode")
+    if not isinstance(mode, str) or mode not in ARCHIVED_CONTRACT_MODES:
+        raise ContractError(f"unsupported archived mode: {mode!r}")
+    return _derive_checked(admission)
+
+
+def _derive_checked(admission: dict[str, object]) -> dict[str, object]:
     forbidden = sorted(_DERIVATION_RESERVED_FIELDS.intersection(admission))
     if forbidden:
         raise ContractError(
@@ -602,7 +606,7 @@ def derive_verification_contract_unchecked(
     """Re-derive for validation without recursively invoking the validator."""
 
     mode = admission.get("mode")
-    if not isinstance(mode, str) or mode not in SUPPORTED_MODES:
+    if not isinstance(mode, str) or mode not in SUPPORTED_MODES | ARCHIVED_CONTRACT_MODES:
         raise ContractError(f"unsupported mode: {mode!r}")
     task_id = _nonempty_string(admission.get("task_id"), "task_id")
     run_id = _nonempty_string(admission.get("run_id"), "run_id")
@@ -635,17 +639,8 @@ def derive_verification_contract_unchecked(
     review_evidence = _typed_review_evidence(admission, result_type)
     capability = _capability_from_admission(admission)
     if mode == MODELESS_MODE and capability["id"] is not None:
-        # Tool-projection fail-closed. A capability card is resolved beneath
-        # shared/capabilities/<mode>/ and grants mode-specific tool authority on
-        # top of the specialist's base projection. A modeless packet has no such
-        # <mode> namespace, so it may resolve NO card: the intersection of the
-        # typed modes' card authority for an unshared card is empty. Refusing it
-        # here keeps a modeless packet from ever carrying more tool projection
-        # than a bare specialist adapter already grants.
-        raise ContractError(
-            "modeless dispatch cannot carry a capability card "
-            "(cards are mode-scoped under shared/capabilities/<mode>/)"
-        )
+        # Cards cannot extend a work type's tool authority.
+        raise ContractError("modeless dispatch cannot carry a capability card")
     gates = _gate_values(admission)
     review_required = _review_required(admission)
     if mode in _PROJECT_SHAPED_MODES:
@@ -682,7 +677,7 @@ def derive_verification_contract_unchecked(
             ],
         }
         required_phase_ids = list(REQUIRED_PHASE_IDS)
-        # `recall` is OPTIONAL in bounty mode, deliberately. A cold lane cannot both call
+        # Archived scope checks allow optional recall. A cold lane cannot both call
         # recall and stay uncontaminated: no filter excludes prior *runs*, because
         # `written_before` compartments only same-run notes and so includes every earlier
         # campaign. Four lanes on one run received a sealed run's kill conclusions this

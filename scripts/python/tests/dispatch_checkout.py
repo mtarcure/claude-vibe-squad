@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,40 @@ from pathlib import Path
 _CACHE: dict[Path, Path] = {}
 _TMPDIRS: list[tempfile.TemporaryDirectory] = []
 _PENDING_DIAGNOSTICS: dict[Path, str] = {}
+
+
+def install_dispatch_assets(root: Path) -> None:
+    """Give a scratch checkout the real work types and native adapter validator.
+
+    Copy only the launch inputs. Preserve any fixtures a test has already
+    provided, including its own dispatcher and host-admission stubs.
+    """
+    source = Path(__file__).resolve().parents[3]
+    paths = [
+        "shared/specialist-runtime-map.tsv",
+        "shared/registries/profiles.tsv",
+        "model-lanes/lane-capabilities.tsv",
+        "model-lanes/specialist-lane-capabilities.v1.json",
+        "model-lanes/grok/main.yaml",
+        "scripts/python/lane_adapter_registry.py",
+        "scripts/python/specialist_capability_source.py",
+    ]
+    from scripts.python.specialist_capability_source import WORK_TYPES
+
+    for kind in WORK_TYPES:
+        paths.extend((
+            f"shared/specialists/{kind}.md",
+            f"model-lanes/gpt-codex/.codex/agents/{kind}.toml",
+            f"model-lanes/claude/.claude/agents/{kind}.md",
+            f"model-lanes/gemini/.gemini/agents/{kind}.md",
+            f"model-lanes/grok/.grok/agents/{kind}.yaml",
+            f"model-lanes/grok/.grok/prompts/{kind}.md",
+        ))
+    for relative in paths:
+        destination = root / relative
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / relative, destination)
 
 
 def _is_linked_worktree(root: Path) -> bool:

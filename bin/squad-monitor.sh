@@ -11,8 +11,9 @@
 #   2. Stale active  — namespace active task has no response in >30m
 #   3. Loop/thrash   — same namespace received duplicate task bodies in 30m
 #
-# Alerts go to chrono pane via tmux send-keys (same shape as bin/outbox-watcher.sh nudges).
-# State stored in _state/monitor/ (hash snapshots + alert dedup flags).
+# Alerts go to the chrono pane through registry_reconciler.py --type-notice, the same safe
+# way as bin/outbox-watcher.sh nudges. One it refuses stays open: the next round tries again.
+# State stored in _state/monitor/ (hash snapshots + alert dedup flags + since when an alert waits).
 # Deps: bash + tmux + stat + jq + python3.
 #
 # Usage:
@@ -51,21 +52,15 @@ mkdir -p "${STATE_DIR}"
 now=$(date +%s)
 alerts=0
 sent_alerts=0
-NOTIFICATION_MODULE="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/scripts/python/chrono_state/notifications.py"
+RECONCILER_MODULE="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/scripts/python/registry_reconciler.py"
 
 # ── helper: send alert to chrono pane ────────────────────────────────────────
 
 send_alert() {
     local msg="$1" pane_cmd="" pane_id="" episode="${2:-${alerted_file:-monitor-${now}}}"
-    local enqueued=0 paged_file="${episode}.paged"
-    [[ "$episode" == */* ]] || paged_file="${VAULT_ROOT}/_state/monitor/${episode}.paged"
-    if python3 "$NOTIFICATION_MODULE" --vault "$VAULT_ROOT" enqueue-resource \
-        --resource squad-monitor --episode "${episode##*/}" --summary "$msg" >/dev/null; then
-        enqueued=1
-        alerts=$((alerts + 1))
-    else
-        echo "durable monitor enqueue failed; episode remains retryable: ${episode}" >&2
-    fi
+    local refused=0 since="" answer="" waiting_file="${episode}.waiting"
+    [[ "$episode" == */* ]] || waiting_file="${VAULT_ROOT}/_state/monitor/${episode}.waiting"
+    alerts=$((alerts + 1))
     # Only type into the pane when Chrono is actually the thing listening.
     # Without this check the alert is delivered to whatever process holds the
     # pane -- and when Chrono has exited, that is a bare shell, which EXECUTES
@@ -79,15 +74,29 @@ send_alert() {
     # only one of them was safe.
     # Keep the validated identity for both sends: a window's active pane can
     # change after the coordinator check, including between text and Enter.
-    if [[ -f "$paged_file" ]]; then
-        : # The pane already received this episode; retry only durable enqueue.
-    elif pane_id="$(chrono_pane_resolve_coordinator_id "${CHRONO_PANE}")" && [[ "$pane_id" =~ ^%[0-9]+$ ]]; then
-        # -l (literal) so special characters are not interpreted by tmux.
-        if tmux send-keys -l -t "$pane_id" "[vibesquad] MONITOR: ${msg}" 2>/dev/null \
-            && tmux send-keys -t "$pane_id" "" Enter 2>/dev/null; then
-            sent_alerts=$((sent_alerts + 1))
-            mkdir -p "$(dirname "$paged_file")" && touch "$paged_file"
-        fi
+    if pane_id="$(chrono_pane_resolve_coordinator_id "${CHRONO_PANE}")" && [[ "$pane_id" =~ ^%[0-9]+$ ]]; then
+        # Never type here directly: with a question open in that window the Enter
+        # would answer it in the operator's name. The safe entry must hear how long
+        # this alert has been refused, because it types into a screen it does not
+        # know only after ten minutes. Each round is a new process, so the time of
+        # the first refusal is kept in a file.
+        mkdir -p "$(dirname "$waiting_file")"
+        since="$(cat "$waiting_file" 2>/dev/null)"
+        [[ "$since" =~ ^[0-9]+$ ]] || since="$now"
+        answer="$(CHRONO_NOTICE_WAITED_SECONDS=$((now - since)) python3 "$RECONCILER_MODULE" \
+            --type-notice "$pane_id" "[vibesquad] MONITOR: ${msg}" 2>&1)"
+        case $? in
+            0|4)
+                # 4 is typed but not proven; typing it again could only double it.
+                sent_alerts=$((sent_alerts + 1))
+                rm -f "$waiting_file"
+                ;;
+            *)
+                refused=1
+                echo "$since" > "$waiting_file"
+                echo "[$(date -u +%H:%M:%SZ)] pane nudge not sent (${answer##*$'\n'}); the next round tries again"
+                ;;
+        esac
     else
         # Not lost: the line below is the durable record, and bin/board-notify.sh
         # serves headless readers. Say which command was there, so a wrong pane
@@ -96,7 +105,7 @@ send_alert() {
         echo "[$(date -u +%H:%M:%SZ)] pane nudge skipped: ${CHRONO_PANE} coordinator pane unresolved or ambiguous (observed '${pane_cmd:-unavailable}')"
     fi
     echo "[$(date -u +%H:%M:%SZ)] ALERT: ${msg}"
-    [[ "$enqueued" == 1 ]]
+    [[ "$refused" == 0 ]]
 }
 
 # ── watchdog helpers (Fix 1 / Fix 2 / Fix 3) ─────────────────────────────────
@@ -286,8 +295,8 @@ archive_completed_inbox() {
         mkdir -p "$archive_dir"
         mv "$task_file" "${archive_dir}/${task_name}"
         echo "[$(date -u +%H:%M:%SZ)] AUTO-ARCHIVED: ${namespace}/inbox/${task_name} (response exists)"
-        rm -f "${STATE_DIR}/${namespace}-stuck-alerted" "${STATE_DIR}/${namespace}-stuck-alerted.paged"
-        rm -f "${STATE_DIR}/stuck-task-${task_id}"-*-alerted "${STATE_DIR}/stuck-task-${task_id}"-*-alerted.paged   # clear the task+lane marker for any lane
+        rm -f "${STATE_DIR}/${namespace}-stuck-alerted"
+        rm -f "${STATE_DIR}/stuck-task-${task_id}"-*-alerted "${STATE_DIR}/stuck-task-${task_id}"-*-alerted.waiting   # clear the task+lane marker for any lane
     done < <(find "${inbox_dir}" -maxdepth 1 -name 'TASK-*.md' 2>/dev/null)
 }
 
@@ -679,7 +688,8 @@ detect_thrash() {
         if [[ "$skipped" -gt 0 || "$skipped_rows" -gt 0 || "$unknown_time_rows" -gt 0 ]]; then
             local summary="NOT_MEASURED thrash ${namespace}: skipped_task_ids=${skipped} measured_task_ids=${measured} skipped_log_rows=$((skipped_rows + unknown_time_rows))"
             local unmeasured_file="${STATE_DIR}/${namespace}.thrash-unmeasured-${bucket}-alerted"
-            if [[ "$measured" -eq 0 && ( "$skipped" -gt 0 || "$skipped_rows" -gt 0 ) && ! -f "$alerted_file" && ! -f "$unmeasured_file" ]]; then
+            # A repeat alert that still waits for the pane was raised too.
+            if [[ "$measured" -eq 0 && ( "$skipped" -gt 0 || "$skipped_rows" -gt 0 ) && ! -f "$alerted_file" && ! -f "${alerted_file}.waiting" && ! -f "$unmeasured_file" ]]; then
                 send_alert "$summary" "$unmeasured_file" || continue
                 touch "$unmeasured_file"
             else
@@ -740,7 +750,7 @@ auto_archive_completed() {
         mv "$task_file" "${archive_dir}/${task_name}"
         echo "[$(date -u +%H:%M:%SZ)] AUTO-ARCHIVED: ${namespace}/active/${task_name} (response exists, ${age}s old)"
         # Clear any stale-alerted flag for this task (it's resolved)
-        rm -f "${STATE_DIR}/${namespace}-stale-${task_name}-alerted" "${STATE_DIR}/${namespace}-stale-${task_name}-alerted.paged"
+        rm -f "${STATE_DIR}/${namespace}-stale-${task_name}-alerted" "${STATE_DIR}/${namespace}-stale-${task_name}-alerted.waiting"
     done < <(find "${active_dir}" -maxdepth 1 -name 'TASK-*.md' 2>/dev/null)
 }
 
@@ -760,5 +770,5 @@ echo "$alerts" > "${STATE_DIR}/last-alert-count"
 if [[ $alerts -eq 0 ]]; then
     : # silent — no output on clean pass
 else
-    echo "[$(date -u +%H:%M:%SZ)] ${alerts} alert(s) durably enqueued; ${sent_alerts} sent to chrono pane."
+    echo "[$(date -u +%H:%M:%SZ)] ${alerts} alert(s) raised; ${sent_alerts} sent to chrono pane."
 fi

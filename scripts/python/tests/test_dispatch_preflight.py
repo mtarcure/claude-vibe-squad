@@ -27,12 +27,7 @@ from verification_contract import (  # noqa: E402
 )
 
 
-ORCHESTRATOR_BLINDNESS_SHAPE = """
-Audit squad-wide prompt and generated-adapter hygiene. Analyze the routing owner
-mismatch that assigned harness script drift to a documentation specialist.
-Compare the canonical specialist boundaries and design a mandatory dispatch
-preflight that prevents the same mismatch before publication.
-""".strip()
+SAMPLE_BRIEF = "Check local dispatch routing and document the results."
 
 
 class DispatchPreflightTests(unittest.TestCase):
@@ -52,10 +47,10 @@ class DispatchPreflightTests(unittest.TestCase):
         for relative in (
             "shared/specialist-runtime-map.tsv",
             "shared/registries/profiles.tsv",
-            "shared/specialists/triage.md",
-            "shared/specialists/prompt-engineer.md",
-            "departments/sysmgmt/specialists/harness-optimizer.md",
-            "departments/content/specialists/technical-writer.md",
+            "shared/specialists/build.md",
+            "shared/specialists/media.md",
+            "shared/specialists/security.md",
+            "shared/specialists/light.md",
             "model-lanes/specialist-lane-capabilities.v1.json",
         ):
             self._copy(relative)
@@ -103,14 +98,10 @@ class DispatchPreflightTests(unittest.TestCase):
         specialist: str,
         acknowledgement: bool = False,
         corrupt_contract_hash: bool = False,
-        body: str = ORCHESTRATOR_BLINDNESS_SHAPE,
+        body: str = SAMPLE_BRIEF,
         write_scope: tuple[str, ...] | None = None,
     ) -> Path:
-        source_namespace = {
-            "technical-writer": "content",
-            "harness-optimizer": "sysmgmt",
-        }[specialist]
-        suffix = "tech" if specialist == "technical-writer" else "harness"
+        suffix = specialist
         if acknowledgement:
             suffix += "-ack"
         task_id = f"TASK-2026-08-10-0771-{suffix}"
@@ -118,7 +109,7 @@ class DispatchPreflightTests(unittest.TestCase):
             {
                 "task_id": task_id,
                 "run_id": "V4-PREFLIGHT-TEST",
-                "mode": "project",
+                "mode": "modeless",
                 "result_type": "normal",
                 "to_model": "claude",
                 "dispatch_kind": "single",
@@ -146,9 +137,10 @@ class DispatchPreflightTests(unittest.TestCase):
             "to_model: claude\n"
             "model_override_reason: Isolate owner advisories from runtime routing changes.\n"
             f"specialist: {specialist}\n"
-            f"source_namespace: {source_namespace}\n"
-            f"compatibility_namespace: {source_namespace}\n"
-            "mode: project\n"
+            "source_namespace: shared\n"
+            "compatibility_namespace: coding\n"
+            "risk: []\n"
+            "mode: modeless\n"
             "result_type: normal\n"
             f"write_scope: [{', '.join(declared_scope)}]\n"
             "read_scope: []\n"
@@ -176,7 +168,7 @@ class DispatchPreflightTests(unittest.TestCase):
 
     def test_exact_contract_violation_is_refused(self) -> None:
         packet = self._packet(
-            specialist="technical-writer", corrupt_contract_hash=True
+            specialist="light", corrupt_contract_hash=True
         )
         verdict = preflight.evaluate_packet(self.repo, packet)
         self.assertEqual(verdict.decision, "deny")
@@ -184,74 +176,69 @@ class DispatchPreflightTests(unittest.TestCase):
         self.assertEqual(verdict.refusals[0]["code"], "exact_contract_violation")
         self.assertIn("does not match", verdict.refusals[0]["message"])
 
-    def test_owner_mismatch_requires_packet_acknowledgement(self) -> None:
-        packet = self._packet(specialist="technical-writer")
-        verdict = preflight.evaluate_packet(self.repo, packet)
-        self.assertEqual(verdict.decision, "needs_ack")
-        self.assertEqual(verdict.exit_code, preflight.EXIT_ACK_REQUIRED)
-        self.assertEqual(len(verdict.warnings), 1)
-        warning = verdict.warnings[0]
-        self.assertEqual(warning["code"], "owner_mismatch")
-        self.assertEqual(warning["selected_specialist"], "technical-writer")
-        self.assertEqual(warning["recommended_specialist"], "harness-optimizer")
-        self.assertFalse(warning["acknowledged"])
-        self.assertEqual(
-            warning["required_ack"],
-            "dispatch_preflight_ack: [owner_mismatch]",
-        )
+    def test_retired_work_cannot_be_acknowledged_into_dispatch(self) -> None:
+        for acknowledgement in (False, True):
+            with self.subTest(acknowledgement=acknowledgement):
+                packet = self._packet(specialist="retired-work", acknowledgement=acknowledgement)
+                verdict = preflight.evaluate_packet(self.repo, packet)
+                self.assertEqual(verdict.decision, "deny")
+                self.assertEqual(verdict.exit_code, preflight.EXIT_REFUSE)
+                self.assertIn("light, build, media or security", verdict.refusals[0]["message"])
+                self.assertEqual(verdict.warnings, ())
+                self.assertIsNone(verdict.ack_sha256)
 
-    def test_packet_acknowledgement_allows_the_warning(self) -> None:
-        packet = self._packet(
-            specialist="technical-writer", acknowledgement=True
-        )
+    def test_stale_owner_acknowledgement_cannot_create_authority(self) -> None:
+        packet = self._packet(specialist="light", acknowledgement=True)
         verdict = preflight.evaluate_packet(self.repo, packet)
         self.assertEqual(verdict.decision, "allow")
         self.assertEqual(verdict.exit_code, preflight.EXIT_PASS)
-        self.assertTrue(verdict.warnings[0]["acknowledged"])
-        self.assertRegex(verdict.warning_set_sha256 or "", r"^[0-9a-f]{64}$")
-        self.assertRegex(verdict.ack_sha256 or "", r"^[0-9a-f]{64}$")
+        self.assertEqual(verdict.warnings, ())
+        self.assertEqual(verdict.informational[-1]["code"], "unused_preflight_acknowledgement")
+        self.assertIsNone(verdict.warning_set_sha256)
+        self.assertIsNone(verdict.ack_sha256)
 
-    def test_acknowledged_owner_warning_and_dirty_advisory_can_coexist(self) -> None:
-        target = self.repo / "shared/specialists/triage.md"
+    def test_unused_acknowledgement_does_not_hide_dirty_advisory(self) -> None:
+        target = self.repo / "shared/specialists/media.md"
         target.write_text(
             target.read_text(encoding="utf-8") + "\ndirty\n", encoding="utf-8"
         )
         packet = self._packet(
-            specialist="technical-writer",
+            specialist="light",
             acknowledgement=True,
-            body=ORCHESTRATOR_BLINDNESS_SHAPE,
+            body=SAMPLE_BRIEF,
             write_scope=(
                 "_state/v4-runtime/orchestration/result.md",
-                "shared/specialists/triage.md",
+                "shared/specialists/media.md",
             ),
         )
         verdict = preflight.evaluate_packet(self.repo, packet)
         self.assertEqual(verdict.decision, "allow")
         self.assertEqual(
             [item["code"] for item in verdict.warnings],
-            [preflight.OWNER_MISMATCH, preflight.DIRTY_WRITE_SCOPE],
+            [preflight.DIRTY_WRITE_SCOPE],
         )
-        self.assertRegex(verdict.ack_sha256 or "", r"^[0-9a-f]{64}$")
+        self.assertIsNone(verdict.ack_sha256)
+        self.assertEqual(verdict.informational[-1]["acknowledgements"], ["owner_mismatch"])
 
     def test_coupled_hash_pin_ordinary_packet_stays_silent(self) -> None:
         artifact = "_state/v4-runtime/orchestration/result.md"
         packet = self._packet(
-            specialist="harness-optimizer",
-            body="Update `shared/specialists/triage.md` to clarify the route.",
-            write_scope=(artifact, "shared/specialists/triage.md"),
+            specialist="build",
+            body="Update `shared/specialists/media.md` to clarify the route.",
+            write_scope=(artifact, "shared/specialists/media.md"),
         )
         self.assertEqual(preflight.authoring_warnings(self.repo, packet), ())
 
     def test_dirty_tracked_write_scope_warns_but_allows(self) -> None:
-        target = self.repo / "shared/specialists/triage.md"
+        target = self.repo / "shared/specialists/media.md"
         target.write_text(
             target.read_text(encoding="utf-8") + "\ndirty\n", encoding="utf-8"
         )
         artifact = "_state/v4-runtime/orchestration/result.md"
         packet = self._packet(
-            specialist="harness-optimizer",
-            body="Update `shared/specialists/triage.md` to clarify the route.",
-            write_scope=(artifact, "shared/specialists/triage.md"),
+            specialist="build",
+            body="Update `shared/specialists/media.md` to clarify the route.",
+            write_scope=(artifact, "shared/specialists/media.md"),
         )
         verdict = preflight.evaluate_packet(self.repo, packet)
         self.assertEqual(verdict.decision, "allow")
@@ -261,16 +248,16 @@ class DispatchPreflightTests(unittest.TestCase):
             [preflight.DIRTY_WRITE_SCOPE],
         )
         self.assertEqual(
-            verdict.warnings[0]["paths"], ["shared/specialists/triage.md"]
+            verdict.warnings[0]["paths"], ["shared/specialists/media.md"]
         )
 
     def test_empty_scope_does_not_treat_every_dirty_path_as_in_scope(self) -> None:
-        target = self.repo / "shared/specialists/triage.md"
+        target = self.repo / "shared/specialists/media.md"
         target.write_text(
             target.read_text(encoding="utf-8") + "\ndirty\n", encoding="utf-8"
         )
         packet = self._packet(
-            specialist="harness-optimizer",
+            specialist="build",
             body="Inspect the current dispatch design and report the result.",
             write_scope=(),
         )
@@ -293,8 +280,8 @@ class DispatchPreflightTests(unittest.TestCase):
         that found nothing. Fail-open is about the decision, not the reporting.
         """
         packet = self._packet(
-            specialist="harness-optimizer",
-            body="Update `shared/specialists/triage.md` to clarify the route.",
+            specialist="build",
+            body="Update `shared/specialists/media.md` to clarify the route.",
         )
         with mock.patch.object(
             preflight, "_git_paths", side_effect=RuntimeError("diagnostic failed")
@@ -309,7 +296,7 @@ class DispatchPreflightTests(unittest.TestCase):
         self.assertIn("diagnostic failed", verdict.warnings[0]["message"])
 
     def test_malformed_advisory_output_is_fail_open(self) -> None:
-        packet = self._packet(specialist="harness-optimizer")
+        packet = self._packet(specialist="build")
         with mock.patch.object(
             preflight,
             "authoring_warnings",
@@ -332,7 +319,7 @@ class DispatchPreflightTests(unittest.TestCase):
         pinners = list(self.coupled_hash_pinners)
         self.assertTrue(pinners, "fixture must include a tracked digest pinner")
         packet = self._packet(
-            specialist="harness-optimizer",
+            specialist="build",
             body=f"Update `{source}` to change a projected capability.",
             write_scope=(artifact, source),
         )
@@ -376,13 +363,13 @@ class DispatchPreflightTests(unittest.TestCase):
             self.assertIn(f"[{preflight.COUPLED_HASH_PIN}]", rendered)
             self.assertIn(pinners[0], rendered)
 
-    def test_same_shape_owned_by_harness_optimizer_is_clean(self) -> None:
+    def test_build_route_reports_concentration_without_gating(self) -> None:
         dispatch_log = self.repo / "_state" / "dispatch-log.jsonl"
         dispatch_log.write_text(
             "".join(
                 json.dumps(
                     {
-                        "specialist": "harness-optimizer",
+                        "specialist": "build",
                         "model_lane": "claude",
                     }
                 )
@@ -391,14 +378,14 @@ class DispatchPreflightTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        packet = self._packet(specialist="harness-optimizer")
+        packet = self._packet(specialist="build")
         verdict = preflight.evaluate_packet(self.repo, packet)
         self.assertEqual(verdict.decision, "allow")
         self.assertEqual(verdict.warnings, ())
         route = next(
             item for item in verdict.informational if item["code"] == "route_resolution"
         )
-        self.assertEqual(route["profile_id"], "claude.fable.xhigh")
+        self.assertEqual(route["profile_id"], "claude.opus56.high")
         self.assertEqual(route["registry_model"], route["effective_model"])
         concentration = next(
             item
@@ -411,7 +398,7 @@ class DispatchPreflightTests(unittest.TestCase):
 
     def test_verdict_binding_rejects_changed_packet_bytes(self) -> None:
         packet = self._packet(
-            specialist="technical-writer", acknowledgement=True
+            specialist="light", acknowledgement=True
         )
         verdict = preflight.evaluate_packet(self.repo, packet)
         self.assertTrue(preflight.verdict_matches_packet(verdict, packet))
@@ -419,28 +406,29 @@ class DispatchPreflightTests(unittest.TestCase):
         self.assertFalse(preflight.verdict_matches_packet(verdict, packet))
         rebound = preflight.evaluate_packet(self.repo, packet)
         self.assertNotEqual(verdict.packet_sha256, rebound.packet_sha256)
-        self.assertNotEqual(verdict.ack_sha256, rebound.ack_sha256)
+        self.assertTrue(preflight.verdict_matches_packet(rebound, packet))
 
     def test_oversized_final_prompt_is_an_exact_refusal(self) -> None:
         packet = self._packet(
-            specialist="harness-optimizer",
+            specialist="build",
             body="x" * (preflight.context_builder.TRUSTED_LAUNCH_PROMPT_LIMIT + 1),
         )
         verdict = preflight.evaluate_packet(self.repo, packet)
         self.assertEqual(verdict.decision, "deny")
         self.assertIn("too large", verdict.refusals[0]["message"])
 
-    def test_cli_emits_the_bound_warning_verdict_and_nonzero_status(self) -> None:
-        packet = self._packet(specialist="technical-writer")
+    def test_cli_emits_the_bound_refusal_verdict_and_nonzero_status(self) -> None:
+        packet = self._packet(specialist="retired-work")
         output = io.StringIO()
         with redirect_stdout(output):
             status = preflight.main(
                 ["--repo-root", str(self.repo), "--packet", str(packet)]
             )
         rendered = json.loads(output.getvalue())
-        self.assertEqual(status, preflight.EXIT_ACK_REQUIRED)
+        self.assertEqual(status, preflight.EXIT_REFUSE)
         self.assertEqual(rendered["schema"], "dispatch-preflight/v1")
-        self.assertEqual(rendered["decision"], "needs_ack")
+        self.assertEqual(rendered["decision"], "deny")
+        self.assertIn("light, build, media or security", rendered["refusals"][0]["message"])
         self.assertEqual(
             rendered["packet_sha256"], hashlib.sha256(packet.read_bytes()).hexdigest()
         )
@@ -483,7 +471,7 @@ class DispatchOverrideTests(unittest.TestCase):
             "shared/namespaces.sh",
             "shared/specialist-runtime-map.tsv",
             "shared/registries/profiles.tsv",
-            "departments/coding/specialists/backend-engineer.md",
+            "shared/specialists/build.md",
         ):
             destination = self.repo / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -522,10 +510,11 @@ class DispatchOverrideTests(unittest.TestCase):
         review_model: str | None = None,
         reason: str | None = "Primary lane is unavailable.",
         triggers: str = "[architecture]",
-        specialist: str = "backend-engineer",
+        specialist: str = "build",
         write_scope: str | None = None,
         delete_paths: str | None = None,
         namespace: str = "coding",
+        route_profile: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         environment = {
             "PATH": f"{self.repo / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -534,7 +523,10 @@ class DispatchOverrideTests(unittest.TestCase):
             "PYTHONDONTWRITEBYTECODE": "1",
             "REVIEWS": "none",
             "REVIEW_TRIGGERS": triggers,
+            "RISK": "[]",
         }
+        if route_profile is not None:
+            environment["ROUTE_PROFILE"] = route_profile
         if review_model is not None:
             environment["REVIEW_MODEL"] = review_model
         if reason is not None:
@@ -560,9 +552,9 @@ class DispatchOverrideTests(unittest.TestCase):
     def _guards(self, fields: dict[str, str]) -> subprocess.CompletedProcess[str]:
         sender = (ROOT / "bin/send-task.sh").read_text(encoding="utf-8")
         review_start = sender.index('if [[ "$MANDATORY_REVIEW" == "true" ]]; then\n')
-        review_end = sender.index('\nif [[ "$REVIEW_CLASS"', review_start)
-        override_start = sender.index('    if [[ "$TO_MODEL" != "$MAP_MODEL" ]]; then\n')
-        override_end = sender.index('    # A sanctioned override', override_start)
+        review_end = sender.index('\nif ! WRITE_SCOPE_JSON=', review_start)
+        override_start = sender.index('if [[ "$TO_MODEL" != "$MAP_MODEL" ]]; then\n')
+        override_end = sender.index('# A sanctioned override', override_start)
         # Keep the production conditions byte-for-byte. Only die is replaced:
         # exit 64 identifies a guard refusal without cleanup/registry effects.
         script = (
@@ -575,7 +567,7 @@ class DispatchOverrideTests(unittest.TestCase):
             "PATH": f"{Path(sys.executable).parent}:{os.defpath}",
             "PYTHONDONTWRITEBYTECODE": "1",
             "DISPATCH_PREFLIGHT": str(ROOT / "scripts/python/dispatch_preflight.py"),
-            "SPECIALIST": "backend-engineer",
+            "SPECIALIST": "build",
             "MAP_MODEL": "gpt-codex",
             "TO_MODEL": fields["to_model"],
             "REVIEW_MODEL": fields.get("review_model", "none"),
@@ -616,7 +608,7 @@ class DispatchOverrideTests(unittest.TestCase):
         model = "gpt-codex" if primary else "claude"
         return (
             "---\nid: TASK-2026-09-08-1625-control\nrun_id: none\nmode: modeless\n"
-            f"to_model: {model}\nspecialist: backend-engineer\nsource_namespace: coding\n"
+            f"to_model: {model}\nspecialist: build\nsource_namespace: shared\nrisk: []\n"
             "return_artifact: result.md\nwrite_scope: [result.md]\n"
             "direct_lane_work_allowed: false\nmandatory_review: false\n"
             "review_model: none\nreview_triggers: []\nreviews: none\n"
@@ -631,9 +623,22 @@ class DispatchOverrideTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 64, result.stderr)
                 self.assertIn("model_override_reason", result.stderr)
 
+    def _assert_build_packet_fields(self, fields: dict[str, str]) -> None:
+        # The wrapper fixture declares empty risk for every build. Check the
+        # actual keys so an extra field cannot hide a lost required field.
+        self.assertEqual(set(fields), {
+            "id", "run_id", "from", "mode", "phase", "type", "priority", "status",
+            "created", "deadline", "write_scope", "authorized_delete_paths", "reviews",
+            "read_context", "return_artifact", "compatibility_namespace", "specialist",
+            "to_model", "risk", "model_override_reason", "source_namespace", "review_model",
+            "mandatory_review", "review_triggers", "success_criteria", "out_of_scope",
+            "parallel_safe", "direct_lane_work_allowed", "operator_approved", "parent_msg_id",
+        })
+        self.assertEqual(fields["risk"], "[]")
+
     def _assert_wrapper_single_line(self, parameter: str, variable: str) -> None:
         ordinary = {
-            "specialist": "backend-engineer",
+            "specialist": "build",
             "to_model": "claude",
             "reason": "Primary lane is unavailable.",
             "write_scope": "scripts/send-task.sh, scripts/python/dispatch_preflight.py",
@@ -663,7 +668,7 @@ class DispatchOverrideTests(unittest.TestCase):
         packet = self._captured_packet(self._wrapper(review_model="gpt-codex", **ordinary))
         fields, _ = preflight.context_builder._parse_task_text(packet)
         self.assertTrue((self.repo / "staging-attempted").exists())
-        self.assertEqual(len(fields), 29)
+        self._assert_build_packet_fields(fields)
         self.assertEqual(fields["specialist"], ordinary["specialist"])
         self.assertEqual(fields["to_model"], ordinary["to_model"])
         self.assertEqual(fields["review_triggers"], ordinary["triggers"])
@@ -699,15 +704,15 @@ class DispatchOverrideTests(unittest.TestCase):
         self._assert_wrapper_single_line("triggers", "REVIEW_TRIGGERS")
 
     def test_wrapper_specialist_without_explicit_model_rejects_before_lookup(self) -> None:
-        result = self._wrapper(to_model=None, specialist="backend-engineer\ncontinued")
+        result = self._wrapper(to_model=None, specialist="build\ncontinued")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("SPECIALIST must be single-line", result.stdout + result.stderr)
         self.assertFalse((self.repo / "staging-attempted").exists())
 
         packet = self._captured_packet(self._wrapper(to_model=None, reason=None))
         fields, _ = preflight.context_builder._parse_task_text(packet)
-        self.assertEqual(len(fields), 29)
-        self.assertEqual(fields["specialist"], "backend-engineer")
+        self._assert_build_packet_fields(fields)
+        self.assertEqual(fields["specialist"], "build")
         self.assertEqual(fields["to_model"], "gpt-codex")
 
     def test_wrapper_preserves_single_line_spacing_and_unicode(self) -> None:
@@ -716,7 +721,7 @@ class DispatchOverrideTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 packet = self._captured_packet(self._wrapper(review_model="gpt-codex", reason=reason))
                 fields, _ = preflight.context_builder._parse_task_text(packet)
-                self.assertEqual(len(fields), 29)
+                self._assert_build_packet_fields(fields)
                 self.assertEqual(fields["model_override_reason"], reason)
 
     def _runtime_rows(self) -> list[dict[str, str]]:
@@ -728,7 +733,7 @@ class DispatchOverrideTests(unittest.TestCase):
     def _set_runtime_fields(self, **updates: str) -> None:
         rows = self._runtime_rows()
         for row in rows:
-            if row["specialist"] == "backend-engineer":
+            if row["specialist"] == "build":
                 row.update(updates)
         with (self.repo / "shared/specialist-runtime-map.tsv").open(
             "w", encoding="utf-8", newline=""
@@ -746,6 +751,11 @@ class DispatchOverrideTests(unittest.TestCase):
         self.assertNotIn("PACKET_BEGIN", result.stdout)
         self.assertFalse((self.repo / "staging-attempted").exists())
         self.assertEqual(list(self.repo.glob("squad-task.*")), [])
+
+    @staticmethod
+    def _must_name_reviewer(row: dict[str, str]) -> str | None:
+        """The security work type always owes a second opinion, so its sender names who gives it."""
+        return "claude" if row["specialist"] == "security" else None
 
     def test_wrapper_validates_namespace_after_lookup(self) -> None:
         # The caller namespace already passes its allowlist. A map lookup must
@@ -776,6 +786,7 @@ class DispatchOverrideTests(unittest.TestCase):
                     packet = self._captured_packet(self._wrapper(
                         specialist=row["specialist"], namespace=namespace,
                         to_model=None, reason=None, triggers="[]",
+                        review_model=self._must_name_reviewer(row),
                     ))
                     fields, _ = preflight.context_builder._parse_task_text(packet)
                     self.assertEqual(fields["source_namespace"], row["source_namespace"])
@@ -808,6 +819,7 @@ class DispatchOverrideTests(unittest.TestCase):
                 with self.subTest(specialist=row["specialist"], lane=lane):
                     packet = self._captured_packet(self._wrapper(
                         specialist=row["specialist"], to_model=lane, triggers="[]",
+                        review_model=self._must_name_reviewer(row),
                     ))
                     fields, _ = preflight.context_builder._parse_task_text(packet)
                     self.assertEqual(fields["to_model"],
@@ -816,7 +828,7 @@ class DispatchOverrideTests(unittest.TestCase):
 
     def _assert_wrapper_utf8(self, parameter: str, variable: str) -> None:
         ordinary = {
-            "specialist": "backend-engineer", "to_model": "claude",
+            "specialist": "build", "to_model": "claude",
             "reason": "Primary café 不可用 — занято 🛠️ e\u0301 �.",
             "write_scope": "docs/café.md, docs/不可用.md",
             "delete_paths": '"docs/занято.md"', "triggers": "[architecture]",
@@ -893,16 +905,103 @@ class DispatchOverrideTests(unittest.TestCase):
                 self.assertEqual(route["review_lane"], expected)
 
     def _tier_packet(self, tier: str | None) -> str:
-        relative = "departments/security/specialists/experimental-attacker.md"
-        destination = self.repo / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / relative, destination)
+        # The current table has no repeated lanes. Simulate review sharing
+        # the escalation lane with a different profile to prove disambiguation.
+        self._set_runtime_fields(
+            escalate_lane="claude", escalate_profile="claude.fable.max",
+            review_lane="claude", review_profile="claude.opus56.max",
+        )
         packet = self._reason_packet("Operator requested the mapped review profile.")
-        packet = packet.replace("specialist: backend-engineer", "specialist: experimental-attacker")
-        packet = packet.replace("source_namespace: coding", "source_namespace: security")
         if tier is not None:
             packet = packet.replace("to_model: claude\n", f"to_model: claude\nroute_tier: {tier}\n")
         return packet
+
+    def test_profile_override_emission_and_resolution(self) -> None:
+        for profile in ("claude.opus56.max", "claude.sonnet56.high", '"claude.sonnet56.high"'):
+            with self.subTest(profile=profile):
+                packet = self._captured_packet(self._wrapper(route_profile=profile, triggers="[]"))
+                self.assertIn(f"route_profile: {profile}\n", packet.split("\n---\n", 1)[0])
+                status, verdict = self._preflight(packet)
+                self.assertEqual(status, 0, verdict)
+                route = next(item for item in verdict["informational"] if item["code"] == "route_resolution")
+                self.assertEqual(route["profile_id"], profile.strip('"'))
+                self.assertEqual(route["route_profile"], profile.strip('"'))
+                fields, _ = preflight.context_builder._parse_task_text(packet)
+                args = preflight.context_builder.trusted_lane_args_for(
+                    self.repo, lane="claude", specialist="build",
+                    route_profile=preflight.context_builder.packet_route_profile(fields),
+                )
+                self.assertEqual(args[args.index("--model") + 1], route["effective_model"])
+
+    def test_profile_override_invalid_refused_before_staging_and_by_preflight(self) -> None:
+        for profile, message in (("codex.sol.high", "different lane"),
+                                 ("claude.unknown", "not in the model table"), ("", "registry id")):
+            with self.subTest(profile=profile):
+                self._assert_before_staging_refusal(self._wrapper(route_profile=profile, triggers="[]"), "ROUTE_PROFILE", message)
+                packet = self._reason_packet("Operator requested Sonnet.").replace("to_model: claude\n", f"to_model: claude\nroute_profile: {profile}\n")
+                status, verdict = self._preflight(packet)
+                self.assertEqual(status, 3, verdict)
+                self.assertIn(message, verdict["refusals"][0]["message"])
+
+    def test_primary_lane_profile_change_requires_reason_but_mapped_profile_does_not(self) -> None:
+        for profile, reason, allowed in (("codex.sol.high", "none", True),
+                                         ("codex.sol.ultra", "none", False),
+                                         ("codex.sol.ultra", "...", False),
+                                         ("codex.sol.ultra", "Operator requested more effort.", True)):
+            with self.subTest(profile=profile, reason=reason):
+                packet = self._reason_packet(reason, primary=True).replace("to_model: gpt-codex\n", f"to_model: gpt-codex\nroute_profile: {profile}\n")
+                status, verdict = self._preflight(packet)
+                self.assertEqual(status, 0 if allowed else 3, verdict)
+                fields, _ = preflight.context_builder._parse_task_text(packet)
+                if allowed:
+                    self.assertEqual(preflight.context_builder.packet_profile_id(self.repo, preflight.context_builder._runtime_row(self.repo, "build"), "codex", fields), profile)
+                else:
+                    self.assertIn("model_override_reason", verdict["refusals"][0]["message"])
+
+    def test_fallback_only_profiles_are_refused_by_wrapper_and_preflight(self) -> None:
+        for profile in ("claude.sonnet.default", "claude.sonnet.default"):
+            with self.subTest(profile=profile):
+                self._assert_before_staging_refusal(
+                    self._wrapper(route_profile=profile, triggers="[]"),
+                    "ROUTE_PROFILE", "native-fallback-only",
+                )
+                packet = self._reason_packet("Operator requested this profile.").replace(
+                    "to_model: claude\n", f"to_model: claude\nroute_profile: {profile}\n"
+                )
+                status, verdict = self._preflight(packet)
+                self.assertEqual(status, 3, verdict)
+                self.assertIn("native-fallback-only", verdict["refusals"][0]["message"])
+
+    def test_fallback_exclusion_follows_registry_usage(self) -> None:
+        profile = "claude.sonnet56.high"
+        packet = self._captured_packet(self._wrapper(route_profile=profile, triggers="[]"))
+        self.assertEqual(self._preflight(packet)[0], 0)
+        registry = self.repo / "shared/registries/profiles.tsv"
+        with registry.open() as stream:
+            reader = csv.DictReader(stream, delimiter="\t")
+            fields, rows = reader.fieldnames, list(reader)
+        for row in rows:
+            if row["profile_id"] == profile:
+                row["usage"] = "native-fallback-only"
+        with registry.open("w") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields, delimiter="\t")
+            writer.writeheader()
+            writer.writerows(rows)
+        (self.repo / "staging-attempted").unlink()
+        self._assert_before_staging_refusal(
+            self._wrapper(route_profile=profile, triggers="[]"),
+            "ROUTE_PROFILE", "native-fallback-only",
+        )
+        status, verdict = self._preflight(packet)
+        self.assertEqual(status, 3, verdict)
+        self.assertIn("native-fallback-only", verdict["refusals"][0]["message"])
+
+    def test_profile_override_wins_over_explicit_tier(self) -> None:
+        packet = self._tier_packet("review").replace("route_tier: review\n", "route_tier: review\nroute_profile: claude.sonnet56.high\n")
+        status, verdict = self._preflight(packet)
+        self.assertEqual(status, 0, verdict)
+        route = next(item for item in verdict["informational"] if item["code"] == "route_resolution")
+        self.assertEqual(route["profile_id"], "claude.sonnet56.high")
 
     def test_review_tier_reports_the_model_selected_for_launch(self) -> None:
         for tier in ("review", '"review"'):
@@ -912,27 +1011,26 @@ class DispatchOverrideTests(unittest.TestCase):
                 self.assertEqual(status, 0, verdict)
                 self.assertEqual(verdict["decision"], "allow")
                 route = next(item for item in verdict["informational"] if item["code"] == "route_resolution")
-                self.assertEqual(route["profile_id"], "claude.opus55.max")
-                self.assertEqual(route["effective_model"], "claude-opus-5-5")
+                self.assertEqual(route["profile_id"], "claude.opus56.max")
+                self.assertEqual(route["effective_model"], "claude-opus-5-6")
                 self.assertEqual(route["registry_model"], route["effective_model"])
                 fields, _ = preflight.context_builder._parse_task_text(packet)
                 launch_args = preflight.context_builder.trusted_lane_args_for(
-                    self.repo, lane="claude", specialist="experimental-attacker",
+                    self.repo, lane="claude", specialist="build",
                     route_tier=preflight.context_builder.packet_route_tier(fields),
                 )
                 self.assertEqual(launch_args[launch_args.index("--model") + 1], route["effective_model"])
 
     def test_codex_tier_reports_the_model_selected_for_launch(self) -> None:
-        relative = "departments/coding/specialists/devops-engineer.md"
-        shutil.copy2(ROOT / relative, self.repo / relative)
+        self._set_runtime_fields(escalate_lane="codex", escalate_profile="codex.sol.ultra")
         for tier, profile, model in (
-            ("primary", "codex.astra.max", "gpt-6-astra"),
-            ("escalate", "codex.sol.ultra", "gpt-6.1-sol"),
+            ("primary", "codex.sol.high", "gpt-6.3-astra"),
+            ("escalate", "codex.sol.ultra", "gpt-6.3-astra"),
         ):
             with self.subTest(tier=tier):
                 packet = self._reason_packet(None, primary=True).replace(
-                    "specialist: backend-engineer", "specialist: devops-engineer"
-                ).replace("to_model: gpt-codex\n", f"to_model: gpt-codex\nroute_tier: {tier}\n")
+                    "to_model: gpt-codex\n", f"to_model: gpt-codex\nroute_tier: {tier}\n"
+                )
                 status, verdict = self._preflight(packet)
                 self.assertEqual(status, 0, verdict)
                 route = next(item for item in verdict["informational"] if item["code"] == "route_resolution")
@@ -941,7 +1039,7 @@ class DispatchOverrideTests(unittest.TestCase):
                 self.assertEqual(route["registry_model"], model)
                 fields, _ = preflight.context_builder._parse_task_text(packet)
                 launch_args = preflight.context_builder.trusted_lane_args_for(
-                    self.repo, lane="codex", specialist="devops-engineer",
+                    self.repo, lane="codex", specialist="build",
                     route_tier=preflight.context_builder.packet_route_tier(fields),
                 )
                 self.assertEqual(launch_args[launch_args.index("--model") + 1], model)
@@ -953,8 +1051,8 @@ class DispatchOverrideTests(unittest.TestCase):
         route = next(item for item in verdict["informational"] if item["code"] == "route_resolution")
         self.assertEqual(route, {
             "code": "route_resolution", "gate": "required",
-            "profile_id": "claude.fable.max", "registry_model": "claude-fable-5-1",
-            "effective_model": "claude-fable-5-1", "review_lane": "none",
+            "profile_id": "claude.fable.max", "registry_model": "claude-fable-5-2",
+            "effective_model": "claude-fable-5-2", "review_lane": "none",
             "model_override": True,
         })
 
@@ -1030,7 +1128,9 @@ class DispatchOverrideTests(unittest.TestCase):
                 self.assertEqual(status, 0, verdict)
 
     def test_wrapper_refuses_default_same_family_before_emission(self) -> None:
-        result = self._wrapper()
+        # Build is normally reviewed by Gemini, including a Gemini override
+        # unless the author explicitly chooses another family.
+        result = self._wrapper(to_model="gemini")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("cross-family", result.stdout + result.stderr)
         self.assertIn("REVIEW_MODEL", result.stdout + result.stderr)
@@ -1043,7 +1143,7 @@ class DispatchOverrideTests(unittest.TestCase):
             reader = csv.DictReader(stream, delimiter="\t")
             rows, fieldnames = list(reader), reader.fieldnames
         for row in rows:
-            if row["specialist"] == "backend-engineer":
+            if row["specialist"] == "build":
                 row["review_lane"] = "none"
         with path.open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=fieldnames, delimiter="\t")
@@ -1077,7 +1177,7 @@ class DispatchOverrideTests(unittest.TestCase):
                 self.assertNotIn("PACKET_BEGIN", result.stdout)
 
     def test_wrapper_primary_and_unreviewed_defaults_unchanged(self) -> None:
-        for triggers, reviewer in (("[architecture]", "claude"), ("[]", "none")):
+        for triggers, reviewer in (("[architecture]", "gemini"), ("[]", "none")):
             with self.subTest(triggers=triggers):
                 packet = self._captured_packet(self._wrapper(to_model=None, reason=None, triggers=triggers))
                 fields, _ = preflight.context_builder._parse_task_text(packet)

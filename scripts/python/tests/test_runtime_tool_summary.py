@@ -27,6 +27,15 @@ class RuntimeToolSummaryTests(unittest.TestCase):
         relations = module.server_relations(payload)
         self.assertEqual(relations["chrono-research-arsenal"], frozenset({"arxiv_search"}))
         self.assertNotIn("perplexity_search_web", relations["chrono-research-arsenal"])
+        # A server may expose more operations than the routes request.
+        # A paper search on the light route is resolved via its provider.
+        light = next(entry for entry in payload["entries"]
+                     if (entry["specialist"], entry["lane"]) == ("light", "gemini"))
+        light["tools"].append({
+            "id": "arxiv_search", "availability": "mcp-operation",
+            "evidence": "chrono-research-arsenal", "provided_by": "chrono-research-arsenal",
+            "requirement": "preferred",
+        })
         academic_entries = [
             (entry["specialist"], entry["lane"])
             for entry in payload["entries"]
@@ -64,28 +73,16 @@ class RuntimeToolSummaryTests(unittest.TestCase):
             [entry for entry in academic_entries if entry[1] not in allowed_lanes],
             [],
         )
-        rows = module.project_runtime_tools(ROOT)
-        self.assertEqual(rows["backend-engineer"]["required_tools"], ())
-        runtime_rows = module.load_runtime_rows(ROOT)
-        backend_lane = module.LANE_NAMES[
-            runtime_rows["backend-engineer"]["primary_lane"]
-        ]
-        expected_backend_tools = {
-            "chrono-research-arsenal",
-            "chrono-vault",
-            "sequential-thinking",
-        }
-        if backend_lane in registry_source_lanes("context7"):
-            expected_backend_tools.add("context7")
-        self.assertEqual(
-            rows["backend-engineer"]["preferred_tools"],
-            tuple(sorted(expected_backend_tools, key=str.casefold)),
-        )
-        self.assertEqual(
-            rows["frontend-engineer"]["required_tools"],
-            ("chrome-devtools", "playwright"),
-        )
-        self.assertNotIn("arxiv_search", rows["frontend-engineer"]["preferred_tools"])
+        rows = module.project_payload(payload, module.load_runtime_rows(ROOT))
+        self.assertEqual(rows["light"]["required_tools"], ())
+        self.assertEqual(rows["light"]["preferred_tools"],
+                         ("chrono-research-arsenal", "sequential-thinking"))
+        self.assertNotIn("arxiv_search", rows["light"]["preferred_tools"])
+        self.assertEqual(rows["build"]["required_tools"], ())
+        self.assertEqual(rows["build"]["preferred_tools"],
+                         ("chrome-devtools", "chrono-research-arsenal", "playwright", "sequential-thinking"))
+        self.assertEqual(rows["media"]["required_tools"], ("chrono-media-studio",))
+        self.assertNotIn("generate_image", rows["media"]["required_tools"])
 
     def test_required_provider_dominates_preferred_provider(self) -> None:
         payload = {

@@ -12,7 +12,7 @@ the exception message. When even error text is suppressed, use a boolean error-b
 (evaluate-then-conditionally-throw, e.g. division-by-zero on a true bit) to exfiltrate bit-by-bit via
 HTTP 500-vs-200 status differentials — zero dependency on rendered output.
 
-**Source:** corpus A §I.1 — Korchagin, "Successful Errors" (PortSwigger Top 10 Web Hacking Techniques
+**Source:** public research — Korchagin, "Successful Errors" (PortSwigger Top 10 Web Hacking Techniques
 of 2025, #1). **Impact class:** RCE / private-data exposure (intrinsic).
 **Governing method:** Phase-3a hypothesis lane of `systematic-attacking`; **leads** only into the
 verification spine. Only fired against operator-authorized in-scope targets, honoring rate limits.

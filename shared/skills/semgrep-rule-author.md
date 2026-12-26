@@ -24,3 +24,4 @@ Turn a confirmed defect pattern into a Semgrep rule that finds its siblings with
 - Project-specific sanitizers are excluded via `pattern-not`.
 - All known instances match, all safe fixtures do not, and the repo-wide false-positive rate is measured and recorded.
 - The message states consequence and fix, and the rule records its originating defect class.
+

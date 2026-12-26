@@ -14,7 +14,7 @@ Design the interactive layer over generated audio assets: adaptive music, dynami
 3. Design the SFX system: sound pools, round-robin/randomization to avoid repetition, and spatialization rules.
 4. Define mix buses and ducking rules (e.g. duck SFX under dialogue) as deterministic parameters, not vibes.
 5. For each cue, specify trigger, parameters, and a memory/voice-count/streaming budget; name the middleware/runtime target.
-6. Hand rendering to the audio asset specialists and integration to `game-engineer`; never self-clear voice-likeness.
+6. Hand rendering to `media` work and engine integration to `build` work; never self-clear voice-likeness.
 
 ## Acceptance
 - Every audio state has entry/exit + transition behavior; no unbounded voice count.

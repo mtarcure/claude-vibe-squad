@@ -323,16 +323,15 @@ if [[ "$PUBLIC_EXPORT" -eq 1 ]]; then
     remote_ref_report="${TMP_DIR}/remote-ref-audit.txt"
     remote_ref_ledger="${export_tool_root}/_state/public-export-2026-07-21/export-ledger.jsonl"
     if git -C "$VAULT_ROOT" remote get-url public >/dev/null 2>&1; then
-        # Operator-accepted residual (2026-07-28, remediation choice C): the
-        # retained refs/pull/1/head pre-clean-slate lineage is LOW severity
-        # (operator's own identity, 0 credentials) and was explicitly accepted.
-        # See _state/security-scan-2026-07-28/remote-exposure-report.md. The
-        # accepted-risk record is pinned to the reviewed SHA; any ref drift is
-        # classified normally and fails closed.
-        python3 "${export_tool_root}/tools/export/remote_ref_audit.py" \
-            --remote public --clean-ref refs/remotes/public/main --repo "$VAULT_ROOT" \
-            --ledger "$remote_ref_ledger" \
-            --accept-ref 'refs/pull/1/head=64aa37ff47cf4f1c8b2eb259f42eadbee61e9324' \
+        # Keep the exact reviewed ref and revision in the private checkout.
+        # No pin means no exception. The auditor rejects malformed pins and drift.
+        audit_args=(--remote public --clean-ref refs/remotes/public/main --repo "$VAULT_ROOT"
+                    --ledger "$remote_ref_ledger")
+        ref_pin="${export_tool_root}/shared/registries/private/accepted-public-ref.txt"
+        if [[ -f "$ref_pin" && ! -L "$ref_pin" ]]; then
+            audit_args+=(--accept-ref "$(<"$ref_pin")")
+        fi
+        python3 "${export_tool_root}/tools/export/remote_ref_audit.py" "${audit_args[@]}" \
             > "$remote_ref_report" 2>&1
         remote_ref_status=$?
         if [[ "$remote_ref_status" -eq 0 ]]; then
@@ -373,15 +372,14 @@ done
 {
     if grep -RInE '45 specialists|all 45 specialists|scripts/send-req\.sh|currently has FILL placeholders|<FILL:|Department Lead|Security Lead|Research Lead|Content Lead|SysMgmt Lead|Claude Security|Claude Ops|claude-sec|claude-ops|5 compatibility Lead|5-tile sidebar|Lead coordinates specialist execution|Leads coordinate|Lead'\''s job|Lead does NOT|Claude-Lead' \
         "${VAULT_ROOT}/README.md" "${VAULT_ROOT}/CLAUDE.md" "${VAULT_ROOT}/chrono" \
-        "${VAULT_ROOT}/docs" "${VAULT_ROOT}/shared" 2>/dev/null \
-        | grep -vE "docs/adding-a-specialist\\.md:.*no \`<FILL:\\.\\.\\.>\` placeholders remain"; then
+        "${VAULT_ROOT}/docs" "${VAULT_ROOT}/shared" 2>/dev/null; then
         :
     fi
     # A serialized field may begin a line or follow a mapping/list delimiter.
     # Keeping only the line-start branch let minified records evade this gate.
     if grep -RInE '(^|[,{[])[[:space:]]*["'\'']?(to_lead|owning_lead|primary_lead|lead_direct_allowed)["'\'']?[[:space:]]*:' \
         "${VAULT_ROOT}/README.md" "${VAULT_ROOT}/CLAUDE.md" "${VAULT_ROOT}/chrono" \
-        "${VAULT_ROOT}/docs" "${VAULT_ROOT}/shared/protocol.md" "${VAULT_ROOT}/shared/modes" \
+        "${VAULT_ROOT}/docs" "${VAULT_ROOT}/shared/protocol.md" "${VAULT_ROOT}/shared/specialists" \
         "${VAULT_ROOT}/examples" 2>/dev/null; then
         :
     fi
@@ -390,8 +388,7 @@ done
     # that names its own filename ("cat docs/handoffs/<this file>") is not
     # instruction drift, it is an archive being an archive -- and that single
     # self-reference was failing the nightly's product-hygiene phase every run.
-    # CLAUDE.md § Session Resume already classes docs/handoffs, old plans and
-    # old specs as historical; this makes the scan agree with that.
+    # docs/handoffs, old plans and old specs are history, not a source to resume from.
     if grep -RInE 'docs/handoffs/[0-9]{4}-|docs/specs/spec-[0-9]|docs/plans/[0-9]{4}-' \
         --exclude-dir=handoffs --exclude-dir=specs --exclude-dir=plans \
         "${VAULT_ROOT}/README.md" "${VAULT_ROOT}/CLAUDE.md" "${VAULT_ROOT}/chrono" \

@@ -53,7 +53,7 @@ class ReleaseVersionTests(unittest.TestCase):
             ("README.md badge image URL", "README.md",
              f"![version](https://img.shields.io/badge/version-{self.version}-blue)"),
             ("README.md current-release prose", "README.md",
-             f"**{self.version}** is the current release;"),
+             f"**{self.version}** is the current release"),
             ("SECURITY.md current-release passage", "SECURITY.md",
              f"The current release is **{self.version}**;"),
         )

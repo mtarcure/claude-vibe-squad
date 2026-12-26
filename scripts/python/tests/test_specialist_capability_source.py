@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts/python"))
 import gen_runtime_tool_summary  # noqa: E402
 from specialist_capability_source import (  # noqa: E402
     LANES,
+    WORK_TYPES,
     SURFACE_SCHEMA,
     CapabilityRef,
     CapabilitySourceError,
@@ -90,13 +91,13 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
             self.assertTrue(any(issue["path"] == planted
                                 for issue in json.loads(result.stdout)["diagnostics"]))
 
-    def test_projection_compatibility_hashes_include_current_and_explicit_prior(self) -> None:
+    def test_projection_accepts_current_digest_and_only_explicit_migrations(self) -> None:
         _entries, payload = load_source(ROOT)
         accepted = accepted_source_sha256s(ROOT, payload)
-        self.assertIn(source_sha256(ROOT), accepted)
-        self.assertTrue(
-            set(payload["projection_compatible_source_sha256s"]) < accepted
-        )
+        self.assertEqual(accepted, {source_sha256(ROOT)})
+        prior = "a" * 64
+        payload["projection_compatible_source_sha256s"] = [prior]
+        self.assertEqual(accepted_source_sha256s(ROOT, payload), {source_sha256(ROOT), prior})
 
     def test_role_surface_payload_is_canonical_and_splits_brokered_mcps(self) -> None:
         entry = {
@@ -115,7 +116,7 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
                 CapabilityRef("a-tool", "required", "available", "host-PATH"),
             ),
             "mcps": (
-                CapabilityRef("lead:research", "preferred", "available", "lane-inventory"),
+                CapabilityRef("lead:paper-search", "preferred", "available", "lane-inventory"),
                 CapabilityRef("vault", "required", "available", "lane-inventory"),
             ),
         }
@@ -128,7 +129,7 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
                 "skills": ["a-skill", "z-skill"],
                 "tools": ["a-tool", "z-tool"],
                 "mcps": ["vault"],
-                "brokered_mcps": ["research"],
+                "brokered_mcps": ["paper-search"],
             },
         )
 
@@ -172,6 +173,7 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
             for specialist, row in rows.items()
             for lane in validator.routed_lanes(row)
         }
+        self.assertEqual(expected, {(name, lane) for name in WORK_TYPES for lane in LANES})
         self.assertEqual(set(entries), expected)
         self.assertEqual(
             len(entries),
@@ -189,45 +191,42 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
             validator.required_primary_diagnostics(rows, entries, root=ROOT), []
         )
 
-    def test_migrated_primary_capabilities_and_gemini_budget_adapter(self) -> None:
-        entries, _payload = load_source(ROOT)
-        for specialist, lane in (("detection-engineer", "gpt-codex"),
-                                 ("kestrel", "claude"), ("summarizer", "gemini")):
-            with self.subTest(specialist=specialist):
-                self.assertEqual(entries[specialist, lane]["coverage"], "full")
-                self.assertIn("chrono-vault", available_arrays(entries, specialist, lane)["mcps"])
-        self.assertIn("detection-as-code",
-                      available_arrays(entries, "detection-engineer", "gpt-codex")["skills"])
-        self.assertEqual(entries["detection-engineer", "claude"]["coverage"], "partial")
-        self.assertEqual(entries["synthesizer", "gemini"]["coverage"], "partial")
-        for name in ("summarizer", "synthesizer"):
-            adapter = ROOT / "model-lanes/gemini/.gemini/agents" / f"{name}.md"
-            registry.validate_adapter_file(ROOT, "gemini", adapter)
+    def test_work_type_primary_capabilities_and_gemini_adapters(self) -> None:
+        entries, _ = load_source(ROOT)
+        for name, primary in (("security", "gpt-codex"), ("build", "gpt-codex"),
+                              ("light", "gemini"), ("media", "gemini")):
+            with self.subTest(work_type=name):
+                for lane in LANES:
+                    self.assertEqual(entries[name, lane]["coverage"],
+                                     "full" if lane == primary else "partial")
+                self.assertIn("chrono-research-arsenal", available_arrays(entries, name, primary)["mcps"])
+                adapter = ROOT / "model-lanes/gemini/.gemini/agents" / f"{name}.md"
+                registry.validate_adapter_file(ROOT, "gemini", adapter)
+        self.assertIn("generate_image", available_arrays(entries, "media", "gemini")["tools"])
+        self.assertIn("semgrep", available_arrays(entries, "security", "gpt-codex")["tools"])
         self.assertFalse(any(lane == "kimi" for _, lane in entries))
 
     def test_primary_coverage_check_detects_regression_after_migration(self) -> None:
         entries, _payload = load_source(ROOT)
         rows = validator.runtime_rows(ROOT)
         changed = dict(entries)
-        changed["detection-engineer", "gpt-codex"] = {
-            **entries["detection-engineer", "gpt-codex"], "coverage": "partial"}
+        changed["security", "gpt-codex"] = {
+            **entries["security", "gpt-codex"], "coverage": "partial"}
         issues = validator.source_coverage_diagnostics(rows, changed)
-        self.assertTrue(any(item["identifier"] == "detection-engineer:gpt-codex"
+        self.assertTrue(any(item["identifier"] == "security:gpt-codex"
                             and "primary lane must declare full coverage" in item["message"]
                             for item in issues), issues)
-        del changed["summarizer", "gemini"]
+        del changed["light", "gemini"]
         issues = validator.source_coverage_diagnostics(rows, changed)
-        self.assertTrue(any(item["identifier"] == "summarizer:gemini" for item in issues), issues)
+        self.assertTrue(any(item["identifier"] == "light:gemini" for item in issues), issues)
 
     def test_required_installed_skill_root_is_usable(self) -> None:
         payload = json.loads((ROOT / SOURCE_RELATIVE).read_text(encoding="utf-8"))
-        entry = next(item for item in payload["entries"] if item["skills"])
-        skill = entry["skills"][0]
-        skill.update(
-            requirement="required",
-            availability="installed-skill-root",
-            evidence="installed-skill-root",
-        )
+        entry = next(item for item in payload["entries"]
+                     if (item["specialist"], item["lane"]) == ("light", "claude"))
+        skill = {"id": "fixture-skill", "requirement": "required",
+                 "availability": "installed-skill-root", "evidence": "installed-skill-root"}
+        entry["skills"] = [skill]
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "source.json"
@@ -259,14 +258,17 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
                 self.assertIn(ref.provided_by, assigned)
                 if not ref.provided_by.startswith("lead:"):
                     assigned_operations[ref.provided_by].add(ref.identifier)
-        # Every directly callable provider operation must have at least one
-        # current routed consumer. This closes both directions without copying a
-        # roster-dependent declaration count into the test.
-        direct_server_operations = {
-            server_id: operations
-            for server_id, operations in servers.items()
-            if not server_id.startswith("lead:")
-        }
+        # Keep unused operations in the catalogue so public checks can still
+        # detect a promise made by a newly added adapter. Work types request
+        # only the image operation. Video and prior-art checks have no route.
+        self.assertEqual(assigned_operations, {
+            "chrono-dedup": set(),
+            "chrono-media-studio": {"generate_image"},
+            "chrono-research-arsenal": set(),
+        })
+        self.assertIn("prior_art_check", servers["chrono-dedup"])
+        self.assertIn("generate_video", servers["chrono-media-studio"])
+        self.assertIn("arxiv_search", servers["chrono-research-arsenal"])
         if "public_projection" in payload:
             # The public catalogue deliberately retains private operation
             # names so S2 still detects a planted promise. Only providers
@@ -284,10 +286,7 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
             }
             self.assertEqual(set(payload["public_projection"]["withheld_providers"]), withheld)
             for identifier in withheld:
-                if identifier in direct_server_operations:
-                    self.assertEqual(assigned_operations[identifier], set())
-                    direct_server_operations[identifier] = set()
-        self.assertEqual(assigned_operations, direct_server_operations)
+                self.assertFalse(assigned_operations.get(identifier, set()))
 
     def test_validator_fails_closed_on_runtime_projection_drift(self) -> None:
         entries, _payload = load_source(ROOT)
@@ -357,29 +356,19 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
     def test_required_tools_are_satisfied_only_by_primary_available_source(self) -> None:
         entries, _payload = load_source(ROOT)
         rows = validator.runtime_rows(ROOT)
-        self.assertEqual(
-            validator.required_primary_diagnostics(rows, entries, namespace="security"),
-            [],
-        )
-        self.assertTrue(
-            {"chrome-devtools", "playwright"}.issubset(
-                set(available_arrays(entries, "scout", "claude")["mcps"])
-            )
-        )
-        self.assertEqual(
-            {lane for specialist, lane in entries if specialist == "scout"},
-            {"claude", "gpt-codex"},
-        )
-        self.assertEqual(entries[("scout", "gpt-codex")]["coverage"], "partial")
-        frontend = entries[("frontend-engineer", "gpt-codex")]
-        self.assertEqual(
-            tuple(
-                ref.identifier
-                for ref in frontend["mcps"]
-                if ref.requirement == "required"
-            ),
-            ("chrome-devtools", "playwright"),
-        )
+        self.assertEqual(validator.required_primary_diagnostics(rows, entries, root=ROOT), [])
+        primary = entries[("media", "gemini")]
+        required = {ref.identifier for ref in primary["mcps"] if ref.requirement == "required"}
+        self.assertEqual(required, {"chrono-media-studio"})
+        self.assertIn("chrono-media-studio", available_arrays(entries, "media", "gpt-codex")["mcps"])
+        # The same provider on the backup lane cannot satisfy a broken primary.
+        entries[("media", "gemini")] = {
+            **primary, "mcps": tuple(ref for ref in primary["mcps"] if ref.identifier not in required)
+        }
+        issues = validator.required_primary_diagnostics(rows, entries, root=ROOT)
+        self.assertTrue(any(issue["check"] == "required-primary"
+                            and issue["identifier"] == "media:gemini:chrono-media-studio"
+                            for issue in issues), issues)
 
     @unittest.skipUnless(
         (ROOT / "shared/registries/skill-tool-registry.tsv").is_file(),
@@ -407,8 +396,8 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
             self.assertIn("status: authored", (ROOT / rows[name]["path_or_source"]).read_text(encoding="utf-8"))
 
     def test_adapter_render_is_deterministic_and_preserves_gemini_native_tools(self) -> None:
-        first = registry.render_adapter(ROOT, "gemini", "scout")
-        second = registry.render_adapter(ROOT, "gemini", "scout")
+        first = registry.render_adapter(ROOT, "gemini", "security")
+        second = registry.render_adapter(ROOT, "gemini", "security")
         self.assertEqual(first, second)
         self.assertIn('tools: ["read_file"', first)
         self.assertIn(f"capability_source: {SOURCE_RELATIVE.as_posix()}", first)
@@ -416,17 +405,17 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
 
     def test_projection_roundtrip_preserves_unrelated_adapter_content(self) -> None:
         codex = (
-            'name = "frontend_engineer"\n'
+            'name = "build"\n'
             'sandbox_mode = "workspace-write"\n'
             '# curated-policy: keep-me\n'
             'developer_instructions = """Canonical specialist instructions live at '
-            '`departments/coding/specialists/frontend-engineer.md`."""\n'
+            '`shared/specialists/build.md`."""\n'
         )
         first = registry.upsert_capability_projection(
-            ROOT, "gpt-codex", "frontend-engineer", codex
+            ROOT, "gpt-codex", "build", codex
         )
         second = registry.upsert_capability_projection(
-            ROOT, "gpt-codex", "frontend-engineer", first
+            ROOT, "gpt-codex", "build", first
         )
         self.assertEqual(first, second)
         self.assertIn('sandbox_mode = "workspace-write"', second)
@@ -434,24 +423,24 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
         self.assertEqual(second.count(registry.PROJECTION_BEGIN), 1)
 
         gemini = (
-            "---\nname: bounty-researcher\n"
+            "---\nname: light\n"
             'tools: ["read_file","run_shell_command"]\n'
             "---\n\nCanonical specialist instructions live at "
-            "`departments/research/specialists/bounty-researcher.md`.\n"
+            "`shared/specialists/light.md`.\n"
         )
         projected = registry.upsert_capability_projection(
-            ROOT, "gemini", "bounty-researcher", gemini
+            ROOT, "gemini", "light", gemini
         )
         self.assertIn('tools: ["read_file","run_shell_command"]', projected)
         self.assertIn(
-            'capability_mcps: ["chrono-vault","sequential-thinking"]',
+            'capability_mcps: ["chrono-research-arsenal","sequential-thinking"]',
             projected,
         )
         self.assertNotIn("capability_tools:", projected)
         self.assertEqual(
             projected,
             registry.upsert_capability_projection(
-                ROOT, "gemini", "bounty-researcher", projected
+                ROOT, "gemini", "light", projected
             ),
         )
 
@@ -460,29 +449,29 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
         # at launch via `-c model_reasoning_effort=<profile effort>`. A static pin in
         # the codex adapter would shadow the selected profile (e.g. ultra/max), so a
         # fresh render must never emit it, while unrelated policy (sandbox_mode) stays.
-        rendered = registry.render_adapter(ROOT, "gpt-codex", "devops-engineer")
+        rendered = registry.render_adapter(ROOT, "gpt-codex", "build")
         self.assertNotIn("model_reasoning_effort", rendered)
         self.assertIn('sandbox_mode = "workspace-write"', rendered)
 
     def test_codex_projection_upsert_strips_legacy_reasoning_effort(self) -> None:
         codex_with_pin = (
-            'name = "frontend_engineer"\n'
+            'name = "build"\n'
             'description = "x"\n'
             'model_reasoning_effort = "high"\n'
             'sandbox_mode = "workspace-write"\n'
             "# BEGIN SPECIALIST CAPABILITY PROJECTION\n"
             "# END SPECIALIST CAPABILITY PROJECTION\n"
             'developer_instructions = """Canonical specialist instructions live at '
-            '`departments/coding/specialists/frontend-engineer.md`."""\n'
+            '`shared/specialists/build.md`."""\n'
         )
         first = registry.upsert_capability_projection(
-            ROOT, "gpt-codex", "frontend-engineer", codex_with_pin
+            ROOT, "gpt-codex", "build", codex_with_pin
         )
         self.assertNotIn("model_reasoning_effort", first)
         self.assertIn('sandbox_mode = "workspace-write"', first)
         # Idempotent: a second pass on already-clean text keeps it clean.
         second = registry.upsert_capability_projection(
-            ROOT, "gpt-codex", "frontend-engineer", first
+            ROOT, "gpt-codex", "build", first
         )
         self.assertEqual(first, second)
 
@@ -503,88 +492,53 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
                 offenders.append(adapter.name)
         self.assertEqual(offenders, [], f"codex adapters pin effort: {offenders}")
 
-    def test_committed_codex_overlays_pin_no_reasoning_effort(self) -> None:
-        # One fact, one home: effort is a route-tier launch decision (profiles.tsv),
-        # never restated in a static role overlay. A stale overlay copy ages
-        # independently of the profile registry, so the gpt-codex overlays must not
-        # carry model_reasoning_effort.
-        import json
+    def test_static_overlays_cannot_shadow_dispatched_effort(self) -> None:
+        self.assertEqual(list((ROOT / "shared/lane-role-overlay").rglob("*.json")), [])
 
-        overlays = sorted(
-            (ROOT / "shared/lane-role-overlay/v1/gpt-codex").glob("*.json")
-        )
-        self.assertTrue(overlays, "no gpt-codex role overlays found")
-        offenders = [
-            overlay.name
-            for overlay in overlays
-            if "model_reasoning_effort"
-            in json.loads(overlay.read_text(encoding="utf-8")).get("fields", {})
-        ]
-        self.assertEqual(offenders, [], f"overlays pin effort: {offenders}")
+    def test_optional_tool_is_preferred_and_available(self) -> None:
+        entries, _ = load_source(ROOT)
+        optional = next(ref for ref in entries[("security", "claude")]["tools"]
+                        if ref.identifier == "bandit")
+        self.assertEqual(optional.requirement, "preferred")
+        self.assertEqual(optional.availability, "available")
+        self.assertIn("bandit", available_arrays(entries, "security", "claude")["tools"])
 
-    def test_nmap_is_explicitly_preferred_and_available(self) -> None:
-        entries, _payload = load_source(ROOT)
-        nmap = next(ref for ref in entries[("scout", "claude")]["tools"] if ref.identifier == "nmap")
-        self.assertEqual(nmap.requirement, "preferred")
-        self.assertEqual(nmap.availability, "available")
-        self.assertIn("nmap", available_arrays(entries, "scout", "claude")["tools"])
-
-    def test_arxiv_wrapper_survives_while_firecrawl_is_absent_on_every_lane(self) -> None:
-        entries, _payload = load_source(ROOT)
-        rows = validator.runtime_rows(ROOT)
+    def test_paper_search_provider_survives_without_a_standalone_executable(self) -> None:
+        entries, payload = load_source(ROOT)
         self.assertEqual({lane for _, lane in entries}, set(LANES))
-        for (specialist, lane), entry in entries.items():
-            with self.subTest(specialist=specialist, lane=lane):
+        for key, entry in entries.items():
+            with self.subTest(pair=key):
                 self.assertNotIn("firecrawl", {ref.identifier for ref in entry["tools"]})
                 self.assertNotIn("firecrawl", {ref.identifier for ref in entry["mcps"]})
-        gemini_wrapper_consumers = []
-        for specialist, row in sorted(rows.items()):
-            if "gemini" not in validator.routed_lanes(row):
-                continue
-            entry = entries[(specialist, "gemini")]
-            wrapper = next(
-                (
-                    ref
-                    for ref in entry["tools"]
-                    if ref.identifier == "arxiv_search"
-                ),
-                None,
-            )
-            if wrapper is None:
-                continue
-            gemini_wrapper_consumers.append(specialist)
-            self.assertEqual(wrapper.availability, "mcp-operation")
-            self.assertEqual(wrapper.provided_by, "chrono-research-arsenal")
-            self.assertIn(
-                "chrono-research-arsenal",
-                {ref.identifier for ref in entry["mcps"]},
-            )
-        self.assertGreater(
-            len(gemini_wrapper_consumers),
-            0,
-            "no current Gemini-routed specialist consumes arxiv_search",
-        )
+        provider = next(s for s in payload["servers"] if s["id"] == "chrono-research-arsenal")
+        self.assertIn("arxiv_search", provider["provides"])
+        projected = available_arrays(entries, "light", "gemini")
+        self.assertIn(provider["id"], projected["mcps"])
+        self.assertNotIn("arxiv_search", projected["tools"])
 
     def test_four_lane_source_without_retired_arsenal_operations(self) -> None:
         self.assertEqual(set(LANES), {"gpt-codex", "claude", "gemini", "grok"})
         payload = json.loads((ROOT / SOURCE_RELATIVE).read_text(encoding="utf-8"))
         retired = {"xai_search", "perplexity_search", "firecrawl_scrape",
                    "firecrawl_crawl", "firecrawl_parse"}
-        payload["entries"] = [entry for entry in payload["entries"] if entry["lane"] in LANES]
-        for server in payload["servers"]:
-            server["provides"] = [name for name in server["provides"] if name not in retired]
-        for entry in payload["entries"]:
-            entry["tools"] = [ref for ref in entry["tools"] if ref["id"] not in retired]
+        self.assertTrue(all(entry["lane"] in LANES for entry in payload["entries"]))
+        self.assertTrue(all(retired.isdisjoint(server["provides"]) for server in payload["servers"]))
+        self.assertFalse(any(ref["id"] in retired for entry in payload["entries"] for ref in entry["tools"]))
+        # Exercise the operation contract using a synthetic assignment.
+        light = next(item for item in payload["entries"]
+                     if (item["specialist"], item["lane"]) == ("light", "gemini"))
+        light["tools"].append({
+            "id": "arxiv_search", "requirement": "preferred", "availability": "mcp-operation",
+            "provided_by": "chrono-research-arsenal", "evidence": "chrono-research-arsenal",
+        })
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / SOURCE_RELATIVE.name
             source.write_text(json.dumps(payload), encoding="utf-8")
             entries, _ = load_source(ROOT, source)
-            self.assertTrue(entries)
-            self.assertFalse(any(ref.identifier in retired
-                                 for entry in entries.values() for ref in entry["tools"]))
-            arxiv = next(ref for entry in entries.values() for ref in entry["tools"]
+            arxiv = next(ref for ref in entries["light", "gemini"]["tools"]
                          if ref.identifier == "arxiv_search")
             self.assertEqual(arxiv.provided_by, "chrono-research-arsenal")
+            self.assertEqual(arxiv.availability, "mcp-operation")
             # Retiring other operations must not bypass the reciprocal provider check.
             server = next(server for server in payload["servers"]
                           if server["id"] == arxiv.provided_by)
@@ -595,65 +549,47 @@ class SpecialistCapabilitySourceTests(unittest.TestCase):
 
     def test_pending_and_failed_capabilities_are_tracked_but_not_projected(self) -> None:
         entries, _payload = load_source(ROOT)
-        analyst = entries[("large-context-analyst", "claude")]
-        ultra = next(ref for ref in analyst["skills"] if ref.identifier == "ultra-research")
-        self.assertEqual(ultra.availability, "uninstalled")
-        self.assertEqual(ultra.evidence, "pending-reprobe")
-        self.assertNotIn(
-            "ultra-research",
-            available_arrays(entries, "large-context-analyst", "claude")["skills"],
-        )
+        from specialist_capability_source import tracked_arrays
 
-        for specialist in (
-            "experimental-attacker",
-            "exploit-developer",
-            "security-analyst",
-            "smart-contract-engineer",
-        ):
-            for lane in ("claude", "gpt-codex"):
-                refs = {
-                    ref.identifier: (ref.availability, ref.evidence)
-                    for ref in entries[(specialist, lane)]["mcps"]
-                    if ref.identifier.startswith("guarded-")
-                }
-                self.assertEqual(
-                    refs,
-                    {
-                        identifier: ("superseded", "superseded")
-                        for identifier in (
-                            "guarded-semgrep", "guarded-slither", "guarded-solodit"
-                        )
-                    },
-                )
-                projected = available_arrays(entries, specialist, lane)["mcps"]
-                self.assertIn("chrono-vault", projected)
-                self.assertTrue(
-                    set(refs).isdisjoint(projected),
-                    f"{specialist}:{lane}: guarded MCPs require operator installation",
-                )
+        for lane in ("claude", "gpt-codex"):
+            current = entries[("security", lane)]
+            entries[("security", lane)] = {
+                **current,
+                "skills": (CapabilityRef("pending-skill", "preferred", "uninstalled", "pending-reprobe"),),
+                "mcps": current["mcps"] + (
+                    CapabilityRef("pending-server", "preferred", "pending-restart-activation", "lane-inventory"),
+                    CapabilityRef("failed-server", "preferred", "probe-failed", "pending-reprobe"),
+                    CapabilityRef("retired-server", "preferred", "superseded", "superseded"),
+                ),
+            }
+            tracked = tracked_arrays(entries, "security", lane)
+            projected = available_arrays(entries, "security", lane)
+            self.assertIn("pending-skill", tracked["skills"])
+            self.assertNotIn("pending-skill", projected["skills"])
+            self.assertIn("chrono-research-arsenal", projected["mcps"])
+            for server in ("pending-server", "failed-server", "retired-server"):
+                self.assertIn(server, tracked["mcps"])
+                self.assertNotIn(server, projected["mcps"])
+            self.assertIn("brakeman", tracked["tools"])
+            self.assertNotIn("brakeman", projected["tools"])
 
-        self.assertNotIn(
-            "playwright",
-            available_arrays(entries, "frontend-engineer", "gpt-codex")["tools"],
-        )
-
-    def test_scraping_browser_is_a_required_mcp_on_claude_and_codex(self) -> None:
+    def test_build_browser_is_a_preferred_mcp_on_claude_and_codex(self) -> None:
         entries, _payload = load_source(ROOT)
         for lane in ("claude", "gpt-codex"):
-            entry = entries[("scraping-engineer", lane)]
+            entry = entries[("build", lane)]
             browser = next(
                 ref for ref in entry["mcps"] if ref.identifier == "chrome-devtools"
             )
             self.assertEqual(
                 browser,
                 CapabilityRef(
-                    "chrome-devtools", "required", "available", "lane-inventory"
+                    "chrome-devtools", "preferred", "available", "lane-inventory"
                 ),
             )
-            projected = available_arrays(entries, "scraping-engineer", lane)
+            projected = available_arrays(entries, "build", lane)
             self.assertIn("chrome-devtools", projected["mcps"])
             self.assertNotIn("chrome-devtools", projected["tools"])
-        self.assertEqual(entries[("scraping-engineer", "gpt-codex")]["coverage"], "full")
+        self.assertEqual(entries[("build", "gpt-codex")]["coverage"], "full")
 
 
 if __name__ == "__main__":

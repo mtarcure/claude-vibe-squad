@@ -999,11 +999,91 @@ def cancel_attempt(dispatch_path, grace):
         os.close(fd)
 
 
+# What board-supervisor.sh starts every worker with (session_wrapper), as ps prints it.
+WORKER_START = rb" -c import os,signal,subprocess,sys\012status_fd=int(sys.argv[1])"
+
+
+def _own_programs():
+    """pid -> (parent, process group, command) of everything this user runs."""
+    result = subprocess.run(
+        ["/bin/ps", "-xww", "-o", "pid=,ppid=,pgid=,state=,command="],
+        capture_output=True, check=True, timeout=10,
+        env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"},
+    )
+    rows = (line.strip().split(maxsplit=4) for line in result.stdout.splitlines())
+    return {int(row[0]): (int(row[1]), int(row[2]), row[4]) for row in rows
+            if len(row) == 5 and not row[3].startswith(b"Z")}
+
+
+def _standing_in(folder):
+    """The programs of this user whose working folder is this one or lies in it."""
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-w", "-n", "-P", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"],
+        capture_output=True, check=False, timeout=10,
+    )
+    folder, pid, found = os.fsencode(os.path.realpath(folder)) + b"/", 0, set()
+    for line in result.stdout.splitlines():
+        if line.startswith(b"p"):
+            pid = int(line[1:])
+        elif line.startswith(b"n") and (line[1:] + b"/").startswith(folder):
+            found.add(pid)
+    return found
+
+
+def _end_leftovers(descriptor, authority):
+    """End what a dead supervisor left running of exactly this job; say what was ended and what was not.
+
+    Certain is its controller: still in the dead supervisor's process group, with this
+    attempt's context file on its command line. Certain is what that started in a group
+    of its own, and a worker whose controller is gone too: the supervisor's own wrapper,
+    standing in this attempt's folder. With them goes all they started. The controller's
+    other children (a git command that lands work) come to their end; all else is named.
+    """
+    group = descriptor["pid"]
+    before = _own_programs()
+    if group in before:
+        raise ProcessTruthError("the supervisor is still running")
+    pool = authority.get("pool_root")
+    standing = _standing_in(Path(pool) / descriptor["attempt_id"]) if pool else set()
+    context = os.fsencode(Path(descriptor["context_path"]).name)
+    controllers = {pid for pid, (_, pgid, command) in before.items() if pgid == group and context in command}
+    workers = {pid for pid, (parent, pgid, command) in before.items()
+               if pid == pgid and (parent in controllers or pid in standing and WORKER_START in command)}
+    for pid in (*controllers, *workers):
+        identity = observe_process(pid)
+        if identity is None or identity["argv_sha256"] != hashlib.sha256(before[pid][2]).hexdigest():
+            continue
+        try:
+            if pid in workers:
+                terminate_attributable_tree(identity, 1)
+            else:  # not a session leader; KILL also ends one that is stopped
+                _signal_identity(identity, signal.SIGKILL, target="controller", operation="terminate")
+        except (OSError, ProcessTruthError):
+            pass  # whatever still runs is named below
+    told = controllers | workers
+    try:
+        for _ in range(20):
+            after = _own_programs()
+            rest = {pid for pid in after if pid in told or after[pid][1] == group}
+            if not rest:
+                break
+            time.sleep(0.05)
+    except (OSError, subprocess.SubprocessError):
+        if not told:
+            raise
+        return "; told to end, not checked whether they did: " + ", ".join(map(str, sorted(told)))
+    ended = ", ".join(map(str, sorted(told - rest)))
+    left = ", ".join(f"{pid} {os.path.basename(os.fsdecode(after[pid][2].split()[0]))}"
+                     for pid in sorted(rest | standing & after.keys()))
+    return (f"; ended what still ran of it: {ended}" if ended else "") + (
+        f"; still running, perhaps not part of it: {left}" if left else "")
+
+
 def reap_dead_attempt(dispatch_path):
     """Resolve an attempt whose process is gone and which published no receipt.
 
-    Deliberately narrower than cancel_attempt(): this signals nothing and admits
-    only `process_not_live`. A `mismatch` means the PID was recycled, so the
+    Deliberately narrower than cancel_attempt(): this admits only `process_not_live`
+    and ends only what is certainly left of this job. A `mismatch` means the PID was recycled, so the
     original process's fate is unknown and reaping could mask a live worker --
     that stays an operator decision.
 
@@ -1030,6 +1110,10 @@ def reap_dead_attempt(dispatch_path):
             raise ProcessTruthError(
                 f"refusing to reap a {truth['state']} attempt: {truth['reason']}"
             )
+        try:
+            left = _end_leftovers(descriptor, context["authority"])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            left = "; it could not be checked whether something of it still runs"
         receipt = {
             "schema": RECEIPT_V2,
             "task_id": descriptor["task_id"],
@@ -1038,7 +1122,7 @@ def reap_dead_attempt(dispatch_path):
             "status": "failed",
             "terminal_outcome": "failed",
             "failure_class": "process_died_without_receipt",
-            "reason": "reaped: process is not live and published no receipt",
+            "reason": "the job's supervisor died and left no report" + left,
             "completed_at": utc_now(),
             "descriptor_sha256": descriptor_hash(descriptor),
         }

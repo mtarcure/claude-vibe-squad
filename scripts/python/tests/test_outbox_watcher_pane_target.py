@@ -33,6 +33,9 @@ class WatcherPaneTargetTests(unittest.TestCase):
             '  has-session) exit 0 ;;\n'
             '  list-windows) echo chrono ;;\n'
             '  send-keys) printf "<%s>" "$@" >> "$SEND_LOG"; printf "\\n" >> "$SEND_LOG"; exit "${SEND_STATUS:-0}" ;;\n'
+            # An idle Claude Code window: an empty box with the cursor in it.
+            '  display-message) echo "0 2 1" ;;\n'
+            '  capture-pane) printf "────────\\n❯ \\n────────\\n" ;;\n'
             '  *) exit 99 ;;\n'
             'esac\n'
         )
@@ -52,7 +55,7 @@ class WatcherPaneTargetTests(unittest.TestCase):
         self.env = {**os.environ, "VAULT_ROOT": str(self.root), "SQUAD_SESSION": "watcher-fixture",
                     "TMUX_BIN": str(self.tmux), "SEND_LOG": str(self.log),
                     "RESOLVE_LOG": str(self.resolutions), "RESOLVED_ID": "%7", "RESOLVE_STATUS": "0",
-                    "OBSERVE_LOG": str(self.observations),
+                    "OBSERVE_LOG": str(self.observations), "CHRONO_NOTIFY_VERIFY_SETTLE_SECONDS": "0",
                     "TMUX_TMPDIR": str(self.root)}
         self.env.pop("TMUX", None)
         self.env.pop("TMUX_PANE", None)
@@ -160,7 +163,9 @@ class WatcherPaneTargetTests(unittest.TestCase):
         ps.chmod(0o755)
         pidfile = self.root / "coordinator.pid"
         pidfile.write_text(f"pid {pid}\nshape pane\ntarget watcher-fixture:chrono\nstart fixture-start\n" if valid_identity else "")
-        self.env.update(PATH=f"{self.root}:{self.env['PATH']}", CHRONO_COORDINATOR_PIDFILE=str(pidfile))
+        self.env.update(PATH=f"{self.root}:{self.env['PATH']}", CHRONO_COORDINATOR_PIDFILE=str(pidfile),
+                        # A plain `cat` is a screen that waits ten minutes for its notice.
+                        CHRONO_NOTICE_WAITED_SECONDS="600")
 
         # Positive control uses the real helper before exercising the watcher.
         control = subprocess.run(["/bin/bash", "-c", 'source "$1"; chrono_pane_resolve_coordinator_id "$2"',

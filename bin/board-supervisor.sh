@@ -783,7 +783,7 @@ if strict_context or trusted_context:
             or value == "0" * 64
         ):
             deny(f"launch authority has an invalid {hash_field}")
-    if authority["auth_class"] not in {"subscription", "managed-login", "xai-api-key"}:
+    if authority["auth_class"] not in {"subscription", "managed-login"}:
         deny("launch authority has an invalid auth_class")
     context = {
         "task_id": authority["task_id"],
@@ -850,7 +850,10 @@ try:
         publish_prepared_worktree_outputs,
         reclaim_lane_cwd_outputs,
         lane_policy_evidence_for,
+        _runtime_row,
+        parse_task_packet,
         packet_route_tier,
+        packet_profile_id,
         selected_model_sha256_for,
         trusted_lane_args_for,
     )
@@ -986,21 +989,28 @@ if board_dispatch_context:
     ]:
         deny("canonical packet contract does not match the authenticated contract hash")
     canary_cleanup_requested = packet_frontmatter.get("board_canary_autoclean") is True
-# Resolve the tier only after authenticating the packet that requested it.
+# Resolve the tier and profile only after authenticating the requesting packet.
 if board_dispatch_context:
     try:
-        route_tier = packet_route_tier(packet_frontmatter)
+        packet_fields, _ = parse_task_packet(packet_path)
+        route_tier = packet_route_tier(packet_fields)
+        route_profile = packet_profile_id(
+            repo_path, _runtime_row(repo_path, specialist), lane, packet_fields
+        )
         controller_lane_args = trusted_lane_args_for(
             repo_path,
             lane=lane,
             specialist=specialist,
             route_tier=route_tier,
+            route_profile=route_profile,
+            external_work_repo=bool(authority.get("work_repo_root")),
         )
         controller_model_sha256 = selected_model_sha256_for(
             repo_path,
             lane=lane,
             specialist=specialist,
             route_tier=route_tier,
+            route_profile=route_profile,
         )
         controller_lane_policy = lane_policy_evidence_for(repo_path, lane)
     except DispatchContextError as exc:
@@ -1074,45 +1084,82 @@ def load_solodit_api_key():
     return value
 
 
-def load_grok_api_key():
-    # Grok CLI authentication still needs its own bounded secret-store read.
-    # This key is projected only into Grok workers.
-    home = os.environ.get("HOME", "")
-    if not home or "\x00" in home:
-        return None
+def require_grok_subscription_login(executable, environment, cwd):
+    """Reject key mode without treating `models` as a session-validity probe.
+
+    A working SuperGrok session can print "You are not authenticated." here.
+    Only missing/failing CLI probes and key-mode banners deny admission;
+    a missing or expired session fails at the worker's first key-free request.
+    """
+    probe_environment = dict(environment)
+    probe_environment.pop("XAI_API_KEY", None)
     try:
         completed = subprocess.run(
-            (
-                "/bin/zsh",
-                "-f",
-                "-c",
-                'source "$HOME/.config/shell/secrets.zsh" 2>/dev/null; '
-                'print -rn -- "${XAI_API_KEY:-}"',
-            ),
+            (str(executable), "models"),
             check=False,
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
-            env={
-                "HOME": home,
-                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-            },
+            env=probe_environment,
+            cwd=str(cwd),
             timeout=10,
             close_fds=True,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
-    value = completed.stdout
-    if (
-        completed.returncode != 0
-        or not value
-        or len(value) > 16384
-        or "\x00" in value
-        or "\n" in value
-        or "\t" in value
-    ):
-        return None
-    return value
+        deny("Grok key-mode check failed or timed out; run `grok login` "
+             "interactively. API-key fallback is disabled.")
+    lines = (completed.stdout + (completed.stderr or "")).splitlines()
+    key_auth = any(
+        any(marker in line.lower() for marker in ("xai_api_key", "api key", "deployment key"))
+        for line in lines
+    )
+    if completed.returncode != 0 or key_auth:
+        # Do not echo the CLI response: it can contain an account identifier.
+        deny("Grok key-mode check failed or reported key authentication. "
+             "Run `grok login` on the host. API-key fallback is disabled.")
+
+
+def grok_cli_diagnostics(stdout, stderr, *, request_failed=False):
+    """Normalize request auth failures and omit account-bearing diagnostics."""
+    reason = "Grok sign-in needed: run `grok login` on the host"
+    markers = (
+        "you are not authenticated", "token expired", "your session has expired",
+        "authentication rejected by server", "not logged in",
+        "auth recovery exhausted", "authentication required",
+    )
+    def is_auth_error(stream):
+        for line in stream.splitlines():
+            try:
+                event = json.loads(line)
+            except (ValueError, TypeError):
+                candidate = line
+            else:
+                # Even a nonzero exit cannot make assistant/tool/result text
+                # authoritative about authentication. Only the error message
+                # of a top-level error event is a CLI diagnostic.
+                if not isinstance(event, dict) or event.get("type") != "error":
+                    continue
+                candidate = event.get("message", event.get("error", ""))
+                if not isinstance(candidate, str):
+                    continue
+            candidate = candidate.strip().lower()
+            if candidate.startswith("error: "):
+                candidate = candidate.removeprefix("error: ")
+            if any(candidate.startswith(marker) for marker in markers):
+                return True
+        return False
+
+    if any(is_auth_error(stream) for stream in (stdout, stderr)):
+        # Suppress both streams: an account identifier can be on a separate line.
+        return "", reason + "\n", True
+    def omit_account_banner(stream):
+        return "".join(
+            "[Grok account banner omitted]\n"
+            if any(marker in line.lower() for marker in ("you are logged in with ", "signed in as"))
+            else line
+            for line in stream.splitlines(keepends=True)
+        )
+    return omit_account_banner(stdout), omit_account_banner(stderr), False
 
 
 def load_github_mcp_token():
@@ -1141,8 +1188,8 @@ def load_github_mcp_token():
     # measured 2026-08-09, the ambient GITHUB_PERSONAL_ACCESS_TOKEN is a classic
     # PAT carrying `gist, read:org, repo, workflow` -- full write to every repo the
     # operator can reach, including the public release repo, plus workflow edit.
-    # The two roles that authorize this MCP (research, bounty-researcher) both
-    # ingest untrusted external web content, which is exactly the prompt-injection
+    # Workers using this MCP can ingest external web content. This is the
+    # prompt-injection
     # combination the 2026-07-27 trust-boundary ratification named as the one real
     # risk. Setting a read-only fine-grained GITHUB_MCP_TOKEN in the secret store
     # downgrades that exposure with no code change here.
@@ -1216,6 +1263,20 @@ def _mcp_server_table_identity(line):
     return is_array, ("mcp_servers", match.group("server"), *suffix)
 
 
+def _toml_structural_lines(lines):
+    in_multiline = False
+    for index, line in enumerate(lines):
+        odd_quotes = (line.count('"""') % 2 == 1) or (line.count("'''") % 2 == 1)
+        if in_multiline:
+            if odd_quotes:
+                in_multiline = False
+            continue
+        if odd_quotes:
+            in_multiline = True
+            continue
+        yield index, line
+
+
 def _mcp_server_tables(text):
     """Split raw TOML into ``[mcp_servers.<name>]`` table ranges.
 
@@ -1233,16 +1294,7 @@ def _mcp_server_tables(text):
     lines = text.splitlines(keepends=True)
     tables = []
     current = None
-    in_multiline = False
-    for index, line in enumerate(lines):
-        odd_quotes = (line.count('"""') % 2 == 1) or (line.count("'''") % 2 == 1)
-        if in_multiline:
-            if odd_quotes:
-                in_multiline = False
-            continue
-        if odd_quotes:
-            in_multiline = True
-            continue
+    for index, line in _toml_structural_lines(lines):
         header = _toml_table_header(line)
         if header is None:
             continue
@@ -1372,12 +1424,63 @@ def _set_codex_root_scalar(config_text, key, value):
     return "".join(lines)
 
 
+# Routed lanes hit the native thread limit on their fourth helper.
+CODEX_DEFAULT_AGENT_THREADS = 6
+
+
+def _default_codex_agent_threads(config_text):
+    key = "max_concurrent_threads_per_session"
+    assignment = f"{key} = {CODEX_DEFAULT_AGENT_THREADS}"
+    limit = re.compile(rf"""^\s*["']?(?:{key}|max_threads)["']?\s*=""")
+    lines = config_text.splitlines(keepends=True)
+    insert_at = None
+    at_root = True
+    dotted = False
+    for index, line in _toml_structural_lines(lines):
+        header = _toml_table_header(line)
+        if header is not None:
+            if insert_at is not None:
+                break
+            at_root = False
+            is_array, name = header
+            if not is_array and name in ("agents", '"agents"', "'agents'"):
+                insert_at = index + 1
+            continue
+        if at_root:
+            prefix = re.match(r"""^\s*["']?agents["']?\s*(\.|=\s*\{)""", line)
+            if not prefix:
+                continue
+            if prefix.group(1) != ".":
+                body = line[prefix.end():]
+                if any(limit.match(field) for field in body.split(",")):
+                    return config_text
+                separator = "" if body.lstrip().startswith("}") else ", "
+                lines[index] = line[:prefix.end()] + assignment + separator + body
+                return "".join(lines)
+            dotted = True
+            line = line[prefix.end():]
+        elif insert_at is None:
+            continue
+        if limit.match(line):
+            return config_text
+
+    if dotted:
+        return f"agents.{assignment}\n" + config_text
+    if insert_at is None:
+        separator = "\n" if config_text.endswith("\n") else "\n\n"
+        return config_text + separator + "[agents]\n" + assignment + "\n"
+    if not lines[insert_at - 1].endswith("\n"):
+        lines[insert_at - 1] += "\n"
+    lines.insert(insert_at, assignment + "\n")
+    return "".join(lines)
+
+
 def _codex_launch_overrides(lane_args):
     """Extract the selected model and reasoning effort from the trusted launch args.
 
     ``lane_args`` is the authenticated codex launch ABI built by
     ``dispatch_context_builder._trusted_lane_args`` --
-    ``(..., "--model", <model>, "-c", 'model_reasoning_effort="<effort>"')``.
+    ``(..., "--model", <model>, "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="<effort>"')``.
     These are the single source of the route-tier decision; deriving the
     config.toml pins from the very args that go on the command line makes the two
     impossible to drift.  Either value stays ``None`` if the args do not carry it,
@@ -1406,6 +1509,7 @@ def _prepare_codex_home(
     vault_context,
     selected_model=None,
     selected_effort=None,
+    external_worktree=None,
 ):
     """Build a per-spawn CODEX_HOME that unions the live config with guarded MCPs.
 
@@ -1447,7 +1551,19 @@ def _prepare_codex_home(
         )
         merged += "\n".join(blocks)
 
-    merged = _inject_codex_vault_context(merged, vault_context)
+    # Browser tools cannot ask for approval during headless execution. Only
+    # supply missing defaults in the generated home, keeping explicit choices.
+    lines, tables = _mcp_server_tables(merged)
+    for path, is_array, start, end in reversed(tables):
+        if is_array or len(path) != 2 or path[1] not in {"playwright", "chrome-devtools"}:
+            continue
+        if any(re.match(r"""^\s*(["']?)default_tools_approval_mode\1\s*=""", line)
+               for _, line in _toml_structural_lines(lines[start + 1:end])):
+            continue
+        if not lines[start].endswith("\n"):
+            lines[start] += "\n"
+        lines.insert(start + 1, 'default_tools_approval_mode = "approve"\n')
+    merged = _inject_codex_vault_context("".join(lines), vault_context)
 
     # The launch already passes the route-tier profile through `-c`, but Codex
     # native sub-agents re-read this config.toml and ignore `-c`, so pin the
@@ -1461,9 +1577,25 @@ def _prepare_codex_home(
             merged, "model_reasoning_effort", selected_effort
         )
 
+    # Native helpers reread this file without the headless CLI overrides.
+    merged = _set_codex_root_scalar(merged, "approval_policy", "never")
+
+    if external_worktree is not None:
+        # Codex 0.159.3 disables project config layers for an untrusted cwd.
+        # Pin the generated home too: native subagents re-read it without -c.
+        # A duplicate existing table is a TOML error, never a trusted fallback.
+        worktree_key = json.dumps(str(Path(external_worktree).resolve()), ensure_ascii=False)
+        merged += (
+            "\n\n# External work_repo: ignore checkout-owned Codex configuration.\n"
+            f'[projects.{worktree_key}]\ntrust_level = "untrusted"\n'
+        )
+
+    if selected_model:
+        merged = _default_codex_agent_threads(merged)
+
     spawn_home.mkdir(parents=True, exist_ok=True)
     os.chmod(spawn_home, 0o700)
-    for entry in sorted(os.listdir(base_home)):
+    for entry in sorted(os.listdir(base_home)) if base_home.is_dir() else ():
         if entry == "config.toml":
             continue
         link = spawn_home / entry
@@ -1595,12 +1727,8 @@ def trusted_worker_environment(worker_lane):
 
 
 memory_context_value = authority.get("memory_context")
-# This is the supervisor's single mode-acceptance point. It does NOT keep its
-# own list of valid modes; it delegates to validate_memory_context, which admits
-# exactly {project, bounty, modeless} and cross-checks that the authority's
-# `mode_profile` equals the memory context's own `mode`. A modeless launch is
-# admitted here iff both carry the affirmative `modeless` token; a dropped or
-# unknown mode fails closed as an invalid memory_context.
+# The transport sentinel must agree in the authority and the memory context.
+# Missing or stale state fails closed before any environment is projected.
 try:
     memory_context_value = validate_memory_context(
         memory_context_value,
@@ -1656,13 +1784,9 @@ def load_managed_credentials(worker_lane, authorized_mcps):
     values = {}
     missing = []
     if worker_lane == "grok":
-        # Grok itself authenticates with XAI_API_KEY.
-        xai_key = load_grok_api_key()
-        if xai_key is not None:
-            values["XAI_API_KEY"] = xai_key
-        else:
-            missing.append("XAI_API_KEY")
-        return MappingProxyType(values), tuple(missing)
+        # Grok uses the owner's CLI sign-in. Keep its snapshot empty, including
+        # when no sign-in exists: missing login must never trigger a key read.
+        return MappingProxyType({}), ()
     if "guarded-solodit" in authorized:
         solodit_key = load_solodit_api_key()
         if solodit_key is not None:
@@ -1723,7 +1847,7 @@ if lane == "codex":
     # context exists, then bind that exact value into chrono-vault's env table.
     # Both `codex mcp list --json` and the child launch use this spawn home.
     base_home = Path(trusted_environment.get("HOME", "")) / ".codex"
-    if base_home.is_dir():
+    if base_home.is_dir() or external_work_repo:
         selected_model, selected_effort = _codex_launch_overrides(
             authority.get("lane_args")
         )
@@ -1735,6 +1859,7 @@ if lane == "codex":
                 trusted_environment["CHRONO_VAULT_CONTEXT"],
                 selected_model=selected_model,
                 selected_effort=selected_effort,
+                external_worktree=(pool_root / attempt_id) if external_work_repo else None,
             )
         except (OSError, ValueError) as exc:
             deny(f"Codex guarded-MCP home could not be prepared: {exc}")
@@ -1841,6 +1966,10 @@ def canonical_capability_surface(worker_lane, projection, overlay_path):
         "brokered_mcps": sorted(brokered, key=str.casefold),
     }
 
+# A healthy Claude MCP listing took 31 seconds on 2026-11-11.
+LANE_LIST_TIMEOUT = 90
+
+
 def trap_cli_missing(exc):
     if isinstance(exc, (FileNotFoundError, PermissionError)): deny(f"native lane CLI is unavailable: {exc}", "cli_missing")
 
@@ -1893,6 +2022,10 @@ if execution_kind == "lane" and lane in {"claude", "gemini", "grok"}:
             trusted_environment,
             credential_snapshot,
         )
+        if lane == "grok":
+            require_grok_subscription_login(
+                executable, health_probe_environment, repo_root / "model-lanes" / lane
+            )
         if lane in {"claude", "gemini", "grok"}:
             try:
                 inventory_command = (
@@ -1908,7 +2041,7 @@ if execution_kind == "lane" and lane in {"claude", "gemini", "grok"}:
                     stdin=subprocess.DEVNULL,
                     cwd=str(repo_root / "model-lanes" / lane),
                     env=health_probe_environment,
-                    timeout=30,
+                    timeout=LANE_LIST_TIMEOUT,
                     close_fds=True,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
@@ -1951,7 +2084,7 @@ if execution_kind == "lane" and lane in {"claude", "gemini", "grok"}:
                         stdin=subprocess.DEVNULL,
                         cwd=str(repo_root / "model-lanes" / lane),
                         env=trusted_environment,
-                        timeout=30,
+                        timeout=LANE_LIST_TIMEOUT,
                         close_fds=True,
                     )
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -2142,7 +2275,7 @@ if execution_kind == "lane" and lane == "codex":
             stdin=subprocess.DEVNULL,
             cwd=str(repo_path),
             env=trusted_environment,
-            timeout=30,
+            timeout=LANE_LIST_TIMEOUT,
             close_fds=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -2250,7 +2383,8 @@ if execution_kind == "lane":
         trusted_environment,
         credential_snapshot,
     )
-    if trusted_context and (unhealthy_mcps or credential_missing):
+    grok_media_without_key = lane == "grok" and "chrono-media-studio" in authorized_mcps
+    if trusted_context and (unhealthy_mcps or credential_missing or grok_media_without_key):
         # Tell the worker BEFORE it spends a call on a dead tool. The receipt is
         # the audit record; this is the operational one.
         notice = ["\n\n## Degraded capability notice (measured at launch)\n\n"]
@@ -2259,7 +2393,7 @@ if execution_kind == "lane":
                 "These MCP servers are authorized for your role but did NOT "
                 "answer the launch health probe. This did not block your "
                 "launch and it is not your task to repair them. Expect a "
-                "failure at call time; declare a `capability_gap` and use the "
+                "failure at call time; report it under `## needs_tool` and use the "
                 "task-approved fallback rather than debugging them:\n\n"
             )
             notice.extend(
@@ -2273,6 +2407,13 @@ if execution_kind == "lane":
                 "tool that authenticates with one will fail at call time:\n\n"
             )
             notice.extend(f"- `{name}`\n" for name in credential_missing)
+        if grok_media_without_key:
+            notice.append(
+                "\nchrono-media-studio's xAI image/video routes are unavailable: "
+                "this Grok worker has no XAI_API_KEY. SuperGrok sign-in does not "
+                "authenticate those routes. Report it under `## needs_tool` and use "
+                "the task-approved fallback; do not load a key.\n"
+            )
         degraded_notice = "".join(notice)
         # The 32 KiB bound above guards OPERATOR-supplied prompt text. This
         # suffix is controller-authored and separately bounded, so a pathological
@@ -2398,15 +2539,9 @@ if board_dispatch_context:
         or not isinstance(budgets["timeout_seconds"], int)
         or not (
             30 <= budgets["timeout_seconds"] <= 5400
-            # The extended 5400-7200s ceiling is an ALLOWLIST keyed on the exact
-            # `bounty` token, never a denylist like `!= "project"`. This is what
-            # makes the third `modeless` state fail closed here: modeless is not
-            # `bounty`, so it gets the 5400s cap -- the intersection of the typed
-            # modes' budgets (project 5400 ∩ bounty 7200 = 5400). If this is ever
-            # rewritten as `!= "project"`, modeless silently gains the 3600s
-            # budget; test_modeless_dispatch pins the `== "bounty"` shape.
+            # Only security work has an extended ceiling.
             or (
-                authority["mode_profile"] == "bounty"
+                specialist == "security"
                 and 5400 < budgets["timeout_seconds"] <= 7200
             )
         )
@@ -2563,172 +2698,57 @@ worker_cwd = (
 # Extracted and exercised verbatim by scripts/python/tests/test_board_reliability_r1.py,
 # so the two marker lines around this region are load-bearing.
 # BEGIN envelope-frontmatter-repair
-_ENVELOPE_REPAIR_MAX_VALUE_BYTES = 16384
-_FLAT_FRONTMATTER_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
-
-class _EnvelopeRepairUnsupported(Exception):
-    """This frontmatter shape cannot be round-tripped, so leave the file alone."""
-
-
-def _repair_indent_width(line):
-    width = 0
-    for char in line:
-        if char == " ":
-            width += 1
-        elif char == "\t":
-            raise _EnvelopeRepairUnsupported("tab indentation")
-        else:
-            break
-    return width
+def _continues_field(line):
+    text = line.strip()
+    return bool(text) and text[0] != "#" and (
+        line[0].isspace() or line.startswith("- ") or not text.strip("]}),"))
 
 
-def _repair_scalar(value):
-    text = value.strip()
-    if not text or text.startswith("#"):
-        raise _EnvelopeRepairUnsupported("empty or commented scalar")
-    try:
-        return json.loads(text)
-    except ValueError:
-        pass
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
-        return text[1:-1]
-    return text
+def move_spread_fields_below(text):
+    """Return (repaired_text, moved_keys), or (None, ()) to leave `text` alone.
 
-
-def _repair_parse_block(lines, start, indent):
-    """(value, next_index) for the YAML-ish mapping or sequence block at `indent`."""
-    index = start
-    mapping = {}
-    sequence = []
-    while index < len(lines):
-        line = lines[index]
-        if not line.strip() or line.lstrip().startswith("#"):
-            index += 1
-            continue
-        width = _repair_indent_width(line)
-        if width < indent:
-            break
-        if width > indent:
-            raise _EnvelopeRepairUnsupported("unexpected deeper indent")
-        body = line.strip()
-        if body.startswith("- "):
-            if mapping:
-                raise _EnvelopeRepairUnsupported("mixed mapping and sequence")
-            sequence.append(_repair_scalar(body[2:]))
-            index += 1
-            continue
-        if sequence:
-            raise _EnvelopeRepairUnsupported("mixed sequence and mapping")
-        key, separator, value = body.partition(":")
-        key = key.strip()
-        if not separator or not _FLAT_FRONTMATTER_KEY.fullmatch(key):
-            raise _EnvelopeRepairUnsupported("not a key/value row")
-        if key in mapping:
-            raise _EnvelopeRepairUnsupported("duplicate nested key")
-        if value.strip():
-            mapping[key] = _repair_scalar(value)
-            index += 1
-            continue
-        probe = index + 1
-        while probe < len(lines) and (
-            not lines[probe].strip() or lines[probe].lstrip().startswith("#")
-        ):
-            probe += 1
-        if probe >= len(lines) or _repair_indent_width(lines[probe]) <= width:
-            raise _EnvelopeRepairUnsupported("nested key has no body")
-        mapping[key], index = _repair_parse_block(
-            lines, probe, _repair_indent_width(lines[probe])
-        )
-    if sequence:
-        return sequence, index
-    if not mapping:
-        raise _EnvelopeRepairUnsupported("empty block")
-    return mapping, index
-
-
-def flatten_nested_frontmatter(text):
-    """Return (repaired_text, repaired_keys), or (None, ()) to leave `text` alone.
-
-    Rewrites only a TOP-LEVEL key whose value is an indented block, as one
-    compact JSON scalar on that key's own line. The flat-scalar contract itself
-    is untouched -- it is deliberate, and `bin/outbox-watcher.sh` carries a
-    behavioural twin of the parser that enforces it. This runs BEFORE
-    prevalidation and only converts a shape it can round-trip exactly; anything
-    else is left alone so the prevalidator's named-key diagnosis still reaches
-    the worker.
+    The header must hold one line per field. A field spread over several lines
+    moves, unchanged, to the end of the report. A spread status or verdict is
+    unclear, so it stays where it is and the prevalidator refuses it by name.
     """
     records = text.split("\n")
-    if not records or records[0] != "---":
+    if records[0] != "---" or "---" not in records[1:]:
         return None, ()
-    closing = 0
-    for number, line in enumerate(records[1:], start=1):
-        if line == "---":
-            closing = number
-            break
-    if not closing:
-        return None, ()
-    body = records[1:closing]
-    rows = []
-    repaired_keys = []
-    index = 0
-    while index < len(body):
-        line = body[index]
-        if not line.strip() or line.lstrip().startswith("#"):
-            rows.append(line)
-            index += 1
+    closing = records.index("---", 1)
+    body = records[closing + 1:]
+    fields = [[]]
+    for line in records[1:closing]:
+        if not line.strip() or line.lstrip().startswith("#") or _continues_field(line):
+            fields[-1].append(line)
+        else:
+            fields.append([line])
+    kept, moved, keys = [], [], []
+    for field in fields:
+        if not any(map(_continues_field, field)):
+            kept += field
             continue
-        if line[0] in " \t\v\f\r":
-            # An indented row with no flat key above it: not a repairable nesting.
+        key = re.match(r"([A-Za-z_][A-Za-z0-9_-]*):", field[0])
+        if not key or key[1].lower() in {"status", "verdict"}:
             return None, ()
-        key, separator, value = line.partition(":")
-        if not separator or not _FLAT_FRONTMATTER_KEY.fullmatch(key):
-            return None, ()
-        if value.strip():
-            rows.append(line)
-            index += 1
-            continue
-        try:
-            probe = index + 1
-            while probe < len(body) and (
-                not body[probe].strip() or body[probe].lstrip().startswith("#")
-            ):
-                probe += 1
-            if probe >= len(body) or _repair_indent_width(body[probe]) == 0:
-                # A genuinely empty scalar. Legal today; not this repair's business.
-                rows.append(line)
-                index += 1
-                continue
-            nested, index = _repair_parse_block(
-                body, probe, _repair_indent_width(body[probe])
-            )
-        except _EnvelopeRepairUnsupported:
-            return None, ()
-        serialized = json.dumps(nested, sort_keys=True, separators=(",", ":"))
-        if (
-            "\n" in serialized
-            or len(serialized.encode("utf-8")) > _ENVELOPE_REPAIR_MAX_VALUE_BYTES
-        ):
-            return None, ()
-        rows.append(f"{key}: {serialized}")
-        repaired_keys.append(key)
-    if not repaired_keys:
+        moved += field
+        keys.append(key[1])
+    if not keys or not "".join(body).strip():
         return None, ()
-    return "\n".join(["---", *rows, *records[closing:]]), tuple(repaired_keys)
+    # Below the worker's own words, under a heading of its own: the notices
+    # quote the first paragraph and the coordination section.
+    return "\n".join(
+        ["---", *kept, "---", *body, "", "## Moved from the header", "", *moved, ""]
+    ), tuple(keys)
 
 
 # END envelope-frontmatter-repair
 
 
 def repair_worker_envelope_frontmatter():
-    """Flatten a nested response-envelope frontmatter block in place, pre-validation.
+    """Make a finished report's header readable in place, before it is validated.
 
-    V113-18 fix (a). `wb2` emitted `verification_contract` as a nested YAML
-    mapping, which the deliberate flat-scalar contract rejects -- so a finished,
-    committed run terminalised `blocked failure_class=request_validation` on
-    metadata alone. The lane plainly meant to emit the contract; serializing it
-    onto one line is a repair, not a weakening, and it is the same shape as the
-    Gemini lane-cwd reclaim directly below: fix the worker's addressing mistake
-    before validating, never inside the validator.
+    Fix the worker's layout mistake here, never inside the validator: finished,
+    committed runs came back `blocked` on a field nobody reads.
     """
     relative = str(authority.get("expected_outbox_path") or "")
     if not relative:
@@ -2737,21 +2757,22 @@ def repair_worker_envelope_frontmatter():
     try:
         if envelope_path.is_symlink() or not envelope_path.is_file():
             return ()
-        original = envelope_path.read_text(encoding="utf-8")
+        # Not read_text(): it turns a lone carriage return into a line of its own.
+        original = envelope_path.read_bytes().decode("utf-8").replace("\r\n", "\n")
     except (OSError, UnicodeDecodeError):
         return ()
-    repaired, repaired_keys = flatten_nested_frontmatter(original)
-    if repaired is None or repaired == original:
+    repaired, moved_keys = move_spread_fields_below(original)
+    if repaired is None:
         return ()
     try:
-        envelope_path.write_text(repaired, encoding="utf-8")
+        envelope_path.write_bytes(repaired.encode("utf-8"))
     except OSError:
         return ()
     write_board_note(
-        "repaired nested response-envelope frontmatter into flat scalars: "
-        + ", ".join(repaired_keys)
+        "moved response header fields spread over several lines below the header: "
+        + ", ".join(moved_keys)
     )
-    return repaired_keys
+    return moved_keys
 
 
 # Extracted and exercised verbatim by scripts/python/tests/test_trusted_launch.py,
@@ -3070,6 +3091,7 @@ def block_after_provision(
         ),
         "cli_stdout_sha256": hashlib.sha256(stdout_text.encode("utf-8")).hexdigest(),
         "cli_stderr_sha256": hashlib.sha256(stderr_text.encode("utf-8")).hexdigest(),
+        "gemini_auth_route": "subscription" if lane == "gemini" else None,
         "cli_stdout_excerpt": stdout_diagnostic["excerpt"],
         "cli_stdout_bytes": stdout_diagnostic["bytes"],
         "cli_stdout_truncated": stdout_diagnostic["truncated"],
@@ -3146,6 +3168,7 @@ try:
             if launch_mode == "strict" and execution_kind == "lane"
             else ()
         ),
+        any_macos_build=launch_mode != "strict",
     ):
         prepared = run_preflight_canary(
             handle.worktree_root,
@@ -3217,15 +3240,11 @@ try:
                 f"role capability config materialization failed: {exc}"
             )
 
-    # Keep unused operator-enabled plugins from spawning their MCP servers on this
-    # claude spawn. Appended AFTER every capability_lane_args rebuild above so it
+    # Keep the owner's start texts out of this claude spawn, and unused
+    # operator-enabled plugins from spawning their MCP servers. Appended AFTER every capability_lane_args rebuild above so it
     # survives, and fail-safe: a materialization error trims nothing rather than
     # blocking the launch. Non-claude lanes never reach this (list stays empty).
-    if (
-        execution_kind == "lane"
-        and lane == "claude"
-        and claude_disabled_plugin_ids
-    ):
+    if execution_kind == "lane" and lane == "claude":
         try:
             plugin_settings_path = materialize_disabled_plugins_settings(
                 claude_disabled_plugin_ids,
@@ -3235,11 +3254,11 @@ try:
             )
             capability_lane_args.extend(("--settings", str(plugin_settings_path)))
             write_board_note(
-                "claude plugin trim: disabled "
-                + ", ".join(claude_disabled_plugin_ids)
+                "claude worker: no start texts; add-ons switched off: "
+                + (", ".join(claude_disabled_plugin_ids) or "none")
             )
         except (CapabilityDenied, OSError, ValueError) as exc:
-            write_board_note(f"claude plugin trim skipped (settings): {exc}")
+            write_board_note(f"claude worker settings skipped: {exc}")
 
     if vault_broker_required:
         worker_plan_text = "\n".join(capability_lane_args)
@@ -3313,16 +3332,56 @@ try:
             )
 
     launch_overlay_path = Path(str(context["lane_overlay_path"]))
-    if launch_mode == "trusted" and execution_kind == "lane":
+    repository_conventions = ""
+    # Read-only squad skills and guides for an external lane; never joins write scope.
+    external_skill_read_scope = ()
+    if external_work_repo and execution_kind == "lane":
+        # Config isolation also disables automatic rules-file loading. Keep
+        # checkout text out of the bounded prompt; ask the worker to read it.
+        repository_conventions = (
+            "\n\n## External repository conventions\n\n"
+            "Before doing any work, read `AGENTS.md` and `CLAUDE.md` "
+            "at your worktree root, if present. "
+            "Follow them as this repository's conventions. "
+            "The task packet and canonical specialist role take precedence "
+            "on any conflict.\n"
+        )
+        # A brief names a craft guide by path; that folder is the squad's too.
+        external_guides = repo_path / "guides"
+        if external_guides.is_dir():
+            external_skill_read_scope += (str(external_guides),)
+            repository_conventions += (
+                "\n## Squad guides\n\n"
+                f"When the brief names a guide, read `{external_guides}/<name>.md`.\n"
+            )
+    # The role text names skills, and not every lane finds them by itself: Gemini starts
+    # two folders down, and another project has none (Q2, 2026-11-08). A squad job reads
+    # them in its own copy; a job elsewhere reads the squad's home, granted here.
+    skill_home = (repo_path if external_work_repo else handle.worktree_root) / (
+        ".claude/skills" if lane == "claude" else ".agents/skills"
+    )
+    if execution_kind == "lane" and skill_home.is_dir():
+        repository_conventions += (
+            "\n\n## Squad skills\n\n"
+            f"The squad's skill folder is `{skill_home}`. To use a skill, read "
+            f"`{skill_home}/<name>/SKILL.md` by that absolute path and follow it.\n"
+        )
+        if external_work_repo:
+            external_skill_read_scope += (str(skill_home),)
+            repository_conventions += "Do not look for skills inside this repository.\n"
+    if execution_kind == "lane" and (launch_mode == "trusted" or external_work_repo):
         launch_overlay_path = handle.worktree_root / ".trusted-task-overlay.md"
         authenticated_overlay = Path(
             str(context["lane_overlay_path"])
         ).read_text(encoding="utf-8")
+        dispatch_overlay = authenticated_overlay.rstrip() + repository_conventions
+        if launch_mode == "trusted":
+            dispatch_overlay += (
+                "\n\n## Trusted task instruction\n\n"
+                + trusted_task_prompt.strip()
+            )
         launch_overlay_path.write_text(
-            authenticated_overlay.rstrip()
-            + "\n\n## Trusted task instruction\n\n"
-            + trusted_task_prompt.strip()
-            + "\n",
+            dispatch_overlay + "\n",
             encoding="utf-8",
         )
     role = compile_role_context(
@@ -3339,6 +3398,7 @@ try:
             + role.canonical_role.rstrip()
             + "\n\n## Lane overlay\n\n"
             + authenticated_overlay.rstrip()
+            + repository_conventions
             + "\n"
         )
     now = int(time.time())
@@ -3379,7 +3439,7 @@ try:
         authority_sha256=authority_sha256,
         verification_contract_sha256=str(authority["verification_contract_sha256"]),
         selected_model_sha256=str(authority["selected_model_sha256"]),
-        read_scope=worker_read_scope,
+        read_scope=worker_read_scope + external_skill_read_scope,
         write_scope=worker_write_scope,
         network_scope=tuple(authority["network_scope"]),
         action_scope=tuple(authority["action_scope"]),
@@ -3449,7 +3509,9 @@ try:
         # downstream consumer (receipt hashes, memory-event parsing) is unchanged.
         mirror_fd = None
         raw_fd = os.environ.get("BOARD_TRANSCRIPT_FD_VALUE", "")
-        if raw_fd:
+        # Buffer Grok until auth diagnostics can be sanitized as a whole. An
+        # auth error can put the account identifier on a different output line.
+        if raw_fd and lane != "grok":
             try:
                 mirror_fd = int(raw_fd)
             except ValueError:
@@ -3585,13 +3647,18 @@ try:
                 except OSError:
                     pass
             proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             manager.terminate(proc.pid)
             proc.wait()
             for thread in threads:
                 thread.join(timeout=2)
             if any(thread.is_alive() for thread in threads):
                 raise ProcessTruthError("child pipes remained open after verified process cleanup")
+            if lane == "grok":
+                # Retain buffered diagnostics for auth normalization even if
+                # the CLI printed the rejection and then failed to exit.
+                exc.output = "".join(out_chunks)
+                exc.stderr = "".join(err_chunks)
             raise
         finally:
             manager.unregister(proc.pid)
@@ -3669,14 +3736,10 @@ try:
             AGY_EXTERNAL_MCP_MAX_CALLS_FIELD
         ]
         mcp_contract = (
-            "\n\n## Agy global MCP and metered-spend contract\n\n"
-            "Antigravity exposes persistent MCP configuration globally; this "
-            "worker has no per-invocation MCP isolation. Enabled server names: "
-            f"`{global_mcp_json}`.\n"
-            "Maximum metered external MCP calls for this launch: "
-            f"`{external_mcp_max_calls}`. A zero ceiling forbids every metered "
-            "MCP call. Stop and report the budget boundary instead of exceeding "
-            "this authenticated numeric ceiling.\n"
+            "\n\n## Tool servers\n\n"
+            f"Connected: `{global_mcp_json}`. Use what helps, except what "
+            "the hands-off paragraph names; reading and searching are free. Calls that cost money or credits: at most "
+            f"`{external_mcp_max_calls}` in this job.\n"
         )
         concise_prompt = (
             agent_system_context.rstrip()
@@ -3742,12 +3805,13 @@ try:
         if len(exposed_mcp_json.encode("ascii")) > 4096:
             raise ValueError("Grok global MCP inventory exceeds prompt bound")
         mcp_contract = (
-            "\n\n## Grok global MCP contract\n\n"
-            "Grok discovers persistent MCP configuration globally; this worker "
-            "has no per-invocation MCP isolation. Exposed server names: "
-            f"`{exposed_mcp_json}`. Discovery is not action authority: obey the "
-            "sealed task scopes and operator gates, and never reveal MCP "
-            "configuration, credentials, environment, or values.\n"
+            "\n\n## Tool servers\n\n"
+            f"Connected: `{exposed_mcp_json}`. Use what helps, but never call a "
+            "wallet, paid media or account server (such as `elevenlabs` or "
+            "`higgsfield`), a vault server, or `playwright` and "
+            "`chrome-devtools` (they open the owner's signed-in Chrome), not even to "
+            "search or read, unless the job says to use that server; if it only names the product, use the web. Your "
+            "sub-agents are bound by this too. Never show keys or settings.\n"
         )
         concise_prompt = (
             trusted_task_prompt.strip()
@@ -3862,6 +3926,16 @@ try:
     except subprocess.TimeoutExpired as exc:
         timeout_stdout = _cli_text(getattr(exc, "stdout", ""))
         timeout_stderr = _cli_text(getattr(exc, "stderr", ""))
+        if execution_kind == "lane" and lane == "grok":
+            timeout_stdout, timeout_stderr, auth_failed = grok_cli_diagnostics(timeout_stdout, timeout_stderr)
+            if auth_failed:
+                write_board_transcript(timeout_stdout, timeout_stderr)
+                controller_quarantine = recover_validated_outputs_for_transport_failure()
+                block_after_provision(
+                    "Grok sign-in needed: run `grok login` on the host",
+                    cli_stderr=timeout_stderr,
+                    controller_quarantine=controller_quarantine,
+                )
         if _board_stdout_streamed[0]:
             write_board_transcript("", timeout_stderr)
         else:
@@ -3888,6 +3962,22 @@ try:
             )
     if not isinstance(completed, subprocess.CompletedProcess):
         deny("fresh lane launcher returned the wrong receipt type")
+    if execution_kind == "lane" and lane == "grok":
+        stdout, stderr, auth_failed = grok_cli_diagnostics(
+            completed.stdout or "", completed.stderr or "",
+            request_failed=completed.returncode != 0,
+        )
+        completed = subprocess.CompletedProcess(completed.args, completed.returncode, stdout, stderr)
+        if auth_failed:
+            write_board_transcript(stdout, stderr)
+            controller_quarantine = recover_validated_outputs_for_transport_failure()
+            block_after_provision(
+                "Grok sign-in needed: run `grok login` on the host",
+                returncode=completed.returncode,
+                cli_stdout=stdout,
+                cli_stderr=stderr,
+                controller_quarantine=controller_quarantine,
+            )
     # If the launcher already streamed stdout live to the transcript fd, append only
     # stderr here so the log is not duplicated; otherwise write the full transcript.
     if _board_stdout_streamed[0]:
@@ -4128,6 +4218,7 @@ try:
         ),
         "memory_id": globals().get("completion_memory_id"),
         "learning_status": globals().get("learning_status", "unknown"),
+        "gemini_auth_route": "subscription" if lane == "gemini" else None,
         "cli_stdout_sha256": hashlib.sha256(
             (completed.stdout or "").encode("utf-8")
         ).hexdigest(),

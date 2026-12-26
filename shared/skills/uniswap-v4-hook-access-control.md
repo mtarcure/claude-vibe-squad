@@ -11,7 +11,7 @@ custom hook callback (`beforeSwap`/`afterSwap`/`beforeAddLiquidity`/donate/etc.)
 attacker call the hook directly with forged accounting parameters to mint unbacked tokens or drain
 the pool.
 
-**Source:** corpus A §I.6 — Dedaub / Cyfrin / Cork Protocol, May 2025 ($11M pool drain).
+**Source:** public incident — Dedaub / Cyfrin / Cork Protocol, May 2025 ($11M pool drain).
 **Impact class:** funds theft / pool drain (intrinsic).
 **Governing method:** Phase-3a hypothesis lane of `systematic-attacking`; **leads** only into the
 full verification spine.

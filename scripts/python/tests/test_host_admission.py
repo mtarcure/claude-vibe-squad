@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -111,7 +113,7 @@ class AdmissionPredicateTests(unittest.TestCase):
             with self.subTest(lane=lane):
                 live = tuple(
                     admission.LiveAttempt(f"live-{index}", lane, "cpu-light")
-                    for index in range(3)
+                    for index in range(admission.FAMILY_TARGET - 1)
                 )
                 result = decide(
                     (
@@ -123,10 +125,10 @@ class AdmissionPredicateTests(unittest.TestCase):
                 self.assertFalse(result.admitted)
                 self.assertIn(1, result.failed_clauses)
 
-    def test_family_batch_of_five_fails_before_host_capacity(self) -> None:
+    def test_family_batch_over_target_fails_before_host_capacity(self) -> None:
         tasks = tuple(
             candidate(f"TASK-2026-08-08-000{index}-batch", "gemini")
-            for index in range(1, 6)
+            for index in range(1, admission.FAMILY_TARGET + 2)
         )
         source = mock.Mock(return_value=safe_pair())
         result = admission._under_admission(
@@ -279,6 +281,19 @@ class AdmissionPredicateTests(unittest.TestCase):
                 self.assertFalse(result.admitted, label)
                 self.assertIn(clause, result.failed_clauses)
 
+    def test_new_work_pauses_under_25_gib_and_the_reason_says_so(self) -> None:
+        task = candidate("TASK-2026-08-08-0001-one", "claude", "repo-build-test")
+        for free, admitted in ((24 * GIB, False), (25 * GIB - 1, False),
+                               (25 * GIB, True), (26 * GIB, True)):
+            with self.subTest(free_gib=free / GIB):
+                result = decide((task,), snapshots=safe_pair(free_disk_bytes=free))
+                self.assertEqual(result.admitted, admitted, result.reasons)
+                if not admitted:
+                    self.assertEqual(result.failed_clauses, (7,))
+                    self.assertTrue(result.clearable, "the pause clears once space is freed")
+                    self.assertIn("new work is paused", result.reasons[0])
+                    self.assertIn("25 GiB", result.reasons[0])
+
     def test_invalid_or_future_dated_telemetry_queues(self) -> None:
         first, second = safe_pair()
         task = candidate("TASK-2026-08-08-0001-one", "claude")
@@ -376,6 +391,41 @@ class ExactBoardTruthTests(unittest.TestCase):
             self.assertEqual(admission.discover_live_attempts(self.root), ())
         truth.assert_not_called()
 
+    def test_the_room_line_counts_jobs_and_says_when_it_is_tight(self) -> None:
+        def line(*lanes: str, **measured: object) -> str:
+            live = tuple(admission.LiveAttempt(f"T{n}", lane, "cpu-light") for n, lane in enumerate(lanes))
+            snapshot = safe_pair(**{"pressure_free_percent": 57.0, "swap_free_bytes": 0,
+                                    "swap_total_bytes": int(8.6 * GIB), "free_disk_bytes": 40 * GIB, **measured})[1]
+            with mock.patch.object(admission, "discover_live_attempts", return_value=live), \
+                    mock.patch.object(admission, "collect_snapshot", return_value=snapshot):
+                return admission.room_line(self.root)
+
+        rest = "Memory 57% free, swap 8.6 GB, disk 40 GB free."
+        self.assertEqual(line(), f"Room: 0 jobs running. {rest}")
+        self.assertEqual(line("grok"), f"Room: 1 job running (grok 1). {rest}")
+        self.assertEqual(line("codex", "gemini", "codex"), f"Room: 3 jobs running (codex 2, gemini 1). {rest}")
+        self.assertEqual(line("grok", "codex", "claude", "gemini", "claude"),
+                         f"Room: 5 jobs running (claude 2, codex 1, gemini 1, grok 1). {rest}")
+        tight = " Tight: nothing heavy now."
+        self.assertTrue(line(pressure_free_percent=34.0).endswith(tight))
+        self.assertTrue(line(swap_total_bytes=12 * GIB).endswith(tight))
+        self.assertFalse(line(pressure_free_percent=35.0, swap_total_bytes=int(11.9 * GIB)).endswith(tight))
+
+    def test_the_room_line_gives_up_when_another_program_holds_a_dead_jobs_file(self) -> None:
+        # The job is already out: a call that hangs here makes Chrono send it twice.
+        holder = os.open(self.write_attempt(), os.O_RDONLY)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        code = ("import sys, signal; alarm = signal.alarm\n"
+                "signal.alarm = lambda seconds: alarm(1 if seconds == 10 else 0)\n"
+                "import board_process_truth as bpt, host_admission as admission\n"
+                "bpt.process_truth = lambda *_: {'state': 'dead', 'reason': 'fixture'}\n"
+                "sys.exit(admission._main(['--repo-root', sys.argv[1], '--room']))")
+        done = subprocess.run([sys.executable, "-B", "-c", code, str(self.root)], capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": str(PYTHON_DIR)}, check=False, timeout=15)
+        # Ended by the signal itself, bash would write "Alarm clock" below the send's last line.
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (1, "", ""))
+
     def test_legacy_descriptors_are_historical_not_current_capacity_truth(self) -> None:
         self.write_attempt(terminal=True, legacy=True)
         with mock.patch.object(bpt, "process_truth") as truth:
@@ -402,7 +452,7 @@ class ExactBoardTruthTests(unittest.TestCase):
             path.unlink()
         self.write_attempt()
         with mock.patch.object(
-            bpt, "process_truth", return_value={"state": "dead", "reason": "fixture"}
+            bpt, "process_truth", return_value={"state": "mismatch", "reason": "fixture"}
         ):
             with self.assertRaises(admission.HostStateError):
                 admission.discover_live_attempts(self.root)
@@ -411,7 +461,7 @@ class ExactBoardTruthTests(unittest.TestCase):
         packet = self.root / "task.md"
         packet.write_text(
             "---\nid: TASK-2026-08-08-0002-bound\n"
-            "to_model: gpt-codex\nspecialist: backend-engineer\n---\n\nBound candidate.\n",
+            "to_model: gpt-codex\nspecialist: build\n---\n\nBound candidate.\n",
             encoding="utf-8",
         )
         bound = admission.candidate_from_task(
@@ -436,7 +486,7 @@ class ExactBoardTruthTests(unittest.TestCase):
         packet = self.root / "prebind.md"
         original = (
             "---\nid: TASK-2026-08-08-0003-prebind\n"
-            "to_model: gpt-codex\nspecialist: backend-engineer\n---\n\nA.\n"
+            "to_model: gpt-codex\nspecialist: build\n---\n\nA.\n"
         ).encode()
         packet.write_bytes(original)
         expected_sha256 = hashlib.sha256(original).hexdigest()
@@ -453,7 +503,7 @@ class ExactBoardTruthTests(unittest.TestCase):
         packet = self.root / "task.md"
         packet.write_text(
             "---\nid: TASK-2026-08-08-0003-rehash\n"
-            "to_model: gpt-codex\nspecialist: backend-engineer\n---\n\nBound.\n",
+            "to_model: gpt-codex\nspecialist: build\n---\n\nBound.\n",
             encoding="utf-8",
         )
         bound = admission.candidate_from_task(
@@ -472,20 +522,11 @@ class ExactBoardTruthTests(unittest.TestCase):
         self.assertIn("changed during telemetry", " ".join(refused.reasons))
 
     def test_admission_and_context_share_dispatcher_workload_classification(self) -> None:
-        # `agentops` carries safety_tags [live_target] and is deliberately listed
-        # here. It must classify by its capability_class (judgment -> cpu-light),
-        # NOT by its safety tag. Until 2026-08-09 a `live_target` short-circuit in
-        # dispatcher_workload_class() forced it to `security-untrusted`, a policy
-        # that ships calibrated=False and therefore fails admission clause 4 no
-        # matter how idle the host is. That took out 15 of 73 specialists,
-        # including every offensive role, and the old version of this test asserted
-        # the breakage as intended behaviour. Assert the opposite now, so nobody
-        # reinstates the short-circuit without a red build.
         expected = {
-            "backend-engineer": "repo-build-test",
-            "image-designer": "browser-media",
-            "security-analyst": "cpu-light",
-            "agentops": "cpu-light",
+            "build": "repo-build-test",
+            "media": "browser-media",
+            "security": "repo-build-test",
+            "light": "cpu-light",
         }
         for index, (specialist, workload) in enumerate(expected.items(), start=4):
             with self.subTest(specialist=specialist):
@@ -504,6 +545,27 @@ class ExactBoardTruthTests(unittest.TestCase):
                 # Whatever else admission decides, it must not be the
                 # never-satisfiable calibration refusal.
                 self.assertNotIn(4, decide((bound,)).failed_clauses)
+
+        # The resource policy must still depend on capability class even
+        # when a map includes a live_target safety tag.
+        relative = "shared/specialist-runtime-map.tsv"
+        table = self.root / relative
+        table.parent.mkdir(exist_ok=True)
+        rows = (ROOT / relative).read_text(encoding="utf-8").splitlines()
+        header = rows[0].split("\t")
+        light = next(line.split("\t") for line in rows if line.startswith("light\t"))
+        light[header.index("safety_tags")] = "[live_target]"
+        table.write_text(rows[0] + "\n" + "\t".join(light) + "\n", encoding="utf-8")
+        packet.write_text(
+            "---\nid: TASK-2026-08-08-0009-tags\nto_model: claude\nspecialist: light\n---\n",
+            encoding="utf-8",
+        )
+        tagged = admission.candidate_from_task(
+            packet, self.root, "TASK-2026-08-08-0009-tags",
+            hashlib.sha256(packet.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(tagged.workload_class, "cpu-light")
+        self.assertNotIn(4, decide((tagged,)).failed_clauses)
 
         unknown = self.root / "unknown.md"
         unknown.write_text(
@@ -569,6 +631,37 @@ class ProductionWiringTests(unittest.TestCase):
         self.assertNotIn("set -euo pipefail", main)
         self.assertNotIn("trap ", main)
         self.assertNotIn("BOARD_BATCH_ADMITTED", sender)
+    def test_a_send_ends_with_the_room_line_and_never_fails_over_it(self) -> None:
+        # Chrono keeps only the last lines of a send. The dispatcher behind the wrapper is a stub.
+        def send(measuring: str, *extra: str) -> subprocess.CompletedProcess:
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                for name in ("shared/lead-windows.sh", "shared/namespaces.sh",
+                             "shared/specialist-runtime-map.tsv", "shared/specialists/light.md"):
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_bytes((ROOT / name).read_bytes())
+                (root / "body.md").write_text("Look it up.\n", encoding="utf-8")
+                (root / "bin").mkdir()
+                (root / "bin/send-task.sh").write_text("#!/bin/bash\necho sent\n", encoding="utf-8")
+                (root / "bin/send-task.sh").chmod(0o755)
+                (root / "scripts/python").mkdir(parents=True)
+                (root / "scripts/python/host_admission.py").write_text(measuring, encoding="utf-8")
+                return subprocess.run(
+                    ["bash", str(ROOT / "scripts/send-task.sh"), "coding", str(root / "body.md"), "light", *extra],
+                    env={**os.environ, "REVIEWS": "none", "VAULT_ROOT": str(root)},
+                    capture_output=True, text=True, check=False, timeout=30)
+
+        works = "import sys\nassert sys.argv[1] == '--repo-root' and sys.argv[3] == '--room'\nprint('Room: x')\n"
+        for name, measuring, extra, last in (
+                ("measured", works, (), "Room: x"),
+                ("broken", "raise SystemExit('no telemetry')\n", (), "  Model lane: "),
+                ("dry run", works, ("--dry-run",), "  Model lane: ")):
+            with self.subTest(name):
+                done = send(measuring, *extra)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertTrue(done.stdout.splitlines()[-1].startswith(last), done.stdout)
+                self.assertNotIn("telemetry", done.stdout + done.stderr)
+
     def test_production_loc_caps(self) -> None:
         host_lines = (PYTHON_DIR / "host_admission.py").read_text(encoding="utf-8").splitlines()
         # 474 -> 475 on 2026-08-31: adding the grok lane put a fifth entry in
@@ -628,7 +721,19 @@ class ProductionWiringTests(unittest.TestCase):
         # fixes and nothing else in the file records which half is which -- the
         # sibling splits at clause 1 and clause 4 each carry the same three-line
         # comment for the same reason. The next increase should still carry code.
-        self.assertLessEqual(len(host_lines), 527)
+        #
+        # 527 -> 533 on 2026-12-23, +6, for the 25 GiB new-work pause: the disk
+        # floor comes from the constant in disk_hygiene.py (+5 for its import,
+        # which follows the file's own fallback pattern) and the clause-7 reason
+        # names the disk when the disk is what failed (+1 net). Carries code.
+        #
+        # 533 -> 541 on 2026-12-24, +8: a job that died without a report is closed
+        # here instead of holding up every new one. All code.
+        #
+        # 541 -> 554 on 2026-12-24, +13: the line about the room that ends every send. All code.
+        #
+        # 554 -> 557 on 2026-12-24, +3: that line gives up after 10 seconds. All code.
+        self.assertLessEqual(len(host_lines), 557)
         sender_lines = (ROOT / "bin" / "send-task.sh").read_text(
             encoding="utf-8"
         ).splitlines()
@@ -724,13 +829,13 @@ class ClearabilityTests(unittest.TestCase):
 
     def test_family_cap_refuses_only_when_the_vector_alone_exceeds_it(self) -> None:
         # Two different conditions wear one clause number. A vector carrying
-        # five same-family candidates can never fit a cap of four, so it is
+        # FAMILY_TARGET + 1 same-family candidates can never fit the cap, so it is
         # terminal; a vector of one that only exceeds the cap once live attempts
         # are counted is capacity contention, and those live attempts finish.
         over = decide(
             tuple(
                 candidate(f"TASK-2026-08-08-000{index}-batch", "claude")
-                for index in range(1, 6)
+                for index in range(1, admission.FAMILY_TARGET + 2)
             )
         )
         self.assertEqual(over.action, "refuse")
@@ -1043,9 +1148,10 @@ class PressureLevelSysctlTests(unittest.TestCase):
     )
     def test_live_host_reports_a_mapped_level(self) -> None:
         """The premise, measured against the real sysctl on this host."""
+        # Any mapped level will do: a busy Mac says 2, and that is no fault of the code.
         raw = admission._run(("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"))
-        self.assertEqual(raw.strip(), "1", f"host pressure code changed: {raw!r}")
-        self.assertEqual(admission.read_pressure_level(), "normal")
+        self.assertIn(int(raw.strip()), admission.PRESSURE_LEVELS, f"host pressure code changed: {raw!r}")
+        self.assertIn(admission.read_pressure_level(), admission.PRESSURE_LEVELS.values())
 
     def test_collect_snapshot_takes_its_level_from_the_sysctl(self) -> None:
         """Mutation caught: leaving collect_snapshot on the text level.

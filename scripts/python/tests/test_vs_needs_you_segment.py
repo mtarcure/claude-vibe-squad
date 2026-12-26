@@ -69,6 +69,12 @@ class NeedsYouSegmentTests(unittest.TestCase):
         self.questions.write_text("", encoding="utf-8")
         self.assertEqual(self.render(), "")
 
+    def test_an_old_question_is_told_in_hours_or_days(self) -> None:
+        for minutes, shown in ((119, "119m"), (150, "2h"), (47 * 60 + 5, "47h"), (8 * 1440 + 30, "8d")):
+            with self.subTest(minutes=minutes):
+                self.questions.write_text(self.question(minutes), encoding="utf-8")
+                self.assertRegex(self.render(), rf"needs you: 1 · oldest {shown}#")
+
     def test_two_questions_use_oldest_timestamp_not_file_order(self) -> None:
         newest, oldest = self.question(2), self.question(14)
         self.questions.write_text(newest, encoding="utf-8")
@@ -108,6 +114,11 @@ class NeedsYouSegmentTests(unittest.TestCase):
         self.assert_badge(1, 14)
         self.questions.write_text(fractional.rstrip(), encoding="utf-8")
         self.assert_badge(1, 14)
+        # Without seconds the minute is known only to the minute before.
+        asked = self.now - timedelta(hours=1)
+        no_seconds = f"- {asked.strftime('%Y-%m-%dT%H:%MZ')} | Choose the region? | chrono pane\n"
+        self.questions.write_text(no_seconds, encoding="utf-8")
+        self.assertRegex(self.render(), r"needs you: 1 · oldest 6[01]m")
 
     def test_future_timestamp_does_not_show_negative_age(self) -> None:
         self.questions.write_text(self.question(1), encoding="utf-8")

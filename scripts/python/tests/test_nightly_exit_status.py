@@ -27,23 +27,19 @@ ROOT = Path(__file__).resolve().parents[3]
 NIGHTLY = ROOT / "bin" / "run-nightly.sh"
 
 # Phase name -> script basename, in invocation order. Mirrors the run_phase
-# calls in bin/run-nightly.sh. "weekly-deep" is Sunday-only and is stubbed so
+# calls in bin/run-nightly.sh. "workboard-compact" runs on Sundays only and is stubbed so
 # the suite behaves identically on every weekday.
 PHASE_SCRIPTS = (
     ("vault-snapshot", "vault-snapshot.sh"),
-    ("doctor", "doctor.sh"),
     ("registry-reconciler", "registry-reconciler.sh"),
-    ("memory-audit", "memory-audit.sh"),
-    ("curation-review", "curation-review.sh"),
-    ("sweep-active", "sweep-active.sh"),
-    ("browser-keep-alive", "browser-keep-alive.sh"),
-    ("chrome-refresh", "chrome-refresh.sh"),
     ("prune-board-scratch", "prune-board-worktrees.sh"),
+    ("state-archive", "state-archive.sh"),
+    ("doctor", "doctor.sh"),
+    ("memory-audit", "memory-audit.sh"),
+    ("chrome-refresh", "chrome-refresh.sh"),
     ("rotate-logs", "rotate-logs.sh"),
-    ("system-cleanup", "system-cleanup.sh"),
     ("uv-cache-prune", "uv-cache-prune.sh"),
-    ("brain-cleanup", "brain-cleanup.sh"),
-    ("weekly-deep", "run-weekly.sh"),
+    ("workboard-compact", "workboard-compact.sh"),
     ("morning-brief", "morning-brief.sh"),
 )
 
@@ -52,7 +48,7 @@ PHASE_SCRIPTS = (
 PHASES_AFTER_MEMORY_AUDIT = tuple(
     name
     for name, _ in PHASE_SCRIPTS[PHASE_SCRIPTS.index(("memory-audit", "memory-audit.sh")) + 1 :]
-    if name != "weekly-deep"
+    if name != "workboard-compact"
 )
 
 
@@ -92,9 +88,10 @@ class NightlyExitStatusTests(unittest.TestCase):
         self.assertEqual(tuple(phases), PHASE_SCRIPTS)
 
     def test_new_maintenance_failures_reach_the_nightly_verdict(self) -> None:
-        run = self.run_nightly(failing=frozenset({"chrome-refresh", "uv-cache-prune"}))
+        run = self.run_nightly(failing=frozenset({"chrome-refresh", "state-archive", "uv-cache-prune"}))
         self.assertNotEqual(run.returncode, 0)
-        for phase in ("chrome-refresh", "uv-cache-prune"):
+        self.assertEqual(run.arguments["state-archive"], "--apply")
+        for phase in ("chrome-refresh", "state-archive", "uv-cache-prune"):
             self.assertIn(f"FAIL  phase: {phase}", run.stdout)
             self.assertIn(phase, run.today_brief)
 

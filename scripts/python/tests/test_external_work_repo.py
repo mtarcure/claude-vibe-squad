@@ -89,6 +89,11 @@ class WorkRepoAdmissionTests(unittest.TestCase):
         self.assertEqual(actual, fixture.read_text())
         self.assertIsNone(dcb.resolve_work_repo(self.root, {}))
 
+    def test_built_codex_prompt_does_not_promise_a_folder_the_sandbox_refuses(self):
+        prompt = self.build()["task_prompt"]
+        self.assertIn("You cannot write outside the project", prompt)
+        self.assertNotIn("You may also write in a folder outside the project", prompt)
+
     def test_present_field_binds_work_current_branch_and_keeps_squad_configuration(self):
         self.bind(self.work)
         context = self.build()
@@ -628,6 +633,8 @@ class GeneratingWrapperWorkRepoTests(unittest.TestCase):
                 "MODEL_LANES=(gpt-codex claude gemini grok)\n"
                 'is_compatibility_namespace() { [[ "$1" == coding ]]; }\n'
             )
+            table = "shared/specialist-runtime-map.tsv"
+            (root / table).write_bytes((ROOT / table).read_bytes())
             dispatch = root / "bin/send-task.sh"
             dispatch.write_text('#!/bin/sh\ncat "$1"\n')
             dispatch.chmod(0o755)
@@ -636,14 +643,14 @@ class GeneratingWrapperWorkRepoTests(unittest.TestCase):
             uuid.chmod(0o755)
             body = root / "body.md"
             body.write_text("Scoped fixture packet.\n")
-            env = {**os.environ, "VAULT_ROOT": str(root), "REVIEWS": "none",
+            env = {**os.environ, "VAULT_ROOT": str(root), "REVIEWS": "none", "RISK": "[]",
                    "PATH": str(root / "tools") + ":/usr/bin:/bin"}
             env.pop("WORK_REPO", None)
             if work_repo is not None:
                 env["WORK_REPO"] = work_repo
             return subprocess.run(
                 ["bash", str(ROOT / "scripts/send-task.sh"), "coding", str(body),
-                 "fixture", "gpt-codex", "--mode", "modeless"],
+                 "build", "gpt-codex"],
                 env=env, capture_output=True, text=True,
             )
 

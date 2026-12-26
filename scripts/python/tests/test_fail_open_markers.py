@@ -4,10 +4,9 @@
 Four handlers converted a read failure into a confident "all clear": an
 unreadable charter rail and an unreadable `_state/chrono-queue.md` both became
 "nothing owed" in the resume capsule, a broken task packet became zero dispatch
-advisories, and an unreadable board receipt became "not quarantined". Root
-`CLAUDE.md` § Session Resume promises the capsule carries "a loud marker for any
-status the partition does not know, so nothing owed is ever silently absent" --
-a promise the first two broke outright.
+advisories, and an unreadable board receipt became "not quarantined". Chrono
+picks up its work from the capsule, so what is owed and could not be read has to
+show there as a loud marker; the first two hid it.
 
 Every test here asserts runtime behaviour on a deliberately broken input, and
 each is paired with a test that a genuinely empty input still renders as empty,

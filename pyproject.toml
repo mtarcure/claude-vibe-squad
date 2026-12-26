@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Vendored MCP runtime plugins for the Vibe Squad repository."
 requires-python = ">=3.13,<3.14"
 dependencies = [
-  "mcp>=1.27",
+  "mcp>=1.27,<2",
   "httpx",
   "arxiv",
   "pyyaml",
@@ -20,7 +20,7 @@ dependencies = [
   "fastapi",
   "uvicorn",
   "watchfiles",
-  # Imported directly by daemon/auth.py and daemon/routes/summarize.py while
+  # Imported directly by daemon/auth.py and the daemon routes while
   # resolving only as transitive dependencies of fastapi. A direct import on a
   # transitive dependency breaks the moment the intermediary drops it, which is
   # the same shape as the uvicorn case above.

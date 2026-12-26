@@ -62,6 +62,7 @@ class AutoCaptureTests(unittest.TestCase):
             os.environ,
             {
                 "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
                 # This file pins the capture *plumbing* -- routing, sensitivity,
                 # dedupe. Stage 2 distillation is a live lane call, so it is off
                 # here and exercised with an injected distiller in
@@ -71,6 +72,8 @@ class AutoCaptureTests(unittest.TestCase):
             },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
 
     def _response(
@@ -102,13 +105,13 @@ class AutoCaptureTests(unittest.TestCase):
         path.write_bytes(raw)
         return path, raw
 
-    def test_bounty_response_creates_one_restricted_recallable_candidate(self) -> None:
+    def test_security_response_creates_one_restricted_recallable_candidate(self) -> None:
         path, raw = self._response(
             "security",
             "TASK-2026-07-14-9000-deadbeef",
-            specialist="exploit-developer",
+            specialist="security",
             status="needs_review",
-            mode="bounty",
+            mode="modeless",
             verdict="EmitterForgeVerdict confirms an unbacked mint",
             body=(
                 "# Verdict\n"
@@ -135,7 +138,7 @@ class AutoCaptureTests(unittest.TestCase):
         )
         self.assertEqual(
             frontmatter["keywords"],
-            ["specialist-exploit-developer", "status-needs_review"],
+            ["specialist-security", "status-needs_review"],
         )
         self.assertIn("EmitterForgeVerdict", frontmatter["title"])
         self.assertIn("EmitterForgeVerdict", body)
@@ -178,7 +181,7 @@ class AutoCaptureTests(unittest.TestCase):
         (archive / f"{task_id}.md").write_text(
             "---\n"
             f"id: {task_id}\n"
-            "specialist: site-reliability-engineer\n"
+            "specialist: build\n"
             "mode: review\n"
             "status: done\n"
             "---\n\nbody\n",
@@ -191,12 +194,12 @@ class AutoCaptureTests(unittest.TestCase):
         note_path = next((self.vault_root / "notes" / "learning").glob("*.md"))
         frontmatter, _ = parse_note(note_path)
         self.assertIn(
-            "specialist-site-reliability-engineer", frontmatter["keywords"]
+            "specialist-build", frontmatter["keywords"]
         )
         self.assertEqual(frontmatter["source_task"], task_id)
         self.assertEqual(frontmatter["target"], "review")
         self.assertEqual(
-            frontmatter["attack_class"], "review-site-reliability-engineer"
+            frontmatter["attack_class"], "review-build"
         )
         self.assertEqual(frontmatter["sensitivity"], "internal")
 
@@ -252,7 +255,7 @@ class AutoCaptureTests(unittest.TestCase):
         path, _ = self._response(
             "coding",
             "TASK-2026-07-14-9001-cafefeed",
-            specialist="ai-engineer",
+            specialist="build",
             status="complete",
             mode="build",
             verdict="GeneralQueueToken hook is green",
@@ -271,11 +274,37 @@ class AutoCaptureTests(unittest.TestCase):
         frontmatter, _ = parse_note(notes[0])
         self.assertEqual(frontmatter["sensitivity"], "internal")
 
+    def test_security_in_coding_mailbox_is_restricted_without_mode(self) -> None:
+        path, _ = self._response(
+            "coding", "TASK-2026-07-14-9040-1234abcd",
+            specialist="security", status="complete", mode=None,
+            verdict="PrivateQueueToken completed",
+            body="PrivateQueueToken records a bounded learning for local review.",
+        )
+        result = autocapture.capture_response(str(path))
+        self.assertTrue(result["captured"], result)
+        note_path = next((self.vault_root / "notes" / "learning").glob("*.md"))
+        frontmatter, _ = parse_note(note_path)
+        self.assertEqual(frontmatter["sensitivity"], "restricted")
+
+    def test_explicit_modeless_packet_preserves_restricted_default(self) -> None:
+        path, _ = self._response(
+            "coding", "TASK-2026-07-14-9041-1234abcd",
+            specialist="build", status="complete", mode="modeless",
+            verdict="PrivateQueueToken completed",
+            body="PrivateQueueToken records a bounded learning for local review.",
+        )
+        result = autocapture.capture_response(str(path))
+        self.assertTrue(result["captured"], result)
+        note_path = next((self.vault_root / "notes" / "learning").glob("*.md"))
+        frontmatter, _ = parse_note(note_path)
+        self.assertEqual(frontmatter["sensitivity"], "restricted")
+
     def test_unknown_namespace_fails_safe_to_restricted(self) -> None:
         path, _ = self._response(
             "mystery",
             "TASK-2026-07-14-9002-1234abcd",
-            specialist="ai-engineer",
+            specialist="build",
             status="complete",
             mode="build",
             verdict="UnknownRouteToken completed",
@@ -289,11 +318,11 @@ class AutoCaptureTests(unittest.TestCase):
         frontmatter, _ = parse_note(note_path)
         self.assertEqual(frontmatter["sensitivity"], "restricted")
 
-    def test_missing_mode_uses_namespace_default(self) -> None:
+    def test_missing_mode_uses_work_type_for_target(self) -> None:
         path, _ = self._response(
             "coding",
             "TASK-2026-07-14-9004-5678abcd",
-            specialist="ai-engineer",
+            specialist="build",
             status="needs_review",
             mode=None,
             verdict="LegacyResponseToken completed",

@@ -31,6 +31,18 @@ for guard_path in "${physical_cwd}" "${CLAUDE_PROJECT_DIR:-}"; do
     esac
 done
 
+# SessionStart asks for the fixed reminders and any local rules
+# (start, resume, clear, compact). They are text, not a decision, so no pane
+# check is needed and no hook input is read.
+if [[ "${1:-}" == "--reminders" ]]; then
+    reminder_python="${CHRONO_FOCUS_GATE_PYTHON:-${repo_root}/.venv/bin/python}"
+    [[ -x "${reminder_python}" ]] || reminder_python="python3"
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="${repo_root}/scripts/python${PYTHONPATH:+:${PYTHONPATH}}" \
+        "${reminder_python}" -m chrono_state.focus_gate --reminders || focus_gate_warning "reminders failed"
+    exit 0
+fi
+
 pane_helper="${CHRONO_FOCUS_GATE_PANE_HELPER:-${repo_root}/shared/chrono-pane.sh}"
 if ! source "${pane_helper}" >/dev/null 2>&1; then
     focus_gate_warning "could not load ${pane_helper}"
@@ -45,6 +57,20 @@ fi
 # at the pane shell's foreground child (the parent Claude CLI), so the hook
 # subprocess does not make the probe self-fulfilling.
 if [[ -z "${TMUX_PANE:-}" ]] || ! chrono_pane_has_coordinator "${TMUX_PANE}"; then
+    # Not the registered coordinator (a hand-started Claude in the squad root,
+    # or no tmux at all). This used to exit silently; on 2026-10-28 a whole
+    # session ran with no anchor and no board pings and the operator found out
+    # by feel. Say so once per operator prompt, to the operator and to Claude.
+    # Tool and Stop hooks stay silent so the notice never repeats per tool call.
+    hook_input="$(cat 2>/dev/null || true)"
+    prompt_event='"hook_event_name"[[:space:]]*:[[:space:]]*"UserPromptSubmit"'
+    if [[ "${hook_input}" =~ ${prompt_event} ]]; then
+        pane="${TMUX_PANE:-}"
+        [[ "${pane}" =~ ^%[A-Za-z0-9_-]+$ ]] || pane="none"
+        notice="FOCUS GATE OFF: this Claude is not the registered squad coordinator (pane ${pane}). The focus anchor and board pings are skipped here. Use the Chrono that squad up launches."
+        printf '{"systemMessage":"%s","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' \
+            "${notice}" "${notice}"
+    fi
     exit 0
 fi
 

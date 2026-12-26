@@ -58,7 +58,7 @@ class WritableScopeAuditTests(unittest.TestCase):
         # Recoverability contract (2026-08-18): the audit refuses EVERY board
         # launch over a tree holding a symlink, including the launch that
         # would remove it, so the error must carry the offending path and the
-        # host-side remedy rather than leaving the operator to reverse-engineer
+        # host-side remedy so the operator need not reconstruct
         # the deadlock.
         root = retained_fixture("symlink-remedy")
         link = root / "mirror"

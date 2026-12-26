@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Validate banked-primitive ledgers: witness provenance and closed predicate vocabulary.
 
-Two campaigns recorded a bound on a HARNESS as if it were a bound on the TARGET. Both times the
-bound was already wrong when it was banked and composition was merely its first consumer, so the
-fix belongs at bank time, in the schema — not in a better composition algorithm.
-
-The load-bearing check is `production-guard-cites-harness-path`. A lane that measured its own
-fixture can only cite a `test/`, `mock/`, or `harness/` path, and no wording moves that path into
-`src/`. The failure stops being discouraged and starts being structurally unable to hide.
+A bound measured in a fixture may describe the harness alone. Require
+production evidence when the ledger is written, before other tools use it.
+The `production-guard-cites-harness-path` check rejects test, mock and harness
+paths cited as production guards.
 
 Style follows scripts/python/validate_specialists.py: stdlib only, regex parsing, one Finding per
 subject, JSON lines on stdout, summary on stderr, nonzero exit when anything failed.

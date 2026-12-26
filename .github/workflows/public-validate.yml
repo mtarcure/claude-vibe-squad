@@ -1,31 +1,8 @@
 name: Public Validate
 
-# The public repo ships the mechanism, not our measurements: the rigs and their
-# controls, the technique vocabulary, the evidence signatures, the exporter, and
-# the recommended-toolchain catalog. It deliberately does NOT ship our arsenal
-# census or our capability cards.
-#
-# So it cannot run squad-validate.yml, and that is not a gap to paper over:
-#   - validate-capabilities.sh runs registry-free but proves nothing here: with
-#     shared/registries/skill-tool-registry.tsv absent and untracked it emits a
-#     typed `registry-not-published` / `not-applicable` result and exits 0
-#     (registry_publication_state in scripts/python/validate_capabilities.py),
-#     so a green run would be vacuous. In the private tree the registry is
-#     tracked, and tracked-but-missing still fails closed — a real deletion
-#     cannot pass silently there.
-#   - validate-specialists.sh DOES pass here, on a reduced check set. The
-#     private registry is not published, so it selects index,source,required,
-#     existence and excludes boundary,parity -- and the pinned baseline is
-#     loaded only for those two, so its absence never arises. Measured on a
-#     registry-free fresh-history archive: exit 0, 68 passed, announcing the
-#     public subset rather than skipping quietly. The subset still has subjects
-#     and can still fail: an injected generated-index defect exits 1.
-#     It refuses only when the registry IS present and the baseline is absent
-#     (exit 2, naming the missing commit) -- the maintainer-shaped case.
-#
-# How each validator degrades outside the maintainer checkout is documented
-# once, in docs/production-readiness.md (Release Checklist). Instead of running
-# them vacuously or red, validate what is actually here.
+# Public clones carry the four work types and their sixteen adapters.
+# The private registry and its migration history remain with the maintainer.
+# Exercise the installed hook with the same inputs contributors receive.
 
 on:
   push:
@@ -63,6 +40,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
 
       # Same defect as squad-validate.yml's shell-syntax step: `bash -n` treats
       # only its first argument as a script and the rest as positional
@@ -81,6 +61,38 @@ jobs:
           files=$(git ls-files '*.py')
           [ -n "$files" ] && python3 -m py_compile $files
           echo "compiled $(echo "$files" | wc -w) file(s)"
+
+      - name: Ensure ShellCheck is available
+        run: command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
+      - name: Hard-fail on dispatch shell issues
+        run: python3 -B scripts/python/tests/test_sendtask_frontmatter_injection.py --shellcheck
+
+      - name: Public work types, adapters and skill wiring
+        run: |
+          test ! -e shared/registries/skill-tool-registry.tsv
+          bash bin/validate-specialists.sh
+          python3 -B scripts/python/lane_adapter_registry.py --check
+          bash bin/validate-capabilities.sh
+          bash bin/validate-capabilities.sh --self-test
+
+      - name: Installed hook accepts a harmless edit and refuses a stale version
+        run: |
+          bash docs/install/install-pre-commit-hook.sh
+          printf '\n<!-- hook control -->\n' >> README.md
+          git add README.md
+          .git/hooks/pre-commit
+          # Supply a conflicting released heading, then repair only the worktree.
+          # The hook must read the staged blob and reject that exact conflict.
+          printf '## v0.0.0\n' > CHANGELOG.md
+          git add CHANGELOG.md
+          git restore --source=HEAD --worktree -- CHANGELOG.md
+          if .git/hooks/pre-commit > "$RUNNER_TEMP/guard.log" 2>&1; then
+            echo "The hook accepted a stale release version." >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/guard.log"
+          grep -F 'README.md badge image URL: found' "$RUNNER_TEMP/guard.log"
+          git restore --source=HEAD --staged --worktree -- README.md CHANGELOG.md
 
       - name: Coverage-ledger control suite
         # The controls are the point: mentions-only fixtures must classify as

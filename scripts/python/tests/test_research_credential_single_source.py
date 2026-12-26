@@ -147,8 +147,10 @@ class ObsidianCredentialRowAgreementTests(unittest.TestCase):
                 name = parts[0]
                 if not name.startswith("chrono-"):
                     continue
+                # bootstrap-mcps.sh marks an optional name with a trailing "?";
+                # the marker is not part of the name both files must agree on.
                 found[name] = {
-                    tok for tok in parts[env_field].strip('"').split()
+                    tok.rstrip("?") for tok in parts[env_field].strip('"').split()
                     if tok.isupper() or "_" in tok
                 }
             return found

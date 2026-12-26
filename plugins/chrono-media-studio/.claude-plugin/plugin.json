@@ -1,7 +1,7 @@
 {
   "name": "chrono-media-studio",
   "version": "0.1.0",
-  "description": "Chrono content generation: images (OpenAI via the Codex CLI's built-in image tool - subscription-backed CLI route; API-key route is opt-in via openai_route=\"api\" - plus Gemini via the agy CLI and Grok Imagine), videos (Sora 2, Grok Imagine - still metered API routes), audio (ElevenLabs). Gemini video/music retired: Gemini runs through agy, which has no video or audio tool. Owner roles: content media specialists (image-designer, video-director, music-composer, sound-designer, voice-narrator, voice-agent-builder).",
+  "description": "Chrono picture generation: images (OpenAI via the Codex CLI's built-in image tool - subscription-backed CLI route; API-key route is opt-in via openai_route=\"api\" - plus Grok Imagine). No video or music tools here: Chrono uses the hosted Higgsfield and ElevenLabs connectors for those, and Gemini workers make pictures with agy's own image generator.",
   "license": "AGPL-3.0-or-later",
   "mcpServers": {
     "chrono-media-studio": {
@@ -20,10 +20,8 @@
       "auth": "oauth"
     },
     "elevenlabs": {
-      "command": "uvx",
-      "args": [
-        "elevenlabs-mcp==0.12.2"
-      ],
+      "command": "${HOME}/.local/bin/elevenlabs-mcp",
+      "args": [],
       "env": {
         "ELEVENLABS_API_KEY": "${ELEVENLABS_API_KEY}"
       }

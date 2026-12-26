@@ -225,7 +225,9 @@ class AutoCaptureReasonTest(DoctorRunner):
             target / "memory_metrics.py",
         )
 
-    def _write_failures(self, root: Path, reason: str, count: int) -> None:
+    def _write_failures(
+        self, root: Path, reason: str, count: int, *, append: bool = False
+    ) -> None:
         from datetime import datetime, timezone
 
         state = root / "_state"
@@ -242,9 +244,10 @@ class AutoCaptureReasonTest(DoctorRunner):
             )
             for i in range(count)
         ]
-        (state / "autocapture-failures.jsonl").write_text(
-            "\n".join(rows) + "\n", encoding="utf-8"
-        )
+        with (state / "autocapture-failures.jsonl").open(
+            "a" if append else "w", encoding="utf-8"
+        ) as handle:
+            handle.write("\n".join(rows) + "\n")
 
     def test_dominant_reason_is_surfaced_not_an_auth_guess(self):
         reason = "distillation_failed:distiller timed out after 120s"
@@ -255,16 +258,59 @@ class AutoCaptureReasonTest(DoctorRunner):
 
         _result, summary, report = self.run_doctor(setup=setup)
         # The headline fires once (summary carries the headline, the report the
-        # detail); the headline no longer asserts the lane is "down".
+        # detail); a fallback still warns about the distiller outage.
         autocapture_warnings = [
-            w for w in summary["warnings"] if "auto-capture wrote NO note" in w
+            w for w in summary["warnings"] if "auto-capture:" in w
         ]
         self.assertEqual(len(autocapture_warnings), 1, summary["warnings"])
-        self.assertNotIn("the distillation lane may be down", autocapture_warnings[0])
+        self.assertIn("6 failure event(s)", autocapture_warnings[0])
+        self.assertIn("no note: 0; mechanical note: 6; unknown: 0", autocapture_warnings[0])
         # The detail names the reason the log recorded, not a guess at auth.
         self.assertIn("Dominant recorded reason", report)
         self.assertIn("timed out after 120s", report)
         self.assertNotIn("unauthenticated or unreachable", report)
+        self.assertIn("6 distiller failure(s), mechanical note written", report)
+        self.assertIn("keeps writing mechanical notes", report)
+        self.assertNotIn("memory is not growing", report)
+        self.assertNotIn("rather than none", report)
+
+    def test_mixed_reasons_keep_outcomes_and_total_separate(self):
+        def setup(root, _home, _local_bin, _environment):
+            self._install_memory_metrics(root)
+            self._write_failures(root, "vault_unavailable", count=2)
+            self._write_failures(root, "distillation_failed:quota", count=3, append=True)
+            self._write_failures(root, "spool_graduation_failed:timeout", count=1, append=True)
+            self._write_failures(root, "future_reason", count=1, append=True)
+
+        _result, summary, report = self.run_doctor(setup=setup)
+        warnings = [w for w in summary["warnings"] if "auto-capture:" in w]
+        self.assertEqual(len(warnings), 1, summary["warnings"])
+        self.assertIn("7 failure event(s)", warnings[0])
+        self.assertIn("no note: 2; mechanical note: 4; unknown: 1", warnings[0])
+        self.assertIn("3x distillation_failed:quota", report)
+        self.assertIn("turning distillation off cannot fix a vault outage", report)
+        self.assertIn("1 other failure(s), note outcome unknown", report)
+
+    def test_vault_outage_has_no_mechanical_fallback_hint(self):
+        def setup(root, _home, _local_bin, _environment):
+            self._install_memory_metrics(root)
+            self._write_failures(root, "vault_unavailable", count=2)
+
+        _result, summary, report = self.run_doctor(setup=setup)
+        self.assertTrue(any(
+            "no note: 2; mechanical note: 0; unknown: 0" in warning
+            for warning in summary["warnings"]
+        ), summary["warnings"])
+        self.assertIn("Restore vault access", report)
+        self.assertNotIn("CHRONO_AUTOCAPTURE_DISTILL=off", report)
+
+    def test_absent_log_reports_no_recorded_failures(self):
+        def setup(root, _home, _local_bin, _environment):
+            self._install_memory_metrics(root)
+
+        _result, summary, report = self.run_doctor(setup=setup)
+        self.assertFalse(any("auto-capture:" in w for w in summary["warnings"]))
+        self.assertIn("auto-capture recorded no write-path failures", report)
 
 
 if __name__ == "__main__":

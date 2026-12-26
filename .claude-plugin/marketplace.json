@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "chrono-vault",
-      "description": "KG state machine + Obsidian REST + auto-capture. Includes namespace aliases for chrono-kg / chrono-obsidian / chrono-catalog so legacy archive role plugins keep working.",
+      "description": "Markdown vault state, Obsidian REST bridge, and optional autocapture. Includes namespace aliases for chrono-kg, chrono-obsidian, and chrono-catalog.",
       "category": "memory",
       "source": "./plugins/chrono-vault",
       "homepage": "https://github.com/mtarcure/claude-vibe-squad"
@@ -22,14 +22,14 @@
     },
     {
       "name": "chrono-media-studio",
-      "description": "Image/video/audio generation. Wired today: OpenAI image+video, Gemini audio. Sibling MCPs declared: Higgsfield (HTTP), ElevenLabs (uvx). Owner roles: content media specialists (image-designer, video-director, music-composer, sound-designer, voice-narrator, voice-agent-builder).",
+      "description": "Image generation for the media work type (generate_image via OpenAI through the Codex CLI or Grok). No video or audio tools here; sibling MCPs declared: Higgsfield (HTTP) and ElevenLabs (~/.local/bin/elevenlabs-mcp).",
       "category": "content",
       "source": "./plugins/chrono-media-studio",
       "homepage": "https://github.com/mtarcure/claude-vibe-squad"
     },
     {
       "name": "chrono-recon",
-      "description": "OSINT recon tools for Vibe Squad specialists (dns, whois, crt.sh, wayback, github leaked-secrets). Owner roles: scout, security-analyst, exploit-developer.",
+      "description": "Passive OSINT recon tools for the security work type (dns, whois, crt.sh, wayback, github leaked-secrets).",
       "category": "recon",
       "source": "./plugins/chrono-recon",
       "homepage": "https://github.com/mtarcure/claude-vibe-squad"

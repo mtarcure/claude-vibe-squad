@@ -68,6 +68,14 @@ def _literal_values(function, parameter: str) -> tuple:
 class DeclaredEnumTests(unittest.TestCase):
     """Closed sets enforced internally must also be declared in the signature."""
 
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="chrono-schema-audit-"))
+        self.audit_dir = Path(directory)
+        self.enterContext(mock.patch.dict(
+            os.environ, {"CHRONO_VAULT_AUDIT_DIR": str(self.audit_dir), "CHRONO_VAULT_AUDIT": "on"}
+        ))
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
+
     def test_record_note_type_declares_the_canonical_note_types(self) -> None:
         self.assertEqual(
             sorted(_literal_values(mcp_server.record, "note_type")),
@@ -98,6 +106,10 @@ class DeclaredEnumTests(unittest.TestCase):
         """Schemas are advisory to well-behaved clients, not a security boundary."""
         with self.assertRaises(notes.SchemaError):
             notes.record("not_a_note_type", {"title": "t", "body": "b"})
+        # Rejections are audited too; isolation must preserve that signal.
+        events = list((self.audit_dir / "record").glob("evt-*.json"))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(json.loads(events[0].read_text())["result"], "rejected")
         with self.assertRaises(lifecycle.LifecycleError):
             lifecycle.record_usage(
                 recall_id="00000000-0000-4000-8000-000000000000",
@@ -120,9 +132,15 @@ class ConditionalFieldTests(unittest.TestCase):
         )
         self.env = mock.patch.dict(
             os.environ,
-            {"CHRONO_VAULT_ROOT": str(self.vault_root)},
+            {
+                "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
+                "CHRONO_VAULT_AUDIT": "on",
+            },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
 
     def test_learning_note_records_without_target_or_attack_class(self) -> None:

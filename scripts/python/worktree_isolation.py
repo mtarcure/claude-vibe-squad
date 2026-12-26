@@ -2,9 +2,11 @@
 """V2 Task 2.3 — worktree-per-instance concurrency pool and F4 .git denials.
 
 The security property is allowlist-based, not denylist-based: a task's
-Seatbelt write scope is exactly its own worktree root (validated to be a
+Seatbelt write scope starts with its own worktree root (validated to be a
 real, non-aliased, registered ``git worktree``, never the shared git
-directory or a path inside it). Denial of shared ``.git`` state — refs,
+directory or a path inside it). A commit profile also grants the authenticated
+attempt's Git metadata, object store, and branch/ref-log directories. Denial
+of all other shared ``.git`` state — refs,
 config, hooks, remotes, sibling worktrees, the integration branch — falls
 out of ``(deny default)`` in ``seatbelt_profile.compile_profile`` by
 construction; this module does not reimplement Seatbelt enforcement or
@@ -25,6 +27,7 @@ import subprocess
 import tempfile
 from typing import Mapping, Sequence
 
+from disk_hygiene import REGENERABLE_NAMES
 from launch_hygiene import run_sanitized
 from seatbelt_profile import CompiledProfile, ProfileSpec, compile_profile
 
@@ -840,6 +843,30 @@ def _is_contained(path: PurePosixPath, scopes: Sequence[PurePosixPath]) -> bool:
     return any(scope == path or scope in path.parents for scope in scopes)
 
 
+# The squad's own launch files (written by the supervisor into every attempt
+# worktree) and the worker's sandboxed HOME (interpreter caches). They are never
+# a worker's output, so they must not count as out-of-scope strays: counting
+# them kept the worktree of 87% of unfinished jobs and filled the capped,
+# sorted sample of stray names with the harness's own files. Only these exact
+# root-level names and the root-level home/ folder; the same name anywhere else
+# is still counted, and so is home/ in a project that tracks a folder of that name.
+_HARNESS_OWN_NAMES: frozenset[str] = frozenset({
+    ".trusted-launch-request.json",
+    ".trusted-launch-response.json",
+    ".trusted-task-overlay.md",
+    "allowed.txt",
+})
+_HARNESS_OWN_HOME = "home"
+
+
+def _is_harness_own(path: PurePosixPath, *, project_home: bool) -> bool:
+    parts = path.parts
+    return bool(parts) and (
+        (len(parts) == 1 and parts[0] in _HARNESS_OWN_NAMES)
+        or (len(parts) > 1 and parts[0] == _HARNESS_OWN_HOME and not project_home)
+    )
+
+
 # Configuration-Based Sandbox Escape (CBSE) surfaces — corpus C section 1.A and
 # corpus A technique #7. A sandboxed/poisoned worker cannot break the host
 # isolation directly, so it plants a file the *unsandboxed* host, IDE, or CI
@@ -891,11 +918,19 @@ def _cbse_classification(path: PurePosixPath) -> str | None:
     return None
 
 
+def _regenerable_link(root: Path, path: PurePosixPath) -> bool:
+    return (path.name in REGENERABLE_NAMES
+            and not any(part in _CBSE_STRUCTURAL_SEGMENTS for part in path.parts)
+            and (root / path).is_symlink())
+
+
 def scan_cbse_artifacts(
     worktree_root: Path,
     worker_paths: Sequence[PurePosixPath],
     scopes: Sequence[PurePosixPath],
     excluded: Sequence[PurePosixPath],
+    *,
+    uncommitted: frozenset[PurePosixPath] = frozenset(),
 ) -> None:
     """Refuse worker-planted CBSE auto-exec/config artifacts before integration.
 
@@ -904,7 +939,8 @@ def scan_cbse_artifacts(
 
     * **Structural escapes** — a symlink (a trusted worker can create one after
       the launch-time no-follow audit), or an embedded ``.git``/``.githooks``
-      path — regardless of scope. These can never legitimately be worker output.
+      path — regardless of scope. Uncommitted regenerable links are left
+      behind in the worktree and never staged. History is audited separately.
     * **Auto-load surfaces** — venv/IDE/host config files an unsandboxed host
       would execute or import — only when they fall outside the declared
       write_scope. An in-scope surface was authorized by the packet; an
@@ -923,6 +959,8 @@ def scan_cbse_artifacts(
         except OSError:
             state = None
         if state is not None and stat.S_ISLNK(state.st_mode):
+            if path in uncommitted and _regenerable_link(root, path):
+                continue
             violations.append(f"symlink in worker output: {path.as_posix()}")
             continue
         reason = _cbse_classification(path)
@@ -957,24 +995,85 @@ _PATHSPEC_PATTERN_CHARACTERS = frozenset("*?[]\\")
 _INTEGRABLE_BLOB_MODES: frozenset[str] = frozenset({"100644", "100755"})
 
 
-def _authorized_delete_path(value: str) -> PurePosixPath:
-    """Normalize one authorization entry, rejecting anything not file-precise."""
+# A directory authorization expands to the tracked files beneath it at the
+# immutable base. The cap keeps one mistyped entry ("src/") from authorizing the
+# whole tree unnoticed; the 2026-11-08 tidy-up that exposed the gap removed 2,480
+# archived files in one lane, so the ceiling is well above any legitimate sweep.
+_MAX_EXPANDED_DELETE_FILES = 20000
 
-    path = _normalized_relative(value, label="authorized delete path")
-    text = path.as_posix()
-    if value != text:
+
+def _authorized_delete_path(value: str) -> tuple[PurePosixPath, bool]:
+    """Normalize one authorization entry; return ``(path, is_directory)``.
+
+    A file is a canonical literal path. A directory is the same path with
+    exactly one trailing slash, so it can only be named on purpose. A bare name
+    that happens to resolve to a tree is still refused later, against the base.
+    """
+
+    is_directory = value.endswith("/") and not value.endswith("//")
+    path = _normalized_relative(value[:-1] if is_directory else value,
+                                label="authorized delete path")
+    expected = path.as_posix() + ("/" if is_directory else "")
+    if value != expected:
         raise WorktreeIsolationError(
             "authorized delete path is not in canonical repo-relative form "
-            f"(a trailing slash or redundant segment names a directory, not a file): {value!r}"
+            f"(a redundant segment or extra slash): {value!r}"
         )
     if value.startswith(":") or any(
         character in _PATHSPEC_PATTERN_CHARACTERS for character in value
     ):
         raise WorktreeIsolationError(
-            "authorized delete path must be a literal file path, not a pattern or "
+            "authorized delete path must be a literal path, not a pattern or "
             f"pathspec magic: {value!r}"
         )
-    return path
+    return path, is_directory
+
+
+def _expand_authorized_directory(
+    repo_root: Path,
+    base_commit: str,
+    directory: PurePosixPath,
+    excluded: Sequence[PurePosixPath],
+) -> list[PurePosixPath]:
+    """List the tracked regular files under ``directory`` at the base commit.
+
+    Only the shrinking direction is silent: bridge-owned outputs, structural
+    git/hook paths and non-regular entries (symlink, gitlink) are left out of
+    the authorization, so the worker's delete of one of them is refused by the
+    ordinary unauthorized-delete gate with the path named.
+    """
+
+    listed = _run_git(
+        ["ls-tree", "-r", "-z", "--full-tree", base_commit, "--",
+         f":(literal){directory.as_posix()}/"],
+        cwd=repo_root,
+    )
+    if listed.returncode != 0:
+        raise WorktreeIsolationError(
+            f"cannot list authorized delete directory {directory.as_posix()}/: "
+            f"{listed.stderr.strip()}"
+        )
+    files: list[PurePosixPath] = []
+    for record in listed.stdout.split("\x00"):
+        if not record or "\t" not in record:
+            continue
+        meta, _, raw_path = record.partition("\t")
+        fields = meta.split()
+        if len(fields) < 2 or fields[0] not in _INTEGRABLE_BLOB_MODES:
+            continue
+        child = PurePosixPath(raw_path)
+        if _is_contained(child, excluded):
+            continue
+        if any(part in _CBSE_STRUCTURAL_SEGMENTS for part in child.parts):
+            continue
+        files.append(child)
+        if len(files) > _MAX_EXPANDED_DELETE_FILES:
+            raise WorktreeIsolationError(
+                f"authorized delete directory {directory.as_posix()}/ covers more "
+                f"than {_MAX_EXPANDED_DELETE_FILES} tracked files; name a narrower "
+                "directory or split the deletion"
+            )
+    return files
 
 
 def freeze_delete_authorization(
@@ -987,17 +1086,20 @@ def freeze_delete_authorization(
     """Resolve the controller's deletion capability against the immutable base.
 
     Enforces ``authorized_delete_paths ⊆ write_scope``,
-    ``authorized_delete_paths ∩ exclude_paths = ∅``, and file-precision against
-    the bound base tree: an entry that resolves to a tree (a directory the
-    operator named by mistake) or to nothing at all is refused rather than
-    silently authorizing whatever happens to sit at that path later. Bridge
-    outputs (the return artifact and the response envelope) can never be
-    authorized deletion targets, and neither can a structural CBSE path.
+    ``authorized_delete_paths ∩ exclude_paths = ∅``, and precision against the
+    bound base tree. A slash-less entry must be a file: one that resolves to a
+    tree (a directory named by mistake) or to nothing at all is refused rather
+    than silently authorizing whatever happens to sit at that path later. An
+    entry with a trailing slash is an explicit directory: it must resolve to a
+    tree at the base and is frozen as the exact tracked files beneath it, so the
+    result is still a list of files, never a prefix. Bridge outputs (the return
+    artifact and the response envelope) can never be authorized deletion
+    targets, and neither can a structural CBSE path.
     """
 
     frozen: list[PurePosixPath] = []
     for value in authorized_delete_paths:
-        path = _authorized_delete_path(value)
+        path, is_directory = _authorized_delete_path(value)
         text = path.as_posix()
         if not _is_contained(path, scopes):
             raise WorktreeIsolationError(
@@ -1022,15 +1124,34 @@ def freeze_delete_authorization(
                 "authorized delete path is not tracked at the worktree base "
                 f"commit: {text}"
             )
+        if is_directory:
+            if resolved_type != "tree":
+                raise WorktreeIsolationError(
+                    "authorized delete directory entry must resolve to a tree; "
+                    f"it resolves to a {resolved_type} at the worktree base: {text}/"
+                )
+            children = _expand_authorized_directory(
+                repo_root, base_commit, path, excluded)
+            if not children:
+                raise WorktreeIsolationError(
+                    "authorized delete directory has no deletable tracked files "
+                    f"at the worktree base: {text}/"
+                )
+            frozen.extend(children)
+            continue
         if resolved_type != "blob":
             raise WorktreeIsolationError(
-                "authorized delete path must name a file; it resolves to a "
-                f"{resolved_type} at the worktree base: {text}"
+                "authorized delete path must name a file (add a trailing slash to "
+                f"authorize a whole directory); it resolves to a {resolved_type} "
+                f"at the worktree base: {text}"
             )
         frozen.append(path)
-    if len(set(frozen)) != len(frozen):
+    # Distinct entries may overlap (a file inside an authorized directory); the
+    # frozen set is what matters, so overlap collapses and only a repeated
+    # literal entry is an error.
+    if len(set(authorized_delete_paths)) != len(tuple(authorized_delete_paths)):
         raise WorktreeIsolationError("authorized delete paths contain duplicate entries")
-    return tuple(sorted(frozen, key=lambda item: item.as_posix()))
+    return tuple(sorted(set(frozen), key=lambda item: item.as_posix()))
 
 
 def _unauthorized_delete_error(
@@ -1427,12 +1548,18 @@ def _preserve_attempt_evidence(
     tracked_candidates: list[tuple[str, PurePosixPath]] = []
     untracked_candidates: dict[PurePosixPath, tuple[str, bool]] = {}
     out_of_scope: set[str] = set()
+    # If git cannot answer, count home/ as the project's own: keeping a worktree
+    # too long is cheaper than losing a file.
+    tracked_home = _run_git(
+        ["ls-tree", "--name-only", handle.base_commit, "--", _HARNESS_OWN_HOME], cwd=repo_root)
+    project_home = tracked_home.returncode != 0 or bool(tracked_home.stdout.strip())
     for code, path in records:
         if _is_contained(path, excluded) and path not in explicit_set:
             continue
         selected = _is_contained(path, scopes) or path in explicit_set
         if not selected:
-            out_of_scope.add(path.as_posix())
+            if not _is_harness_own(path, project_home=project_home):
+                out_of_scope.add(path.as_posix())
             continue
         if path.as_posix() in already_promoted:
             continue
@@ -1885,15 +2012,46 @@ def validate_worker_residue(
     root = worktree_write_scope_paths(handle.worktree_root, handle.repo_root)[0]
     scopes = tuple(_normalized_relative(p, label="write scope") for p in write_scope)
     excluded = tuple(_normalized_relative(p, label="excluded bridge path") for p in exclude_paths)
-    if _checked_git(["symbolic-ref", "--short", "HEAD"], cwd=root) != handle.branch:
-        raise WorktreeIsolationError("worker worktree is detached or changed branches")
+    branch = _run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=root)
     head = _resolve_commit(root, "HEAD")
+    ref = f"refs/heads/{handle.branch}"
+    if branch.returncode == 1:
+        old = _resolve_commit(root, ref)
+        if _run_git(["merge-base", "--is-ancestor", old, head], cwd=root).returncode:
+            raise WorktreeIsolationError("worker worktree is detached or changed branches")
+    elif branch.returncode or branch.stdout.strip() != handle.branch:
+        raise WorktreeIsolationError("worker worktree is detached or changed branches")
+
+    def reattach_if_detached() -> None:
+        if branch.returncode == 1:
+            # Only advance the exact branch tip checked above. Preserve the
+            # worker's index and uncommitted files by avoiding a checkout.
+            # Controller commands in root operate on a private copy of HEAD.
+            # Use Git's lockfile protocol in the bound metadata directory.
+            linked = _GIT_BINDINGS[root][0]
+            lock = linked / "HEAD.lock"
+            try:
+                with lock.open("x") as stream:
+                    try:
+                        if (linked / "HEAD").read_text().strip() != head:
+                            raise WorktreeIsolationError("worker HEAD changed during validation")
+                        stream.write(f"ref: {ref}\n")
+                        stream.flush()
+                        _checked_git(["update-ref", ref, head, old], cwd=root)
+                        lock.replace(linked / "HEAD")
+                    except BaseException:
+                        lock.unlink(missing_ok=True)
+                        raise
+            except OSError as exc:
+                raise WorktreeIsolationError(f"cannot reattach worker HEAD: {exc}") from exc
+
     changes = _audited_worker_changes(handle.repo_root, handle.base_commit, head)
-    uncommitted = _uncommitted_records(root)
-    residue = tuple(sorted({p.as_posix() for _, p in uncommitted
-                            if _is_contained(p, scopes) and not _is_contained(p, excluded)}))
-    scan_cbse_artifacts(root, tuple(p for _, p in changes) + tuple(p for _, p in uncommitted),
-                        scopes, excluded)
+    uncommitted = frozenset(_uncommitted_paths(root))
+    residue = tuple(sorted(p.as_posix() for p in uncommitted
+                           if _is_contained(p, scopes) and not _is_contained(p, excluded)
+                           and not _regenerable_link(root, p)))
+    scan_cbse_artifacts(root, tuple(p for _, p in changes) + tuple(uncommitted),
+                        scopes, excluded, uncommitted=uncommitted)
     authorized_deletes = freeze_delete_authorization(
         handle.repo_root, handle.base_commit, authorized_delete_paths, scopes, excluded)
     committed_out_of_scope = sorted({p.as_posix() for _, p in changes
@@ -1909,6 +2067,7 @@ def validate_worker_residue(
     path = trusted_path or os.environ.get("TRUSTED_HOST_PATH") or os.environ.get("PATH", os.defpath)
     if not changes and not residue:
         tree = _checked_git(["rev-parse", f"{head}^{{tree}}"], cwd=handle.repo_root)
+        reattach_if_detached()
         return ValidatedWorkerCandidate(head, tree, head, (), None, None, path, "no-code-changes")
     with tempfile.TemporaryDirectory(prefix="board-residue-index-") as directory:
         index = Path(directory) / "index"
@@ -1956,6 +2115,7 @@ def validate_worker_residue(
     commit = head if tree == head_tree else _checked_git(
         ["commit-tree", tree, "-p", head, "-m",
          f"board: worker residue for {handle.task_id} ({handle.attempt_id})"], cwd=handle.repo_root)
+    reattach_if_detached()
     return ValidatedWorkerCandidate(head, tree, commit, residue, hook, interpreter, path, validation)
 
 
@@ -2022,6 +2182,7 @@ def commit_worker_residue(
         (code, path.as_posix())
         for code, path in _uncommitted_records(worktree_root)
         if _is_contained(path, scopes) and not _is_contained(path, excluded)
+        and not _regenerable_link(worktree_root, path)
     )
     residue = tuple(sorted({path for _code, path in in_scope}))
     if not residue:
@@ -2089,7 +2250,7 @@ def integrate_worktree_commits(
     """Atomically integrate only committed, declared-scope worker changes.
 
     The worktree base is immutable. Prepare and validate outside the controller
-    lock, then recheck target identity under that lock. The entire scope on
+    lock, then recheck target identity under that lock. Worker-changed paths on
     ``target_branch`` must still match that base. Every
     committed worker change must be in scope, distinct from bridge-owned
     outputs, and either non-deleting or named in ``authorized_delete_paths``;
@@ -2227,6 +2388,7 @@ def integrate_worktree_commits(
         tuple(path for _status, path in changed) + tuple(worker_residue),
         scopes,
         excluded,
+        uncommitted=frozenset(worker_residue),
     )
     # Typechange gate, from committed state. A `T` record (for example
     # file->symlink) is not a `D`, so the deletion gate never saw it, and
@@ -2259,6 +2421,7 @@ def integrate_worktree_commits(
             for path in worker_residue
             if _is_contained(path, scopes)
             and not _is_contained(path, excluded)
+            and not _regenerable_link(worktree_root, path)
         )
     )
     if invalid_residue:
@@ -2274,8 +2437,6 @@ def integrate_worktree_commits(
             and not _is_contained(path, excluded)
         )
     )
-    scope_strings = [path.as_posix() for path in scopes]
-    literal_scopes = [f":(literal){path}" for path in scope_strings]
     literal_integrated = [f":(literal){path}" for path in integrated_paths]
     lock_path = git_common_dir(repo_root) / "board-integration.lock"
     # Worker history and residue are immutable inputs already audited above.
@@ -2291,7 +2452,7 @@ def integrate_worktree_commits(
                 "target branch no longer descends from the worktree base"
             )
         # With no pathspec Git would compare the entire tree, not an empty scope.
-        if scopes:
+        if literal_integrated:
             scope_drift = _run_git(
                 [
                     "diff",
@@ -2299,7 +2460,7 @@ def integrate_worktree_commits(
                     handle.base_commit,
                     target_before,
                     "--",
-                    *literal_scopes,
+                    *literal_integrated,
                 ],
                 cwd=repo_root,
             )
@@ -2505,9 +2666,13 @@ def linked_worktree_commit_write_dirs(
     but Git stores its linked index/HEAD, loose objects, branch lock, and
     reflogs in the main repository's common directory. This derives only the
     current attempt's metadata/branch directories plus the shared object store;
-    it never grants the integration ref directory.
+    it never grants the integration ref directory. Restore a packed attempt ref
+    to a loose ref before returning paths that the lane sandbox must grant.
     """
 
+    _validate_task_attempt(handle.task_id, handle.attempt_id)
+    if handle.branch != _branch_name(handle.task_id, handle.attempt_id):
+        raise WorktreeIsolationError("linked worktree branch does not match the attempt")
     repo_root = _canonical_existing(handle.repo_root, "repo root")
     worktree_root = worktree_write_scope_paths(handle.worktree_root, repo_root)[0]
     common = git_common_dir(repo_root)
@@ -2530,11 +2695,35 @@ def linked_worktree_commit_write_dirs(
         raise WorktreeIsolationError("linked worktree branch identity changed")
     branch_path = common / PurePosixPath(expected_ref)
     reflog_path = common / "logs" / PurePosixPath(expected_ref)
-    if not branch_path.is_file() or not reflog_path.is_file():
+    if any(Path(os.path.realpath(path)) != path for path in (branch_path, reflog_path)):
+        raise WorktreeIsolationError("linked worktree branch metadata is aliased")
+    if not reflog_path.is_file():
         raise WorktreeIsolationError("linked worktree branch metadata is incomplete")
     objects = common / "objects"
     if not objects.is_dir():
         raise WorktreeIsolationError("shared Git object directory is unavailable")
+    if not branch_path.is_file():
+        # pack-refs prunes the loose ref AND its empty task directory. Updating
+        # a ref to the same OID is a Git no-op, so materialize it explicitly.
+        # Hold Git's own ref lock while resolving the current tip and durably
+        # replacing the loose file; never rewind it to the provisioned base.
+        lock_path = branch_path.with_name(branch_path.name + ".lock")
+        lock_descriptor = -1
+        try:
+            branch_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock_descriptor = os.open(
+                lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+            current_tip = _resolve_commit(repo_root, expected_ref)
+            _atomic_replace_text(branch_path, current_tip + "\n")
+        except OSError as exc:
+            raise WorktreeIsolationError(
+                f"cannot materialize linked worktree branch ref: {exc}"
+            ) from exc
+        finally:
+            if lock_descriptor >= 0:
+                os.close(lock_descriptor)
+                lock_path.unlink()
     return (
         linked_git_dir,
         objects,
@@ -2566,8 +2755,8 @@ def to_board_task(
     Attaches read-only claims on every shared git resource class: a
     worktree task may legitimately need to observe shared git state (log,
     diff, fetch info), but mode="read" is the only mode ever declared here
-    — writes are denied at the OS level by ``compile_worktree_profile``
-    regardless of what any caller declares, so this is defense-in-depth,
+    — writes outside the attempt's commit directories are denied at the OS
+    level by ``compile_worktree_profile``, so this is defense-in-depth,
     not the primary enforcement.
     """
 
@@ -2603,10 +2792,23 @@ def compile_worktree_profile(
     *,
     executable_paths: Sequence[Path] = (Path("/bin/sh"), Path("/bin/bash")),
     broker_port: int | None = None,
+    commit_handle: WorktreeHandle | None = None,
 ) -> CompiledProfile:
-    """Compile a deny-default Seatbelt profile scoped to exactly one worktree."""
+    """Compile a worktree profile, optionally granting its authenticated commit dirs.
+
+    Ordinary profiles retain the sole worktree write scope. Commit profiles
+    require a matching handle and add only ``linked_worktree_commit_write_dirs``.
+    """
 
     scope = worktree_write_scope_paths(worktree_root, repo_root)
+    if commit_handle is not None:
+        if (
+            _canonical_existing(commit_handle.worktree_root, "commit worktree root") != scope[0]
+            or _canonical_existing(commit_handle.repo_root, "commit repo root")
+            != _canonical_existing(repo_root, "repo root")
+        ):
+            raise WorktreeIsolationError("commit handle does not match the profile worktree")
+        scope += linked_worktree_commit_write_dirs(commit_handle)
     return compile_profile(
         ProfileSpec(
             write_paths=scope,

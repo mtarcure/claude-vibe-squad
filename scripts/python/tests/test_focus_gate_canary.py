@@ -176,17 +176,7 @@ class FocusGateCanaryTests(unittest.TestCase):
         result = self._run_entrypoint(ledger, payload)
         self.assertEqual(result.returncode, 0, result.stderr)
         rendered = json.loads(result.stdout) if result.stdout else None
-        if (event == "UserPromptSubmit" and not OUTPUT_STANDARD.is_file()
-                and ledger in (self.valid_ledger, self.idle_ledger, self.waiting_ledger)):
-            # Public clones keep the focus anchor and explicitly warn that the
-            # optional private reminder is unavailable. Continue testing the anchor.
-            self.assertIsNotNone(rendered)
-            warning = rendered["systemMessage"]
-            self.assertIn("TURN-BOUNDARY FOCUS ANCHOR", warning)
-            self.assertIn("could not read the operator output reminder", warning)
-            self.assertEqual(result.stderr, warning + "\n")
-        else:
-            self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stderr, "")
         return result, rendered
 
     def _assert_allowed(self, rendered: dict[str, object] | None) -> None:
@@ -314,11 +304,14 @@ class FocusGateCanaryTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(OUTPUT_STANDARD.exists(), "private input is not published")
-    def test_valid_prompt_includes_operator_output_reminder(self) -> None:
+    def test_fixed_reminders_carry_the_operator_output_reminder(self) -> None:
         _, rendered = self._invoke(self.valid_ledger, "UserPromptSubmit")
         self._assert_allowed(rendered)
         rendered = self._required_output(rendered)
-        context = rendered["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn(
+            "OPERATOR OUTPUT (", rendered["hookSpecificOutput"]["additionalContext"]
+        )
+        context = focus_gate.fixed_reminders()
         excerpt = re.search(
             r"(?ms)^<!-- focus-gate-reminder:start -->\n(.+?)\n"
             r"<!-- focus-gate-reminder:end -->$",
@@ -327,13 +320,16 @@ class FocusGateCanaryTests(unittest.TestCase):
         self.assertIsNotNone(excerpt, "canonical reminder excerpt is missing")
         assert excerpt is not None
         sentences = excerpt.group(1).splitlines()
-        self.assertEqual(len(sentences), 4)
+        self.assertEqual(len(sentences), 5)
         for category in ("Plans", "findings", "comparisons", "status", "decisions"):
             self.assertIn(category, sentences[0])
         self.assertIn("unless the operator must act", sentences[1])
         self.assertIn("never substance", sentences[2])
         self.assertIn("Go-deep", sentences[3])
         self.assertIn("suspend this standard", sentences[3])
+        # 2026-10-28: four bundled approval questions, two re-asking authorised work.
+        self.assertIn("Approval asks: one question", sentences[4])
+        self.assertIn("never re-ask", sentences[4])
         self.assertEqual(
             context.splitlines()[-1],
             f"OPERATOR OUTPUT ({OUTPUT_STANDARD.relative_to(ROOT).as_posix()}): "
@@ -341,11 +337,7 @@ class FocusGateCanaryTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(OUTPUT_STANDARD.exists(), "private input is not published")
-    def test_idle_and_waiting_prompts_include_the_same_reminder(self) -> None:
-        _, active = self._invoke(self.valid_ledger, "UserPromptSubmit")
-        active = self._required_output(active)
-        reminder = active["hookSpecificOutput"]["additionalContext"].splitlines()[-1]
-        self.assertTrue(reminder.startswith("OPERATOR OUTPUT ("))
+    def test_idle_and_waiting_prompts_leave_out_the_fixed_reminders(self) -> None:
         for ledger, focus in (
             (self.idle_ledger, "focus: declared idle"),
             (self.waiting_ledger, "focus: declared waiting on waiting-canary"),
@@ -356,9 +348,9 @@ class FocusGateCanaryTests(unittest.TestCase):
                 rendered = self._required_output(rendered)
                 context = rendered["hookSpecificOutput"]["additionalContext"]
                 self.assertIn(focus, context)
-                self.assertEqual(context.splitlines()[-1], reminder)
+                self.assertNotIn("OPERATOR OUTPUT (", context)
 
-    def test_canonical_edits_change_the_next_prompt_reminder(self) -> None:
+    def test_canonical_edits_change_the_next_session_reminder(self) -> None:
         standard = self.root / "output-standard.md"
         with mock.patch.object(focus_gate, "_OUTPUT_STANDARD_PATH", standard):
             for revision in ("first canonical revision", "second canonical revision"):
@@ -368,19 +360,14 @@ class FocusGateCanaryTests(unittest.TestCase):
                         f"{revision}\n<!-- focus-gate-reminder:end -->\n",
                         encoding="utf-8",
                     )
-                    decision = focus_gate.decide(
-                        focus_gate.USER_PROMPT_SUBMIT, ledger_path=self.valid_ledger
-                    )
-                    self.assertTrue(decision.allow)
-                    self.assertFalse(decision.fail_open)
-                    self.assertTrue(decision.message.endswith(": " + revision))
+                    self.assertTrue(focus_gate.fixed_reminders().endswith(": " + revision))
 
     def test_reminder_read_or_format_failure_is_loud_but_open(self) -> None:
         standard = self.root / "broken-output-standard.md"
         start = "<!-- focus-gate-reminder:start -->"
         end = "<!-- focus-gate-reminder:end -->"
         cases = (
-            ("missing", None),
+            ("invalid UTF-8", b"\xff"),
             ("no markers", "unmarked text"),
             ("missing end", start + "\nreminder"),
             ("empty", start + "\n \n" + end),
@@ -390,28 +377,24 @@ class FocusGateCanaryTests(unittest.TestCase):
         with mock.patch.object(focus_gate, "_OUTPUT_STANDARD_PATH", standard):
             for label, contents in cases:
                 with self.subTest(case=label):
-                    if contents is not None:
+                    if isinstance(contents, bytes):
+                        standard.write_bytes(contents)
+                    else:
                         standard.write_text(contents, encoding="utf-8")
+                    lines = focus_gate.fixed_reminders().splitlines()
+                    self.assertEqual(
+                        lines[:2], [focus_gate.ANCHOR_CLASSIFY, focus_gate.ANCHOR_MECHANISM]
+                    )
+                    self.assertIn("FOCUS GATE WARNING", lines[2])
+                    self.assertIn(OUTPUT_STANDARD.relative_to(ROOT).as_posix(), lines[2])
                     for ledger in (self.valid_ledger, self.idle_ledger, self.waiting_ledger):
+                        # The per-prompt anchor no longer reads the standard at all.
                         decision = focus_gate.decide(
                             focus_gate.USER_PROMPT_SUBMIT, ledger_path=ledger
                         )
                         self.assertTrue(decision.allow)
-                        self.assertTrue(decision.fail_open)
-                        rendered = focus_gate.render_hook_output(
-                            focus_gate.USER_PROMPT_SUBMIT, decision
-                        )
-                        self._assert_allowed(rendered)
-                        rendered = self._required_output(rendered)
-                        self.assertIn("FOCUS GATE WARNING", rendered["systemMessage"])
-                        self.assertIn(
-                            "TURN-BOUNDARY FOCUS ANCHOR",
-                            rendered["hookSpecificOutput"]["additionalContext"],
-                        )
-                        self.assertIn(
-                            OUTPUT_STANDARD.relative_to(ROOT).as_posix(),
-                            rendered["systemMessage"],
-                        )
+                        self.assertFalse(decision.fail_open)
+                        self.assertIn("TURN-BOUNDARY FOCUS ANCHOR", decision.message)
 
     @unittest.skipUnless(OUTPUT_STANDARD.exists(), "private input is not published")
     def test_broken_standard_marker_preserves_complete_focus_anchor(self) -> None:
@@ -425,11 +408,6 @@ class FocusGateCanaryTests(unittest.TestCase):
             "WHY: the deny path needs a permanent regression canary",
             "NEXT ACTION: run every canary verdict",
             "NEXT ACTION SOURCE: workboard (active charters: 0, need exactly 1)",
-            "Before any dispatch or mutation, classify the incoming message "
-            "as FOLD / QUEUE / DROP relative to this active thread.",
-            "Before any packet or plan edit that adds a mechanism (a cap, key, "
-            "approval, claim step, schedule, or safety layer), quote the operator "
-            "sentence that asked for it in your message; if none exists, do not add it.",
         )
         for marker in ("start", "end"):
             with self.subTest(marker=marker):
@@ -443,8 +421,9 @@ class FocusGateCanaryTests(unittest.TestCase):
                     decision = focus_gate.decide(
                         focus_gate.USER_PROMPT_SUBMIT, ledger_path=self.valid_ledger
                     )
+                    reminders = focus_gate.fixed_reminders().splitlines()
                 self.assertTrue(decision.allow)
-                self.assertTrue(decision.fail_open)
+                self.assertFalse(decision.fail_open)
                 rendered = self._required_output(
                     focus_gate.render_hook_output(focus_gate.USER_PROMPT_SUBMIT, decision)
                 )
@@ -455,11 +434,15 @@ class FocusGateCanaryTests(unittest.TestCase):
                 for line in expected_anchor:
                     self.assertIn(line, context.splitlines())
                 self.assertNotIn("OPERATOR OUTPUT (", context)
-                warning = rendered["systemMessage"]
+                self.assertNotIn("systemMessage", rendered)
+                # The broken marker costs only the third reminder line, and says so.
+                self.assertEqual(
+                    reminders[:2], [focus_gate.ANCHOR_CLASSIFY, focus_gate.ANCHOR_MECHANISM]
+                )
+                warning = reminders[2]
                 self.assertIn("FOCUS GATE WARNING", warning)
                 self.assertIn("could not read the operator output reminder", warning)
                 self.assertIn(OUTPUT_STANDARD.relative_to(ROOT).as_posix(), warning)
-                self.assertNotIn("could not render the active focus", warning)
 
     def test_anchor_render_failure_retains_existing_fail_open_warning(self) -> None:
         for ledger, renderer in (
@@ -486,19 +469,19 @@ class FocusGateCanaryTests(unittest.TestCase):
                 self._assert_allowed(rendered)
                 self.assertEqual(rendered["systemMessage"], expected_warning)
 
-    def test_reminder_reader_is_unreachable_from_denying_events(self) -> None:
+    def test_reminder_reader_is_unreachable_from_every_gate_event(self) -> None:
         with mock.patch.object(
             focus_gate, "_operator_output_reminder", side_effect=RuntimeError("canary")
         ) as reader:
-            # Positive control: the same injection is reached on a valid prompt.
+            # Positive control: only the session-start reminders reach the reader.
+            self.assertIn("canary", focus_gate.fixed_reminders())
+            reader.assert_called_once_with()
+            reader.reset_mock()
             prompt = focus_gate.decide(
                 focus_gate.USER_PROMPT_SUBMIT, ledger_path=self.valid_ledger
             )
-            reader.assert_called_once_with()
             self.assertTrue(prompt.allow)
-            self.assertTrue(prompt.fail_open)
-            self.assertIn("canary", prompt.message)
-            reader.reset_mock()
+            self.assertFalse(prompt.fail_open)
             for ledger in (self.valid_ledger, self.wedged_ledger):
                 for event in (focus_gate.PRE_TOOL_USE, focus_gate.STOP):
                     with self.subTest(ledger=ledger, event=event):

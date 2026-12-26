@@ -4,7 +4,7 @@
 # _state/mcp-graduation-candidates.md.
 #
 # Exit 0 after a completed scan with no candidate, 1 when a threshold candidate
-# is found, and 2 when the ledger cannot be measured. Run by harness-optimizer's
+# is found, and 2 when the ledger cannot be measured. Run by the coordinator's
 # weekly review (extending the existing weekly-briefs routine).
 
 set -euo pipefail
@@ -96,7 +96,7 @@ fi
         echo
         echo "## Operator action"
         echo
-        echo "For each candidate above, decide: APPROVE (dispatch Coding/ai-engineer + plugin-dev + skill-creator to scaffold custom MCP) OR REJECT (log rationale; the routine stays as skill chain)."
+        echo "For each candidate above, decide: APPROVE (assign build work with plugin-dev and skill-creator to scaffold custom MCP) OR REJECT (log rationale; the routine stays as skill chain)."
     fi
 } > "${CANDIDATES}"
 

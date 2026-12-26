@@ -6,23 +6,22 @@ Chrono is the only controller and the only operator-facing voice.
 Operator -> Chrono -> gpt-codex | claude | gemini | grok -> specialists
 ```
 
-Markdown is the interface. Chrono writes task packets; model leads execute them; specialists are markdown role files. This document is the **narrative source of truth** for how routing works. The **machine source of truth** is `shared/specialist-runtime-map.tsv` (per-specialist rows) plus the profile/policy registries; where a specific value is in question, the TSV and registries win.
+The packet field `specialist` names one of four kinds of work. Chrono writes a fresh brief for the job, selects the lane and speed, and records the reason for any override. The runtime map and profile registries determine which model and effort the lane receives.
 
-The runtime map's structured route columns own lane, profile, and reviewer selection. Its `notes` column
-describes role purpose, rationale, and tool constraints; do not maintain another routing table in that prose.
+## 1. Choose the work
 
-## 1. Routing principle — flat, quality-fit
+| Work type | Use it for |
+|---|---|
+| `light` | Research, planning, writing and independent review |
+| `build` | Code and anything that compiles or runs tests |
+| `media` | Pictures, video, sound and posts that need them |
+| `security` | Audits, hostile inputs and work that needs the security instructions |
 
-Routing is chosen **per specialist on capability**, never by folder location.
+Every type has a brief under `shared/specialists/` and a native adapter on each of the four lanes. All packets use `source_namespace: shared` and the canonical `departments/coding` mailbox. Folder location never selects a model. Omit the mode. If a packet uses a retired name, choose the kind of work again before retrying.
 
-- `source_namespace` — where the specialist markdown lives (`coding | security | content | sysmgmt | research | shared`). A **role/specialist-location label. It is not the mailbox (see `compatibility_namespace` below) and never chooses the model.**
-- `compatibility_namespace` — a legacy compatibility label carried on the packet; it does **not** select the mailbox. Every packet is transported through the canonical mailbox root `departments/coding`, irrespective of this value (`shared/protocol.md` § board-native transport, enforced by `dispatch_context_builder.py` `CANONICAL_MAILBOX_ROOT`).
-- `to_model` — which model/CLI vehicle executes the task, taken from the specialist's row in the runtime map. Each dispatch spawns a fresh CLI of that model; there are no persistent lane windows.
-- Folder location, namespace, and mailbox never determine model choice. Two specialists in the same namespace can run on different lanes; the same capability class can span namespaces.
+## 2. Lane selection
 
-## 2. Per-specialist chain
-
-Every specialist row carries a full chain, resolved from the profile registry:
+Each work type has a full chain, resolved from the profile registry:
 
 - `primary_lane` + `primary_profile` — the best-fit lane for the work.
 - `backup_lane` + `backup_profile` — a genuine second-best, **cross-family** on capability (different provider from primary).
@@ -31,7 +30,7 @@ Every specialist row carries a full chain, resolved from the profile registry:
 - `throughput_lane` + `throughput_profile` + `throughput_policy` — the bulk/downshift route, gated (see §5).
 - `failover_policy`, `escalation_policy` — versioned policy IDs (see §5–§6), not per-row prose.
 
-`*_profile` values resolve through the **profile registry** to an exact model + effort + flags — e.g. `codex.astra.high`, `codex.astra.max`, `codex.sol.high`, `codex.sol.ultra`, `claude.opus5.xhigh`, `claude.fable.max`, `gemini.flash.high`, `codex.terra.default`. Claude also keeps `claude.opus.default` / `claude.sonnet.default` as **native in-lane fallback only** (`--fallback-model`), not standing lanes.
+`*_profile` values resolve through the **profile registry** to an exact model + effort + flags — e.g. `codex.astra.max`, `codex.sol.high`, `codex.sol.ultra`, `claude.opus56.xhigh`, `claude.fable.max`, `gemini.neon.high`, `codex.terra.default`. Claude also keeps `claude.sonnet.default` as **native in-lane fallback only** (`--fallback-model`), not standing lanes.
 
 ## 3. Lanes, models, and capability fit
 
@@ -68,42 +67,60 @@ PY
 | gemini | content/text · design · media/multimodal · large-context analysis · Google Search grounding; see `model-lanes/lane-capabilities.tsv` for grounding and authentication declarations |
 | grok | advisory work and mapped research escalation; board launch constraints are described below. `read_file` ceiling ~25k tokens — use shell or paged ingest for large documents |
 
-**Grok board launch constraints.** `scripts/python/dispatch_context_builder.py` builds Grok arguments with
-`--disable-web-search` and requires `xai-api-key` authority; `model-lanes/lane-capabilities.tsv` declares
-`xai-api-key-only`. That flag removes only general web search/fetch; native X search via
-`x_keyword_search` and `x_thread_fetch` remain available under the launcher contract;
-a current authorized probe must confirm their availability. The launch must not be described as
-subscription-backed. Any separate search tool requires its own role-scoped availability and authorization check.
+**Grok board launch constraints.** `scripts/python/dispatch_context_builder.py` always passes Grok
+`--no-memory`, adds `--disable-web-search` for blind and security roles
+(`_grok_web_search_allowed`), and requires `subscription` authority with `xai-subscription` network scope;
+`model-lanes/lane-capabilities.tsv` declares `subscription-drop-provider-keys`. The supervisor removes
+`XAI_API_KEY` from the worker and probe environments and never loads it from the secret store.
+Before launch, key-free `grok models` checks only for key mode: an API-key or deployment-key banner,
+a missing CLI, a nonzero exit or a timeout denies admission. Other output admits the lane, including
+`You are not authenticated.`; a working SuperGrok session can print that banner. It is not a sign-in signal.
+A missing, expired or rejected session fails at the worker's first request, still with no key present.
+The CLI's authentication errors become one receipt reason: "Grok sign-in needed: run `grok login` on the host".
+There is no key fallback. No board worker initiates login; the owner supplies the SuperGrok sign-in.
+Doctor warns on key-mode banners and otherwise reports sign-in as UNKNOWN. An authorized key-free
+one-word request proves session validity; doctor makes no inference request. Grok workers are also
+notified that chrono-media-studio's xAI image/video routes lack `XAI_API_KEY` and are unavailable.
+Where the web-search flag is present it removes only general web search/fetch; native X search via
+`x_keyword_search` and `x_thread_fetch` remains permitted by the launcher contract. Blind and security roles
+always keep the flag; the packet's memory setting does not matter. A current authorized inference probe must
+confirm its availability. Any separate search tool requires its own role-scoped availability and authorization check.
 
 **Live-launcher model binding.** For every lane, the board attests the resolved
 `shared/registries/profiles.tsv` row and passes that row's `model_id` as the native CLI's exact `--model`
 argument. There is no lane-specific alternate model pin: selected profile, attested model, and launched model
 remain aligned for Codex, Claude, Gemini, and Grok.
 
-**Research default.** Decision-grade research fans the same question out in parallel to `research` across its three ranked routes (Gemini Argon primary, Codex backup, Grok escalate as an independent third family, launched with general web retrieval disabled and native X search available) → `synthesizer` merges and flags disagreements → `content-verifier` checks key claims against sources. Quick lookups use one worker. `arxiv_search` is available in any lane. This cross-lane fan-out replaces in-run Perplexity/xAI second opinions. Advisor membership and model families follow the runtime-map rows; blank-advisor behavior is defined in `shared/specialists/exodia.md`.
+**Codex budget selection.** Prefer the budget profiles for eligible routine work, with the task's
+scope and verification method deciding the choice:
 
-Bulk work uses the **gated throughput slot** only where the specialist's `throughput_*` fields permit it,
-under the §5 downshift conjunction gate. Read `backup_*` separately for the operational backup;
-a budget slot does not create a backup binding. Metered child calls require an external numeric budget ceiling.
+- `codex.terra.default`: prefer Terra for small mechanical tasks with a clear, cheap oracle, and for
+  routine implementation or transformations.
+- `codex.sol.high`: prefer Sol for debugging, ambiguous requirements, and implementation that needs
+  sustained reasoning or carries a wider blast radius.
 
-**Gemini owns grounded bounty research.** `bounty-researcher` performs cited prior-audit, historical-exploit, incident, and taxonomy recon. Its outputs feed attack lanes but remain leads until heavy-hitter validation.
+These are routing defaults, not measured price or quality rankings. Use the exact model ID in the
+profile registry; do not infer one model name from another's version. Select an optional
+routine profile with `ROUTE_PROFILE` and an explanatory `MODEL_OVERRIDE_REASON` (§7). Registration
+does not change any specialist's mapped route or grant a throughput slot; the safety floor and
+explicit bulk-work conjunction in §5 still govern downshifts. Escalate when the chosen model fails
+the task's acceptance checks.
 
-**Deep six-round research is a typed large-context handoff, not generic search grounding.** `research` and `bounty-researcher` keep grounded live search local, while substantive six-round investigations route to `large-context-analyst` on the lane selected from its runtime-map row. When that role runs on Claude, it may invoke `/ultra-research` only after a current slash-command discovery probe passes; a present-but-undiscoverable legacy plugin is `needs_tool`, never live availability.
+**A folder outside the project.** Codex's sandbox refuses it. Send a job whose brief names one (pictures,
+films, test builds) to another lane.
 
-**Claude and Codex are the heavy hitters and finding authorities.** Claude is judgment/security-reasoning primary; Codex is implementation, tracing, PoC, and test primary. They back up and review one another under anti-affinity. Agreement from any models is corroboration, not formal review.
+**Vault work.** Workers start with memory off. For a `light` job that explicitly needs permitted notes, set `MEMORY_APERTURE=default` on `scripts/send-task.sh`. Blind work retains its read restrictions.
 
-The machine-enforced lane defaults, narrow primary exceptions, adapter templates, heightened-role set, and routing vocabulary live in `shared/lane-policy.tsv`. Markdown defines the policy; validators read that data and enforce it.
+**Independent research.** For a comparison, give separate workers the same question and ask each to cite evidence. The brief says who will compare the answers. Keep the review independent of the author.
 
-## 4. Tool-gated media axis
+## 4. Media tools
 
-`tool_gated` is an **orthogonal axis, not a fifth capability class.** Media-production specialists (image/video/audio/voice/interactive-audio and similar) are gated by which lane's CLI is configured with the chrono-media-studio plugin (higgsfield/elevenlabs), so the model is secondary and routing pins to that plugin-host lane. The gate is the lane CLI's own MCP configuration, not a tmux pane: a board-spawned specialist gets a role-scoped MCP surface that `scripts/python/lane_capability_enforcement.py` narrows from the lane's configured servers down to the set its adapter declares, so a plugin the host lane does not carry is simply absent from the spawn. Where the required credential/provider is present on multiple lanes, prefer capability routing and validate tool compatibility; pin only when a required credential/provider is single-lane.
-
-When a backup lane cannot invoke the required tools, it runs **specification-only (TBASF)**: it produces a blueprint (storyboard / SSML / EDL / event-map / code-spec), flags a clean `capability_gap` / `needs_tool`, and yields to Chrono to re-run the render on the real host. A TBASF blueprint terminates as `capability_gap`/`needs_tool`, **never `success`**.
+Check the required tools on the selected lane. A configured plugin alone does not prove it works. A missing tool belongs under `needs_tool` with the call and its error. If the brief permits a plan, hand off the storyboard or production notes and say which media remain unrendered. Paid work and public release still require separate approval.
 
 ## 5. Safety model
 
 - **`safety_level`** (`low | medium | high`) is a **quality floor, not a change-level review detector.** `high` forces the strongest profile for the high-safety work; a budget slot never authorizes downshifting that work; packet review is derived separately from `review_triggers`. Complexity escalation is separate and signal-based.
-- **`heightened_risk`** (boolean) marks defense-in-depth roles. The complete machine-readable role set lives in `shared/lane-policy.tsv`; it includes the security, exploit, incident, privacy, provenance, reconnaissance, supply-chain, and experimental-attacker roles that require the high-safety floor.
+- **`heightened_risk`** marks security work in `shared/lane-policy.tsv`. It requires the high safety floor and has no throughput slot.
 - **GLOBAL safety-refusal invariant.** A genuine safety refusal on **any** lane surfaces to the operator; the same request is **never cross-family re-dispatched in either direction** (Fable-refuses → do not shop to Sol; Sol-refuses → do not shop to Fable/Gemini). An operational block (overload/down/timeout) may inform a later, manually authored operator/Chrono board packet to the backup lane; no automatic redispatch exists. Refusals are classified by (1) structured provider/wrapper policy event, (2) typed terminal status, then (3) content heuristic **only to downgrade certainty** to `possible_refusal` + surface. A schema-valid 200-style response is terminal; short output is never treated as an operational failure.
 - **`operator_gate`** — closed policy enum whose machine vocabulary lives in `shared/lane-policy.tsv`; Hard Rule 6 in `CLAUDE.md` states the corresponding policy set, and `scripts/python/tests/test_held_action_gate.py` requires both to equal the admission-time controller set. `production_mutation` (mutating a live production system that is not itself a public release) is **operator-ratified (2026-07-13)**. `requires_approval` in a brief is **harness tool names only** (`Write`, `Bash`, `WebFetch`, …) — domain gates live in `operator_gate`, never in `requires_approval`. Ordinary worker admission keeps all controller-held category tokens out of `action_scope`; this is not a per-tool-call approval mechanism. See `shared/protocol.md` § Held-category authority and logical scopes.
 - **Downshift conjunction gate.** `throughput.downshift_gated.v1` permits a mapped cheap tier ONLY for sub-work whose task `safety_level == low` AND which contains no security/privacy/financial content AND carries the explicit per-task Chrono bulk flag `route_tier: throughput` (set via `ROUTE_TIER`). Slot availability is not per-task eligibility and never creates a per-specialist default. Preserve every row's safety level, safety tags, and heightened-risk metadata: sensitive or higher-safety work remains on its normal quality route. Chrono must isolate and classify eligible sub-work before downshifting; neither a filled slot nor the bulk flag lowers the parent work's safety floor. `throughput.never.v1` pairs with `none` lane/profile slots and forbids downshifting. Heightened-risk specialists retain no budget slot. Rows tagged `privacy`, `financial` or `dual_use` carry no budget slot unless `shared/lane-policy.tsv` names a `throughput_exception` for that tag and specialist; an excepted slot must stay on the row's primary lane. On `live_target` rows, budget sub-work is read-only.
@@ -128,15 +145,15 @@ failover_policy = failover.conservative.v1   (all rows)
 - HARD signals (`dispatch_ack` failure, confirmed process exit, or a typed provider error) are evidence to surface, not a dispatch trigger. Ambiguous / slow / silent / missed-heartbeat / deadline observations also surface and never select or launch a backup.
 - The ordinary board descriptor, receipt, and registry fences retain process and publication evidence; no parallel attempt ledger exists.
 - After the native Claude fallback chain is observed terminal, the operator may direct Chrono to author a new ordinary board packet using the mapped backup. That packet passes the same dispatch, scope, gate, and review checks as any other task.
-- **Opus** has distinct fallback and primary profiles. `claude.opus.default` (default effort, `native-fallback` flag) is the in-family overload/safety fallback and never a standing lane. Resolve standing primary membership from the runtime map's `primary_profile` column; the registry also contains `claude.opus5.high` / `.max` / `.xhigh`. Carve-out/heightened work exhausted on the in-family chain **surfaces** rather than laundering cross-family.
+- **Opus** profiles are `claude.opus56.medium` / `.high` / `.xhigh` / `.max`. Resolve standing primary membership from the runtime map's `primary_profile` column. Carve-out/heightened work exhausted on the in-family chain **surfaces** rather than laundering cross-family.
 
 ## 7. Dispatch contract
 
 Every non-trivial task packet names:
 
 - `to_model`: `gpt-codex | claude | gemini | grok`
-- `specialist`: canonical specialist name
-- `source_namespace`: `coding | security | content | sysmgmt | research | shared`
+- `specialist`: `light | build | media | security`
+- `source_namespace`: `shared`
 - `compatibility_namespace`: legacy label; the packet is always stored in the canonical `departments/coding` mailbox (see § 1)
 - `write_scope`: exact writable paths, or `[]`
 - `review_model`: read-only reviewer lane, or `none`
@@ -146,6 +163,16 @@ Every non-trivial task packet names:
 - `parallel_safe`: `true | false`
 - `direct_lane_work_allowed`: default `false`
 - `operator_approved`: `true | false` (must be `true` for any `operator_gate` work)
+
+`ROUTE_PROFILE=<profile_id>` on `scripts/send-task.sh` writes optional `route_profile`
+frontmatter for one dispatch. It overrides the selected tier's profile without changing the
+runtime map; omission preserves existing selection. The profile must exist in
+`shared/registries/profiles.tsv` and belong to the packet's `to_model` lane. Registry
+rows with `usage: native-fallback-only` are refused as standing dispatch profiles
+by the shared profile resolver used by the wrapper, dispatcher, and supervisor. A profile
+that differs from the map's resolved profile requires an explanatory, non-`none`
+`model_override_reason` (`MODEL_OVERRIDE_REASON` in the wrapper). Tier, adapter,
+anti-affinity, and reviewer guards still apply.
 
 ### Dispatch is blocked when
 
@@ -162,8 +189,8 @@ Explicit operator approval is required by policy for every `operator_gate` actio
 
 ## 8. Pointers
 
-- Per-specialist rows: `shared/specialist-runtime-map.tsv` (machine source of truth).
-- Mode workflows: `shared/modes/*.md`.
+- Work types: `shared/specialist-runtime-map.tsv` (machine source of truth).
+- Packet fields and review policy live in `shared/protocol.md`.
 
 ## 9. Dispatch shape
 
@@ -174,14 +201,6 @@ contract. Cross-lane comparison is controller-authored as multiple ordinary sing
 must prove they answered the same frozen question, the controller may stamp the same general
 `swarm_spec_sha256` provenance pin on each; the pin creates no parent record, child transport, or synthetic diff.
 
-## 10. Selection discipline (which specialist, not just which lane)
+## 10. Review and risk
 
-After choosing the specialist, choose its execution lane by the ranked-availability rule owned by
-`chrono/CLAUDE.md` § Dispatch.
-
-The dispatcher enforces the map; the recurring failure is *selecting* the wrong specialist. These rules are canonical (the full task-shape table lives in `shared/specialists/triage.md`):
-
-1. **Pick the most specific specialist for the task shape** — never a generalist by default. A generalist absorbing specific work starves the specific role and loads a weaker-fit prompt.
-2. **Never route review / audit / verify work to an implementer.** Review belongs to `code-reviewer`, `skeptic`, `impact-validator`, `vibecoding-check`, or `content-verifier` (or the packet's `review_model`). An implementer reviewing lacks the reviewer's adversarial + `anti_affinity: author_family` discipline.
-3. **`systems-engineer` is not the Codex-lane default.** Per its own brief it fires for genuine low-level / cross-arch / SIMD / runtime work only (~5% of coding work). Default general implementation to `backend-engineer`, infra/tool-wiring to `devops-engineer`, persistence to `database-engineer`, hot-paths to `performance-optimizer`, docs to `technical-writer`, review to `code-reviewer`/`skeptic`.
-4. **Deliberately use the mapped lanes.** Select grounded research, large-context analysis, content/text, tool-gated media, summarization, and advisory specialists by task shape, then resolve their execution and review lanes from the runtime map. Apply primary eligibility from `shared/lane-policy.tsv` and the downshift gate to bulk work. Concentrating on a subset of lanes wastes the roster and the cross-family independence that review depends on.
+A build packet declares `risk: []` for work that touches neither money nor a live system. Otherwise list `money`, `live_system`, or both. The dispatcher also checks the write scope. Security, money and live-system work require a second opinion at every speed. Assign it to a different model family and declare the relevant review triggers. A worker cannot approve its own work.

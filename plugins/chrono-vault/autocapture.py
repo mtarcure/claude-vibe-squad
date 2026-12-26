@@ -120,17 +120,8 @@ ERROR_DOMINANCE = 0.6
 
 # --- Stage 2: model distillation ----------------------------------------
 
-# The distiller is a pure text transform, NOT specialist work, and it gets its
-# own profile so a specialist-facing model change cannot silently move it. It
-# moved once: `gemini.flash.default` went 3.7 -> 3.8 on 2026-09-02 and this job
-# came along with it. Measured over the same input that afternoon --
-# `gemini-3.8-flash-medium` 5/10, `gemini-3.7-flash-medium` 5/5,
-# `gemini-3.8-flash-low` 10/10. The medium failures were exit 0 with EMPTY
-# stdout and a stderr saying a tool permission was auto-denied because headless
-# mode cannot prompt: the stronger reasoning tier reaches for a tool during a
-# job that has none, and the run dies with a success code. The low tier answers
-# the question instead of shopping for tools, which is all this job wants.
-DISTILL_PROFILE = "gemini.flash.distill"
+# The opt-in note-taker uses the same registered profile as the summarizer.
+DISTILL_PROFILE = "gemini.helium.medium"
 DISTILL_AGENT = "chrono-autocapture-distill"
 DISTILL_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"
 DISTILL_AGENT_DEFINITION = f"""---
@@ -204,11 +195,13 @@ EPISODIC_READER_REPLAY_SHARDS = 64
 
 # --- The write path's own health ----------------------------------------
 #
-# A distillation failure writes no semantic note. Its only signal used to be
-# `main()` exiting 1 into a watcher that discarded stdout and stderr, so the
-# REASON never reached any log and nothing counted the event. Its own file,
-# not a row in the episodic spool: the spool is the raw-material tier and
-# one shape per file is what keeps a future reader from having to branch.
+# A distillation failure degrades the semantic note to the mechanical one; the
+# lane is still broken, so the failure is still counted here. Its only signal
+# used to be `main()` exiting 1 into a watcher that discarded stdout and
+# stderr, so the REASON never reached any log and nothing counted the event.
+# Its own file, not a row in the episodic spool: the spool is the raw-material
+# tier and one shape per file is what keeps a future reader from having to
+# branch.
 AUTOCAPTURE_FAILURE_LOG = Path("_state") / "autocapture-failures.jsonl"
 AUTOCAPTURE_FAILURE_SCHEMA = 1
 
@@ -229,9 +222,13 @@ class AutocaptureRefused(CaptureError):
 class DistillationFailed(CaptureError):
     """The distillation lane did not return a usable memory.
 
-    Never silent: the caller reports it, exits non-zero, and leaves the raw
-    capture in the episodic spool. Losing a memory because a model call
-    failed would reintroduce exactly the defect this change exists to fix.
+    Never silent, and never a lost note: both callers record the reason and
+    write the mechanical note the distill-off path writes, and a capture that
+    fell back still makes `main()` exit non-zero. It used to write no note at
+    all, so one provider outage stopped memory from growing -- measured
+    2026-10-31, an agy quota cap (`distiller exited 3: ... Individual quota
+    reached`) left 338 captures in seven days without a note, while the
+    distill-off and `restricted` paths kept writing the mechanical one.
     """
 
 
@@ -373,15 +370,6 @@ def _source_namespace(path: Path) -> str | None:
         if parts[index] == "departments" and parts[index + 2] == "outbox":
             namespace = parts[index + 1]
     return namespace
-
-
-DEFAULT_MODES = {
-    "coding": "build",
-    "security": "bounty",
-    "content": "content",
-    "research": "research",
-    "sysmgmt": "sysmgmt",
-}
 
 
 def _packet_candidates(response_path: Path, source_task: str) -> Iterator[Path]:
@@ -824,8 +812,9 @@ def distill(capture_fields: dict[str, str], context: dict[str, str]) -> dict[str
 
     Targets `title` (BM25 8.0), `aliases` (6.0), `attack_class` (6.0) and
     `keywords` (3.0) rather than the body (1.0). Bounded by
-    DISTILL_TIMEOUT_SECONDS; every failure path raises rather than degrading
-    quietly to the truncated dump this change exists to remove.
+    DISTILL_TIMEOUT_SECONDS; every failure path raises `DistillationFailed`
+    rather than returning a degraded note, so the caller's fallback to the
+    mechanical note is always a counted, visible event.
     """
     model_id = _distill_model_id()
     executable = _lane_executable("gemini")
@@ -915,7 +904,7 @@ def _distillation_enabled(sensitivity: str) -> bool:
     `restricted` is OFF unless explicitly turned on, and that is a
     compartmenting decision, not a performance one. `restricted` is the
     label `capture_response` assigns to everything from the `security`
-    namespace or `bounty` mode -- unreported vulnerability evidence, on
+    namespace or the security work type -- unreported vulnerability evidence, on
     someone else's systems, under someone else's disclosure terms.
     `distill()` sends up to MAX_DISTILL_INPUT_CHARS of that body to an
     external provider through the agy-backed `gemini` lane.
@@ -989,13 +978,15 @@ def _failure_log_path() -> Path:
 
 
 def _record_write_path_failure(reason: str, response_path: str) -> None:
-    """Leave a countable trace when the write path stops producing notes.
+    """Leave a countable trace when the write path degrades or stops.
 
-    A `DistillationFailed` means NO semantic note is written. The raw
-    capture survives in the episodic tier, so nothing is lost -- but memory
-    stops growing, and until this existed the only signal was `main()`
-    exiting 1 into a watcher that discarded stdout and stderr. No metric, no
-    doctor check, and nothing in spec §11's four measurements would move.
+    A `DistillationFailed` used to mean NO semantic note was written; it now
+    means the mechanical note was written instead of the distilled one, and
+    `vault_unavailable` is the case that still writes none. Either way the raw
+    capture survives in the episodic tier. Until this existed the only signal
+    was `main()` exiting 1 into a watcher that discarded stdout and stderr. No
+    metric, no doctor check, and nothing in spec §11's four measurements would
+    move.
 
     That is the shape of 2026-07-25 -- a lane CLI loses its credential, and
     the store quietly stops filling for three weeks -- reintroduced by the
@@ -1297,8 +1288,11 @@ def graduate_spooled_once(
             f"specialist-{specialist}",
             f"status-{str(row['status'])}",
         ]
-        try:
-            if _distillation_enabled(sensitivity):
+        # Same fallback as `capture_response`: graduate the mechanical note
+        # rather than leave the row waiting on a lane that may be out for days.
+        distillation_failure: str | None = None
+        if _distillation_enabled(sensitivity):
+            try:
                 distilled = _run_distiller(
                     distiller,
                     accepted,
@@ -1308,6 +1302,12 @@ def graduate_spooled_once(
                         "namespace": component,
                     },
                 )
+            except DistillationFailed as exc:
+                distillation_failure = f"distillation_failed:{exc}"
+                _record_write_path_failure(
+                    f"spool_graduation_failed:{exc}", str(row["response_path"])
+                )
+            else:
                 title = distilled["title"]
                 note_body = distilled["body"]
                 aliases = distilled["aliases"]
@@ -1317,18 +1317,6 @@ def graduate_spooled_once(
                     for keyword in distilled["keywords"]
                     if keyword not in keywords
                 )
-        except DistillationFailed as exc:
-            _record_write_path_failure(
-                f"spool_graduation_failed:{exc}", str(row["response_path"])
-            )
-            return {
-                "graduated": False,
-                "note_id": None,
-                "reason": f"distillation_failed:{exc}",
-                "refused": refused,
-                "invalid_rows": invalid_rows,
-                "invalid_files": invalid_files,
-            }
 
         try:
             with _dedupe_lock(root):
@@ -1365,7 +1353,7 @@ def graduate_spooled_once(
         return {
             "graduated": True,
             "note_id": created["id"],
-            "reason": "graduated",
+            "reason": distillation_failure or "graduated",
             "refused": refused,
             "duplicates": duplicates,
             "invalid_rows": invalid_rows,
@@ -1404,11 +1392,13 @@ def capture_response(
     4. survivors are distilled by a cheap fast lane into the high-weight
        retrieval fields.
 
-    A refusal or a distillation failure returns a non-`captured` result whose
-    reason names the stage; the raw material is already spooled, so the
-    material is never lost -- only its graduation into semantic memory is.
-    `distiller` is injectable so the suite can exercise every branch without
-    a live lane call.
+    A refusal returns a non-`captured` result whose reason names the stage;
+    the raw material is already spooled, so the material is never lost --
+    only its graduation into semantic memory is. A distillation failure
+    writes the mechanical note the distill-off path writes and returns
+    `captured` with reason `distillation_failed:<why>`. `distiller` is
+    injectable so the suite can exercise every branch without a live lane
+    call.
     """
     if not isinstance(response_path, str):
         return _result(False, None, "not_response")
@@ -1453,11 +1443,10 @@ def capture_response(
             fields.get("mode")
             or packet_fields.get("mode")
             or board_fields.get("mode")
-            or DEFAULT_MODES.get(namespace, "unknown")
         )
-        if not isinstance(raw_mode, str):
+        if raw_mode is not None and not isinstance(raw_mode, str):
             raise CaptureError("malformed_frontmatter")
-        mode = _slug(raw_mode, "unknown")
+        mode = "modeless" if raw_mode is None else _slug(raw_mode, "unknown")
         verdict = fields.get("verdict", "")
         if not isinstance(verdict, str):
             raise CaptureError("malformed_frontmatter")
@@ -1468,7 +1457,15 @@ def capture_response(
         title_summary = _clean_one_line(verdict) or _clean_one_line(summary)
         title = redact_text(f"{specialist}: {title_summary}")[:MAX_TITLE_CHARS].rstrip()
 
-        known_route = namespace in KNOWN_NAMESPACES and mode in KNOWN_INTERNAL_MODES
+        # Explicit modeless packets were restricted before the cutover. Only
+        # infer an internal route for an omitted mode or a known old route.
+        known_route = namespace in KNOWN_NAMESPACES and (
+            raw_mode is None or mode in KNOWN_INTERNAL_MODES
+        )
+        security_task = any(
+            source.get("specialist") == "security"
+            for source in (fields, packet_fields, board_fields)
+        )
         declared_sensitivity = fields.get("sensitivity")
         if declared_sensitivity is not None and not isinstance(
             declared_sensitivity, str
@@ -1478,15 +1475,17 @@ def capture_response(
             "internal"
             if known_route
             and namespace != "security"
-            and mode != "bounty"
+            and not security_task
+            and specialist in {"light", "build", "media"}
             and declared_sensitivity in {None, "internal"}
             else "restricted"
         )
         target_value = fields.get("target")
+        fallback_target = specialist if mode == "modeless" else mode
         target = (
-            _slug(target_value, mode)
+            _slug(target_value, fallback_target)
             if isinstance(target_value, str) and target_value.strip()
-            else mode
+            else fallback_target
         )
         artifact_hash = f"sha256:{hashlib.sha256(raw).hexdigest()}"
         fallback_attack_class = _slug(f"{mode}-{specialist}", "task-outcome")
@@ -1570,23 +1569,34 @@ def capture_response(
 
         # Stage 2: distillation into the fields recall weights most. Gated on
         # `sensitivity`, because this is the one step that leaves the machine.
+        # A failure keeps the mechanical fields above -- the distill-off note --
+        # and is counted before the write, so the outage stays reported even
+        # if the write itself then fails.
+        distillation_failure: str | None = None
         if _distillation_enabled(sensitivity):
-            distilled = _run_distiller(
-                distiller,
-                accepted,
-                {
-                    "role": specialist,
-                    "mode": mode,
-                    "namespace": namespace or "unknown",
-                },
-            )
-            title = distilled["title"]
-            note_body = distilled["body"]
-            aliases = distilled["aliases"]
-            attack_class = distilled["attack_class"] or fallback_attack_class
-            keywords = keywords + [
-                keyword for keyword in distilled["keywords"] if keyword not in keywords
-            ]
+            try:
+                distilled = _run_distiller(
+                    distiller,
+                    accepted,
+                    {
+                        "role": specialist,
+                        "mode": mode,
+                        "namespace": namespace or "unknown",
+                    },
+                )
+            except DistillationFailed as exc:
+                distillation_failure = f"distillation_failed:{exc}"
+                _record_write_path_failure(distillation_failure, response_path)
+            else:
+                title = distilled["title"]
+                note_body = distilled["body"]
+                aliases = distilled["aliases"]
+                attack_class = distilled["attack_class"] or fallback_attack_class
+                keywords = keywords + [
+                    keyword
+                    for keyword in distilled["keywords"]
+                    if keyword not in keywords
+                ]
 
         # The screened spool survives a vault outage; only this semantic write
         # needs a resolved vault. Recheck dedupe under its existing lock.
@@ -1610,7 +1620,7 @@ def capture_response(
                     "keywords": keywords,
                 },
             )
-        return _result(True, created["id"], "captured")
+        return _result(True, created["id"], distillation_failure or "captured")
     except AutocaptureRefused as exc:
         return _result(False, None, f"refused:{exc}")
     except DistillationFailed as exc:
@@ -1648,11 +1658,16 @@ def main(argv: list[str] | None = None) -> int:
         print("autocapture: vault unavailable; screened response retained in episodic spool", file=sys.stderr)
         return 1
     if reason.startswith("distillation_failed:"):
-        # Loud on purpose. bin/outbox-watcher.sh discards stdout/stderr and
-        # keys only off the exit status, so a non-zero exit is what surfaces
-        # this to the operator; the raw capture is already in the episodic
-        # spool, so nothing is lost while it is broken.
-        print(redact_text(f"autocapture: {reason}"), file=sys.stderr)
+        # Loud on purpose, even when the mechanical note was written:
+        # bin/outbox-watcher.sh discards stdout and logs only the first stderr
+        # line of a non-zero exit, so this line is what tells the operator the
+        # distiller is down. The raw capture is in the episodic spool either way.
+        fallback = (
+            f"; wrote the mechanical note {result['note_id']} instead"
+            if result.get("captured")
+            else ""
+        )
+        print(redact_text(f"autocapture: {reason}{fallback}"), file=sys.stderr)
         return 1
     return 0 if reason in {"captured", "duplicate", "not_response"} or reason.startswith(
         "refused:"

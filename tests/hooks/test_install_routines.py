@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MONITOR = "com.chrono.squad-monitor"
 CHROME = "com.vibesquad.chrome"
 DAEMON = "com.vibesquad.daemon"
-MANAGED = (DAEMON, "com.claudevibesquad.nightly", "com.vibesquad.dream", MONITOR)
+MANAGED = ("com.claudevibesquad.nightly", MONITOR, "com.vibesquad.memory-tripwire")
 
 MOCK_LAUNCHCTL = r'''
 import json, os, pathlib, plistlib, sys
@@ -63,7 +63,7 @@ else:
 state_file.write_text(json.dumps(state))
 '''
 
-# Model only the two plutil operations the installer uses, with real parsing.
+# Model the plutil operations the installer and doctor use, with real parsing.
 # launchctl is already a fixture; no macOS executable is needed for these tests.
 PLIST_TOOL = r'''
 import pathlib, plistlib, sys
@@ -71,6 +71,8 @@ args = sys.argv[1:]
 try:
     if len(args) == 2 and args[0] == "-lint":
         plistlib.loads(pathlib.Path(args[1]).read_bytes())
+    elif len(args) == 2 and args[0] == "-p":
+        print(plistlib.loads(pathlib.Path(args[1]).read_bytes()))
     elif len(args) == 4 and args[0] == "-extract" and args[2] == "raw":
         value = plistlib.loads(pathlib.Path(args[3]).read_bytes())[args[1]]
         if not isinstance(value, str):
@@ -90,12 +92,12 @@ class RoutineFixture:
             prefix="routine-control-", dir=ROOT / "tests" / "hooks"
         )
         self.base = Path(self.temp.name).resolve()
-        self.root = self.base / "Obsidian-Claude-Vibe-Squad"
+        self.root = self.base / "clone"
         self.agents = self.base / "LaunchAgents"
         self.commands = self.base / "commands"
         for directory in (self.root / "launchd", self.root / "bin", self.agents, self.commands):
             directory.mkdir(parents=True)
-        for label in (*MANAGED, CHROME):
+        for label in (*MANAGED, CHROME, DAEMON):
             shutil.copyfile(ROOT / "launchd" / f"{label}.plist", self.root / "launchd" / f"{label}.plist")
         (self.base / "loaded.json").write_text("{}")
         (self.base / "calls.jsonl").write_text("")
@@ -175,17 +177,20 @@ class InstallRoutinesOwnershipTest(unittest.TestCase):
     def assert_exit(self, result, expected=0):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
-    def test_fixture_containment_and_existing_daemon_positive_control(self):
+    def test_fixture_containment_and_managed_routine_positive_control(self):
         fixture = self.fixture()
         self.assertEqual((fixture.commands / "launchctl").read_text().splitlines()[0], f"#!{sys.executable}")
         self.assertFalse((fixture.commands / "curl").exists())
         self.assertFalse((fixture.commands / "git").exists())
-        self.assert_exit(fixture.run(labels=[DAEMON]))
-        self.assertEqual(set(fixture.state()), {DAEMON})
+        self.assert_exit(fixture.run(labels=[MONITOR]))
+        self.assertEqual(set(fixture.state()), {MONITOR})
         self.assertEqual(len(fixture.mutations()), 1)
 
     def test_default_install_adopts_monitor_and_preserves_operator_chrome(self):
         fixture = self.fixture()
+        library = fixture.root / "bin" / "library.sh"
+        library.write_text("# Sourced helper\n")
+        library.chmod(0o644)
         chrome = fixture.seed(CHROME)
         before = chrome.read_bytes(), fixture.state()[CHROME]
         result = fixture.run()
@@ -193,7 +198,10 @@ class InstallRoutinesOwnershipTest(unittest.TestCase):
         self.assertTrue((fixture.agents / f"{MONITOR}.plist").exists())
         self.assertEqual(set(fixture.state()), {*MANAGED, CHROME})
         self.assertEqual((chrome.read_bytes(), fixture.state()[CHROME]), before)
-        self.assertEqual(len(fixture.mutations()), 4)
+        self.assertEqual(len(fixture.mutations()), len(MANAGED))
+        self.assertEqual(library.stat().st_mode & 0o777, 0o644)
+        self.assertFalse((fixture.agents / f"{DAEMON}.plist").exists())
+        self.assertFalse(any(DAEMON in " ".join(call) for call in fixture.calls()))
         self.assertFalse(any(CHROME in " ".join(call) for call in fixture.mutations()))
 
     def test_existing_override_can_install_monitor_and_rollback_removal(self):
@@ -206,20 +214,18 @@ class InstallRoutinesOwnershipTest(unittest.TestCase):
         self.assert_exit(fixture.run(labels=[MONITOR]))
         self.assertEqual((fixture.snapshot(), fixture.state()), before)
 
-    def test_uninstall_negative_control_removes_managed_jobs_but_cannot_reach_chrome(self):
+    def test_uninstall_only_removes_managed_routines(self):
         fixture = self.fixture()
-        for label in (*MANAGED, CHROME):
+        for label in (CHROME, DAEMON):
             fixture.seed(label)
-        chrome_hash = fixture.snapshot()[f"{CHROME}.plist"]
-        chrome_state = fixture.state()[CHROME]
-        before = len(fixture.snapshot()), len(fixture.state())
+        retained = fixture.snapshot(), fixture.state()
+        for label in MANAGED:
+            fixture.seed(label)
         result = fixture.run("--uninstall")
         self.assert_exit(result)
-        self.assertEqual(fixture.snapshot(), {f"{CHROME}.plist": chrome_hash})
-        self.assertEqual(fixture.state(), {CHROME: chrome_state})
+        self.assertEqual((fixture.snapshot(), fixture.state()), retained)
         self.assertEqual({call[1].rsplit("/", 1)[-1] for call in fixture.mutations()}, set(MANAGED))
         self.assertTrue(all(call[0] == "bootout" for call in fixture.mutations()))
-        print(f"NEGATIVE CONTROL uninstall exit={result.returncode}; plists/loaded {before}->(1, 1); managed bootouts=4; Chrome mutations=0")
 
     def test_override_rejects_chrome_before_any_install_or_uninstall_mutation(self):
         for args in ((), ("--force",), ("--uninstall",), ("--uninstall", "--force")):
@@ -249,6 +255,7 @@ class InstallRoutinesOwnershipTest(unittest.TestCase):
         before = fixture.snapshot(), fixture.state()
         result = fixture.run("--status")
         self.assert_exit(result)
+        self.assertNotIn(DAEMON, result.stdout)
         for label, owner in ((MONITOR, "repo-managed"), (CHROME, "operator-managed")):
             rows = [line.split() for line in result.stdout.splitlines() if line.strip().startswith(label)]
             self.assertEqual(len(rows), 1, result.stdout)
@@ -322,15 +329,16 @@ class InstallRoutinesOwnershipTest(unittest.TestCase):
         self.assertEqual((fixture.snapshot(), fixture.state()), before)
         self.assertEqual(fixture.mutations(), [])
 
-    def test_daemon_only_does_not_expand_lifecycle_to_monitor_or_chrome(self):
+    def test_retired_daemon_option_and_overrides_cannot_modify_any_jobs(self):
         fixture = self.fixture()
-        for label in (MONITOR, CHROME):
+        for label in (MONITOR, CHROME, DAEMON):
             fixture.seed(label)
         before = fixture.snapshot(), fixture.state()
-        self.assert_exit(fixture.run("--daemon-only"))
-        self.assert_exit(fixture.run("--daemon-only", "--uninstall"))
+        for args in ((), ("--uninstall",)):
+            self.assert_exit(fixture.run("--daemon-only", *args), 2)
+            self.assert_exit(fixture.run(*args, labels=[MONITOR, DAEMON]), 2)
         self.assertEqual((fixture.snapshot(), fixture.state()), before)
-        self.assertTrue(all(DAEMON in " ".join(call) for call in fixture.mutations()))
+        self.assertEqual(fixture.calls(), [])
 
     def test_mislabeled_template_cannot_bootstrap_chrome(self):
         fixture = self.fixture()

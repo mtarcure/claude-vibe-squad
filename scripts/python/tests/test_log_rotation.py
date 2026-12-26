@@ -195,6 +195,50 @@ class SafetyTests(RotationHarness):
         self.assertEqual(list(self.daemon_dir.glob("someone-elses*.gz")), [])
 
 
+class JobLogTests(RotationHarness):
+    """Settled worker job logs are gzipped after three days by the same nightly
+    step (scripts/python/state_archive.py --compress-logs)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.vault = (self.base / "vault").resolve()
+        board = self.vault / "_state" / "board-dispatch"
+        board.mkdir(parents=True)
+        (self.vault / "scripts").mkdir()
+        (self.vault / "scripts" / "python").symlink_to(ROOT / "scripts" / "python")
+        import json
+        (self.vault / "_state" / "active-tasks.json").write_text(
+            json.dumps({"TASK-old": {"status": "complete"}, "TASK-new": {"status": "complete"}}))
+        self.old = board / "TASK-old.d-1.log"
+        self.new = board / "TASK-new.d-2.log"
+        for log, age in ((self.old, 4), (self.new, 1)):
+            log.write_text("event\n" * 100)
+            stamp = os.stat(log).st_mtime - age * 86400
+            os.utime(log, (stamp, stamp))
+
+    def run_rotate_here(self, *flags: str) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "VAULT_ROOT": str(self.vault),
+               "VIBESQUAD_DAEMON_LOG_DIR": str(self.daemon_dir),
+               "VIBESQUAD_TMUX_LOG_DIR": str(self.tmux_dir)}
+        return subprocess.run(["/bin/bash", str(ROTATE), *flags], capture_output=True,
+                              text=True, timeout=60, env=env)
+
+    def test_apply_compresses_only_the_old_settled_log(self) -> None:
+        result = self.run_rotate_here("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.old.exists())
+        with gzip.open(f"{self.old}.gz", "rt") as stream:
+            self.assertEqual(stream.read(), "event\n" * 100)
+        self.assertTrue(self.new.exists())
+        self.assertIn("job logs: compressed 1", result.stdout)
+
+    def test_report_mode_only_counts(self) -> None:
+        result = self.run_rotate_here()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.old.exists())
+        self.assertIn("job logs: would compress 1", result.stdout)
+
+
 class NightlyWiringTests(unittest.TestCase):
     def test_nightly_runs_rotation_with_apply_and_after_doctor(self) -> None:
         """Order matters. bin/doctor.sh's retry-storm scan reads the last hour

@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Mandatory, packet-bound checks immediately before board host admission.
 
-Thin composition over ``dispatch_context_builder``. One local rule: owner-mismatch
-harness-drift. Absent ``mode`` -> ``modeless`` (key-presence; DISP-01) is NOT restated
-here; it is delegated to ``context_builder.resolve_packet_mode``, the rule's one home.
+Packet selection, review and verification checks are shared with the launch builder.
 """
 
 from __future__ import annotations
@@ -32,7 +30,6 @@ DIRTY_WRITE_SCOPE = "dirty_write_scope"
 COUPLED_HASH_PIN = "coupled_hash_pin"
 ADVISORY_SCAN_FAILED = "advisory_scan_failed"
 KNOWN_ACKS = frozenset({OWNER_MISMATCH})
-TOOLKIT_BOUNDARY = "\n## Dispatch Context\n"
 RECENT_DISPATCH_WINDOW = 50
 
 EXIT_PASS = 0
@@ -53,7 +50,6 @@ class PacketContract:
     specialist: str
     to_model: str
     write_scope: tuple[str, ...]
-    direct_lane: bool
     route: Mapping[str, Any]
     assembled_prompt_bytes: int
 
@@ -146,9 +142,9 @@ def _contains(scope: str, target: str) -> bool:
 
 
 def _role_path(repo_root: Path, row: Mapping[str, str]) -> Path:
-    namespace = row["source_namespace"]
-    base = repo_root / ("shared" if namespace == "shared" else f"departments/{namespace}")
-    path = base / "specialists" / f"{row['specialist']}.md"
+    if row.get("source_namespace") != "shared":
+        raise ExactContractViolation("work type briefs must use the shared namespace")
+    path = repo_root / "shared" / "specialists" / f"{row['specialist']}.md"
     if not path.is_file():
         raise ExactContractViolation(
             f"canonical specialist brief is unavailable: {path}"
@@ -163,39 +159,35 @@ def _validate_contract(
     packet_text: str,
 ) -> PacketContract:
     # Delegated, not restated: a copy here could drift from the layer that gates.
-    fields = {**fields, "mode": context_builder.resolve_packet_mode(fields)}
-    context_builder.resolve_work_repo(repo_root, fields)
+    fields = context_builder.resolve_dispatch_fields(fields)
+    work_binding = context_builder.resolve_work_repo(repo_root, fields)
+    write_scope = context_builder.parse_scope(
+        fields.get("write_scope", ""), field="write_scope"
+    )
+    if not work_binding and any(PurePosixPath(path).parts[:1] == ("media",) for path in write_scope):
+        raise ExactContractViolation(
+            "media/ write_scope requires an external work_repo. "
+            "Dispatch with WORK_REPO=/path/to/your/project"
+        )
     task_id = _field(fields, "id")
     specialist = _field(fields, "specialist")
     to_model = _field(fields, "to_model")
-    direct_allowed = _field(fields, "direct_lane_work_allowed") or _field(
-        fields, "lead_direct_allowed"
-    )
-    direct_lane = specialist == "none" and direct_allowed == "true"
-
     if not context_builder.TASK_RE.fullmatch(task_id):
         raise ExactContractViolation("task id is invalid")
     try:
-        context_builder.MODEL_TO_LANE[to_model]
+        lane = context_builder.MODEL_TO_LANE[to_model]
     except KeyError as exc:
         raise ExactContractViolation(f"unsupported to_model: {to_model!r}") from exc
 
-    # Preserve the existing explicit direct-lane compatibility path. It has no
-    # specialist row or brief to compare and therefore no owner semantic. Its
-    # legacy metadata remains governed by send-task's existing guards.
-    if direct_lane:
-        return PacketContract(
-            fields, body, task_id, specialist, to_model, (), True, {}, 0
-        )
-
-    if not context_builder.IDENTIFIER_RE.fullmatch(specialist):
-        raise ExactContractViolation("specialist identifier is invalid")
     context_builder.require_packet_fields(fields)
-    lane = context_builder.MODEL_TO_LANE[to_model]
     row = context_builder._runtime_row(repo_root, specialist)  # noqa: SLF001
     namespace = _field(fields, "source_namespace")
     if row.get("source_namespace") != namespace:
         raise ExactContractViolation("packet namespace does not match runtime map")
+    try:
+        context_builder.require_second_opinion(row, fields)
+    except context_builder.DispatchContextError as exc:
+        raise ExactContractViolation(str(exc)) from exc
     override_reason = _field(fields, "model_override_reason").strip().lower()
     if lane != row.get("primary_lane") and not has_explanatory_override_reason(override_reason):
         raise ExactContractViolation(
@@ -206,17 +198,12 @@ def _validate_contract(
     # These calls bind the packet to the selected runtime/profile registries and
     # prove that its canonical role exists. They intentionally do not probe a
     # lane executable; host admission and trusted-context build own that gate.
-    profile_id = context_builder._selected_profile(  # noqa: SLF001
-        row, lane, route_tier=context_builder.packet_route_tier(fields)
-    )
+    profile_id = context_builder.packet_profile_id(repo_root, row, lane, fields)
     profile = context_builder._profile_row(  # noqa: SLF001
         repo_root, lane=lane, profile_id=profile_id
     )
     _role_path(repo_root, row)
 
-    write_scope = context_builder.parse_scope(
-        fields.get("write_scope", ""), field="write_scope"
-    )
     return_artifact = context_builder._safe_relative(  # noqa: SLF001
         fields.get("return_artifact", ""), field="return_artifact"
     )
@@ -250,7 +237,6 @@ def _validate_contract(
         specialist,
         to_model,
         write_scope,
-        False,
         {
             "profile_id": profile_id,
             "registry_model": profile["model_id"],
@@ -258,24 +244,19 @@ def _validate_contract(
             "review_lane": context_builder.MODEL_TO_LANE.get(
                 _field(fields, "review_model"), _field(fields, "review_model") or "none"
             ),
-            "model_override": lane != row.get("primary_lane"),
+            "model_override": lane != row.get("primary_lane") or (
+                profile_id != context_builder._selected_profile(  # noqa: SLF001
+                    row, lane, route_tier=context_builder.packet_route_tier(fields)
+                )
+            ),
+            **(
+                {"route_profile": context_builder.packet_route_profile(fields)}
+                if "route_profile" in fields else {}
+            ),
+            **({"speed_line": line} if (line := context_builder.speed_line(repo_root, row, lane, fields)) else {}),
         },
         prompt_bytes,
     )
-
-
-def _author_text(fields: Mapping[str, str], body: str) -> str:
-    body = body.split(TOOLKIT_BOUNDARY, 1)[0]
-    frontmatter_intent = " ".join(
-        _field(fields, name)
-        for name in ("title", "goal", "objective", "task_shape")
-        if _field(fields, name)
-    )
-    return f"{frontmatter_intent}\n{body}".lower()
-
-
-def _author_task_text(contract: PacketContract) -> str:
-    return _author_text(contract.fields, contract.body)
 
 
 class GitProbeError(RuntimeError):
@@ -412,141 +393,6 @@ def authoring_warnings(repo_root: Path, packet: Path) -> tuple[Mapping[str, Any]
     return _write_scope_advisories(root, fields, body)
 
 
-def _scope_classification(write_scope: Sequence[str]) -> str:
-    harness_surfaces = ("bin/", "scripts/", "model-lanes/", "shared/registries/")
-    has_harness_surface = any(
-        path in {"bin", "scripts", "model-lanes", "shared"}
-        or path.startswith(harness_surfaces)
-        or path.endswith((".py", ".sh", ".toml", ".tsv"))
-        for path in write_scope
-    )
-    artifact_only = bool(write_scope) and all(
-        path.startswith(("_state/", "docs/")) or path.endswith(".md")
-        for path in write_scope
-    )
-    return (
-        "mixed" if has_harness_surface and artifact_only
-        else "harness_surface" if has_harness_surface
-        else "artifact_only" if artifact_only
-        else "other"
-    )
-
-
-def _matching_signals(text: str) -> tuple[str, ...]:
-    groups = {
-        "prompt": ("prompt", "instruction"),
-        "adapter": ("adapter", "role overlay", "model-lane"),
-        "routing": ("routing", "owner mismatch", "specialist selection"),
-        "script_drift": (
-            "script drift",
-            "script-drift",
-            "validator drift",
-            "harness drift",
-            "generated adapter",
-            "generated-adapter",
-            "tool catalog",
-        ),
-    }
-    return tuple(
-        name for name, phrases in groups.items() if any(item in text for item in phrases)
-    )
-
-
-def _first_line(markdown: str, *needles: str) -> str:
-    for line in markdown.splitlines():
-        compact = line.strip().lstrip("- ")
-        lowered = compact.lower()
-        if compact and all(needle.lower() in lowered for needle in needles):
-            return compact
-    return ""
-
-
-def _read_role(repo_root: Path, specialist: str) -> tuple[Path, str]:
-    row = context_builder._runtime_row(repo_root, specialist)  # noqa: SLF001
-    path = _role_path(repo_root, row)
-    return path, path.read_text(encoding="utf-8")
-
-
-def _owner_mismatch_warning(
-    repo_root: Path, contract: PacketContract
-) -> Mapping[str, Any] | None:
-    if contract.direct_lane or contract.specialist != "technical-writer":
-        return None
-    task_text = _author_task_text(contract)
-    signals = _matching_signals(task_text)
-    action_terms = (
-        "audit",
-        "analyze",
-        "diagnose",
-        "drift",
-        "hygiene",
-        "repair",
-        "fix",
-        "prevent",
-        "compare",
-        "change",
-        "implement",
-    )
-    if len(signals) < 3 or not any(term in task_text for term in action_terms):
-        return None
-
-    documentation_intent = any(
-        phrase in task_text
-        for phrase in (
-            "write an adr",
-            "write documentation",
-            "write the documentation",
-            "changelog",
-            "release notes",
-            "post-spec handoff",
-        )
-    )
-    scope_kind = _scope_classification(contract.write_scope)
-    if documentation_intent and scope_kind == "artifact_only":
-        return None
-
-    technical_path, technical = _read_role(repo_root, "technical-writer")
-    harness_path, harness = _read_role(repo_root, "harness-optimizer")
-    prompt_path, prompt = _read_role(repo_root, "prompt-engineer")
-    triage_path = repo_root / "shared" / "specialists" / "triage.md"
-    try:
-        triage = triage_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ExactContractViolation(
-            f"owner semantic source is unavailable: {triage_path}"
-        ) from exc
-
-    boundaries = (
-        (technical_path, technical, ("Changelogs", "documentation")),
-        (technical_path, technical, ("I do NOT", "invent")),
-        (harness_path, harness, ("Owns prompt", "script-drift")),
-        (prompt_path, prompt, ("squad-wide prompt", "harness-optimizer")),
-        (prompt_path, prompt, ("I do NOT", "routing")),
-        (triage_path, triage, ("Docs / changelog", "technical-writer")),
-    )
-    evidence = [
-        {
-            "source": path.relative_to(repo_root).as_posix(),
-            "boundary": _first_line(markdown, *needles),
-        }
-        for path, markdown, needles in boundaries
-    ]
-    return {
-        "code": OWNER_MISMATCH,
-        "selected_specialist": "technical-writer",
-        "recommended_specialist": "harness-optimizer",
-        "message": (
-            "task semantics concern squad-wide prompt/adapter/routing/script drift, "
-            "while technical-writer is documentation-shaped"
-        ),
-        "matched_task_signals": list(signals),
-        "write_scope": list(contract.write_scope),
-        "write_scope_classification": scope_kind,
-        "required_ack": f"{ACK_FIELD}: [{OWNER_MISMATCH}]",
-        "evidence": evidence,
-    }
-
-
 def _concentration_information(
     repo_root: Path, contract: PacketContract
 ) -> Mapping[str, Any]:
@@ -608,8 +454,7 @@ def evaluate_packet(repo_root: Path, packet: Path) -> PreflightVerdict:
         task_id = _field(fields, "id")
         acknowledgements = _parse_acknowledgements(fields.get(ACK_FIELD, ""))
         contract = _validate_contract(repo_root, fields, body, text)
-        warning = _owner_mismatch_warning(repo_root, contract)
-        advisories = _write_scope_advisories(repo_root, fields, body)
+        warnings = _write_scope_advisories(repo_root, fields, body)
     except (context_builder.DispatchContextError, ExactContractViolation, OSError) as exc:
         return PreflightVerdict(
             packet_sha256=packet_sha256,
@@ -623,28 +468,16 @@ def evaluate_packet(repo_root: Path, packet: Path) -> PreflightVerdict:
             ),
         )
 
-    warning_basis = warning
-    warnings: tuple[Mapping[str, Any], ...] = advisories
-    if warning is not None:
-        warning = {**warning, "acknowledged": OWNER_MISMATCH in acknowledgements}
-        warnings = (warning, *warnings)
-    acknowledgement_warnings = tuple(
-        item for item in warnings if item.get("required_ack")
-    )
-    informational = []
-    if not contract.direct_lane:
-        informational.extend(
-            (
-                {"code": "route_resolution", "gate": "required", **contract.route},
-                {
-                    "code": "trusted_launch_prompt",
-                    "gate": "required",
-                    "assembled_prompt_bytes": contract.assembled_prompt_bytes,
-                    "assembled_prompt_limit": context_builder.TRUSTED_LAUNCH_PROMPT_LIMIT,
-                },
-            )
-        )
-    informational.append(_concentration_information(repo_root, contract))
+    informational = [
+        {"code": "route_resolution", "gate": "required", **contract.route},
+        {
+            "code": "trusted_launch_prompt",
+            "gate": "required",
+            "assembled_prompt_bytes": contract.assembled_prompt_bytes,
+            "assembled_prompt_limit": context_builder.TRUSTED_LAUNCH_PROMPT_LIMIT,
+        },
+        _concentration_information(repo_root, contract),
+    ]
     unused = sorted(acknowledgements - {item["code"] for item in warnings})
     if unused:
         informational.append(
@@ -655,30 +488,12 @@ def evaluate_packet(repo_root: Path, packet: Path) -> PreflightVerdict:
             }
         )
 
-    warning_set_sha256 = None
-    ack_sha256 = None
-    if warning_basis is not None:
-        warning_set_sha256 = hashlib.sha256(
-            context_builder._canonical_json([warning_basis])  # noqa: SLF001
-        ).hexdigest()
-        if all(bool(item["acknowledged"]) for item in acknowledgement_warnings):
-            ack_sha256 = hashlib.sha256(
-                f"{packet_sha256}\0{warning_set_sha256}".encode("ascii")
-            ).hexdigest()
-    decision = (
-        "needs_ack"
-        if acknowledgement_warnings
-        and not all(bool(item["acknowledged"]) for item in acknowledgement_warnings)
-        else "allow"
-    )
     return PreflightVerdict(
         packet_sha256=packet_sha256,
         task_id=contract.task_id,
-        decision=decision,
+        decision="allow",
         warnings=warnings,
         informational=tuple(informational),
-        warning_set_sha256=warning_set_sha256,
-        ack_sha256=ack_sha256,
     )
 
 
@@ -731,6 +546,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"dispatch preflight internal error: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
     _print_advisories(verdict.warnings)
+    for item in verdict.informational:
+        if item.get("speed_line"):  # stdout is the machine's; the sender reads stderr
+            print(item["speed_line"], file=sys.stderr)
     print(
         json.dumps(
             verdict.as_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False

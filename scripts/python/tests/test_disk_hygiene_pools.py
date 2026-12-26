@@ -56,8 +56,8 @@ class PoolFixture(unittest.TestCase):
 
     def rescue_bulk(self, task, attempt="d-0000abcd", status="complete"):
         base = self.rescued / task / attempt
-        (base / ".cache" / "sub").mkdir(parents=True)
-        (base / ".cache" / "blob").write_bytes(b"y" * 8192)
+        (base / ".vitest" / "sub").mkdir(parents=True)
+        (base / ".vitest" / "blob").write_bytes(b"y" * 8192)
         (base / "report.md").write_text("the only surviving analysis")
         if status is not None:
             self.registry[task] = {"status": status}
@@ -110,7 +110,7 @@ class RescuedBulkTests(PoolFixture):
         base = self.rescue_bulk("TASK-done")
         (removed, _), log = self.quiet_apply(hygiene.sweep_rescued_bulk, apply=True)
         self.assertEqual(removed, 1)
-        self.assertFalse((base / ".cache").exists())
+        self.assertFalse((base / ".vitest").exists())
         self.assertEqual((base / "report.md").read_text(), "the only surviving analysis")
         self.assertIn("documents retained", log)
 
@@ -118,18 +118,18 @@ class RescuedBulkTests(PoolFixture):
         base = self.rescue_bulk("TASK-live", status="in-flight")  # positive control
         (removed, _), _ = self.quiet_apply(hygiene.sweep_rescued_bulk, apply=True)
         self.assertEqual(removed, 0)
-        self.assertTrue((base / ".cache").exists())
+        self.assertTrue((base / ".vitest").exists())
 
     def test_wallet_key_inside_bulk_is_never_deleted(self):
         base = self.rescue_bulk("TASK-done")
-        key = base / ".cache" / "wallet.key"  # protected name inside a bulk subtree
+        key = base / ".vitest" / "wallet.key"  # protected name inside a bulk subtree
         key.write_text("fixture key material")
         stamp = self.now - 25 * 3600
         os.utime(key, (stamp, stamp))
         (removed, _), _ = self.quiet_apply(hygiene.sweep_rescued_bulk, apply=True)
         self.assertEqual(removed, 0)
         self.assertTrue(key.exists())
-        self.assertTrue((base / ".cache").exists())
+        self.assertTrue((base / ".vitest").exists())
 
     def test_dry_run_plan_deletes_nothing(self):
         base = self.rescue_bulk("TASK-done")
@@ -137,7 +137,7 @@ class RescuedBulkTests(PoolFixture):
         with redirect_stdout(out):
             removed, reclaim = hygiene.sweep_rescued_bulk(self.root, now=self.now, apply=False)
         self.assertEqual(removed, 0)
-        self.assertTrue((base / ".cache").exists())
+        self.assertTrue((base / ".vitest").exists())
         self.assertGreater(reclaim, 0)
 
 
@@ -184,7 +184,7 @@ class CleanupPlanTests(PoolFixture):
             status = hygiene.cleanup_plan(self.root, "plan", now=self.now)
         self.assertEqual(status, 0)
         self.assertTrue(all(s.exists() for s in snaps))
-        self.assertTrue((base / ".cache").exists())
+        self.assertTrue((base / ".vitest").exists())
         self.assertIn("disk-cleanup survey", out.getvalue())
 
     def test_apply_safe_runs_shared_board_sweep_and_vault_retention(self):
@@ -198,7 +198,7 @@ class CleanupPlanTests(PoolFixture):
         sweep.assert_called_once()  # Tier-1 board sweep shared with --periodic
         self.assertEqual(status, 0)
         self.assertEqual(sum(1 for s in snaps if s.exists()), 3)  # vault retention applied
-        self.assertTrue((base / ".cache").exists())  # Tier 2 NOT run under apply-safe
+        self.assertTrue((base / ".vitest").exists())  # Tier 2 NOT run under apply-safe
 
 
 class CleanupPlanCliTests(unittest.TestCase):

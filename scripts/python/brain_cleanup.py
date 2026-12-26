@@ -15,7 +15,7 @@ Light pass (nightly):
   4. Empty notes — files with <50 chars of non-frontmatter content
 
 Output: `_state/cleanup-logs/<date>-brain.md` with proposals (no auto-deletion).
-Memory-curator (or operator) acts on proposals separately.
+Chrono acts on proposals separately.
 """
 
 from __future__ import annotations
@@ -117,11 +117,10 @@ def find_orphans(files: list[Path]) -> list[Path]:
     # Files referenced by name (not wiki-link) are NOT orphans:
     # - Top-level docs
     # - Model-lane identity files (CLI auto-loads them by filename)
-    # - Modes, mode-profiles, specialists (dispatched by name from routing tables)
+    # - Work type briefs
     entry_points: set[Path] = {
         VAULT_ROOT / "README.md",
         VAULT_ROOT / "CLAUDE.md",
-        VAULT_ROOT / "chrono" / "SOUL.md",
         VAULT_ROOT / "chrono" / "CLAUDE.md",
         VAULT_ROOT / "chrono" / "current.md",
         VAULT_ROOT / "shared" / "protocol.md",
@@ -131,11 +130,8 @@ def find_orphans(files: list[Path]) -> list[Path]:
     for d in (VAULT_ROOT / "departments").iterdir() if (VAULT_ROOT / "departments").is_dir() else []:
         for name in ("LEAD.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "current.md", "memory.md"):
             entry_points.add(d / name)
-        # All specialists in this namespace's specialists/ dir
-        for spec in (d / "specialists").glob("*.md") if (d / "specialists").is_dir() else []:
-            entry_points.add(spec)
-    # All shared modes, mode-profiles, specialists, mailbox templates
-    for sub in ("modes", "mode-profiles", "specialists", "mailbox"):
+    # The dispatcher loads shared work type briefs and mailbox templates.
+    for sub in ("specialists", "mailbox"):
         sub_dir = VAULT_ROOT / "shared" / sub
         if sub_dir.is_dir():
             for f in sub_dir.rglob("*.md"):

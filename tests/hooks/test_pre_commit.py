@@ -106,6 +106,37 @@ class PreCommitLeakGuardTests(unittest.TestCase):
                 self.assertNotEqual(blocked.returncode, 0)
                 self.assertIn("BLOCKED", blocked.stderr)
 
+    def test_oversized_render_is_refused_and_the_ceiling_itself_passes(self) -> None:
+        """Q5: judged on the STAGED blob, case-insensitively, renders only."""
+        ceiling = HOOK_DEFINITIONS["MAX_RENDER_BYTES"]
+        cases = (
+            ("media/cut.MP4", ceiling + 1, True),
+            ("assets/final image.PNG", ceiling + 1, True),
+            ("sound.wav", ceiling + 1, True),
+            ("boundary.jpg", ceiling, False),
+            ("small-icon.png", 1024, False),
+            ("large-notes.txt", ceiling + 1, False),
+        )
+        for relative, size, blocked in cases:
+            with self.subTest(path=relative, size=size):
+                self._git("reset", "-q")
+                self._stage(relative, b"x" * size, force=True)
+                result = self._run_hook()
+                if blocked:
+                    self.assertNotEqual(result.returncode, 0, relative)
+                    self.assertIn("render over", result.stderr)
+                    self.assertIn("COMMIT BLOCKED", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_render_size_reads_the_staged_blob_not_the_worktree(self) -> None:
+        ceiling = HOOK_DEFINITIONS["MAX_RENDER_BYTES"]
+        self._stage("big.mov", b"x" * (ceiling + 1), force=True)
+        (self.repo / "big.mov").write_bytes(b"tiny")  # truncating the worktree hides nothing
+        blocked = self._run_hook()
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("render over", blocked.stderr)
+
     def test_normal_file_and_send_task_without_auto_snapshot_are_allowed(self) -> None:
         self._stage("normal.txt", b"normal public content\n")
         normal = self._run_hook()
@@ -273,7 +304,7 @@ class InstalledSnapshotTests(PreCommitLeakGuardTests):
             sys.path[:] = original_path
         fixture = definitions["Fixture"](self.repo)
         self._real_engine("validate_specialists")
-        self._assert_exit(0, "Total: 1  Passed: 1  Failed: 0")
+        self._assert_exit(0, "Total: 4  Passed: 4  Failed: 0")
         fixture.row[23] = "[missing-tool]"
         fixture.flush()
         self._git("add", "shared/specialist-runtime-map.tsv")
@@ -281,7 +312,7 @@ class InstalledSnapshotTests(PreCommitLeakGuardTests):
         fixture.row[23] = "[]"
         fixture.flush()
         self._git("add", "shared/specialist-runtime-map.tsv")
-        self._assert_exit(0, "Total: 1  Passed: 1  Failed: 0")
+        self._assert_exit(0, "Total: 4  Passed: 4  Failed: 0")
 
     def test_real_live_existence_payload_detects_absent_present_and_mislabelled_tools(self) -> None:
         self._real_engine("validate_capability_homes")
@@ -348,7 +379,7 @@ raise SystemExit(1 if issues else 0)
         self.assertNotIn("--only", self._calls()[-1]["argv"])
 
     def test_capability_pair_triggers_for_both_prefixes_and_blocks_each_failure(self) -> None:
-        for relative in ("shared/capabilities/project/test.md", "shared/registries/test.tsv"):
+        for relative in ("shared/capabilities/modeless/test.md", "shared/registries/test.tsv"):
             with self.subTest(path=relative):
                 self._git("reset", "-q")
                 self._clear_calls()

@@ -166,6 +166,44 @@ class SettledReconcileEmitsWatcherKeywordTests(unittest.TestCase):
         self.assertEqual(status, "complete")
 
 
+class AutoClosedLineTests(unittest.TestCase):
+    """`auto-closed <id> from`: the reconciler prints it, the watcher looks for it."""
+
+    KNOWN = [form for form in watcher_handled_keywords() if form.startswith("auto-closed ")]
+
+    def test_every_auto_closed_line_in_the_reconciler_has_the_watchers_form(self) -> None:
+        printed = re.findall(
+            r'"(auto-closed \{task_id\}[^"]*)', RECONCILER_MODULE.read_text(encoding="utf-8")
+        )
+        self.assertTrue(printed)
+        for line in printed:
+            with self.subTest(line=line):
+                line = line.replace("{task_id}", "${task_id}")
+                self.assertTrue(any(line.startswith(form) for form in self.KNOWN), self.KNOWN)
+
+    def test_a_real_automatic_close_prints_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "_state"
+            registry_path = state / "active-tasks.json"
+            descriptor = fixtures.BoardReceiptSettlementTests._write_v2_descriptor(
+                state, TASK_ID, ATTEMPT_ID
+            )
+            fixtures.BoardReceiptSettlementTests._write_v2_receipt(
+                descriptor, completed_at="2026-09-22T15:27:35Z", terminal_outcome="blocked"
+            )
+            entry = fixtures.BoardReceiptSettlementTests._v2_entry(
+                TASK_ID, ATTEMPT_ID, status="blocked", mandatory_review="false", review_triggers=[],
+            )
+            registry_path.write_text(json.dumps({TASK_ID: entry}), encoding="utf-8")
+            with fixtures.BoardReceiptSettlementTests._patch_runtime(root, state, registry_path):
+                _, messages = reconciler.reconcile(TASK_ID, dry_run=False)
+            closed = json.loads(registry_path.read_text(encoding="utf-8"))[TASK_ID]
+        self.assertEqual(closed["status"], "closed")
+        forms = [form.replace("${task_id}", TASK_ID) for form in self.KNOWN]
+        self.assertTrue(any(form in message for form in forms for message in messages), messages)
+
+
 class WatcherEndToEndTests(unittest.TestCase):
     """The real bin/outbox-watcher.sh over the real reconciler.
 
@@ -219,7 +257,7 @@ class WatcherEndToEndTests(unittest.TestCase):
                 "---\n"
                 f"id: {TASK_ID}\n"
                 "to_model: claude\n"
-                "specialist: backend-engineer\n"
+                "specialist: build\n"
                 "---\n\npacket body\n",
                 encoding="utf-8",
             )

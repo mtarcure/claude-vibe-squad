@@ -156,6 +156,7 @@ class ThreadCharterCapsuleTests(unittest.TestCase):
             # budget before the charter compression branch is reached.
             mock.patch.object(resume, "_archived_debt_rows", return_value=([], False)),
             mock.patch.object(resume, "open_work_items", return_value=[]),
+            mock.patch.object(resume, "_daily_check_lines", return_value=[]),
         ):
             return resume._render(EMPTY_VIEW, max_tokens=max_tokens)
 

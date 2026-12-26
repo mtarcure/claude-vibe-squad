@@ -5,8 +5,9 @@
 # are source namespaces and mailbox storage only.
 #
 # Usage:
-#   bash ~/Obsidian-Claude-Vibe-Squad/bin/launch-squad.sh
-#   bash ~/Obsidian-Claude-Vibe-Squad/bin/launch-squad.sh --safe  # suppress warning + skip doctor; permissions unchanged
+#   bash bin/launch-squad.sh
+#   bash bin/launch-squad.sh --safe  # suppress warning and skip doctor without changing permissions
+#   bash bin/launch-squad.sh --restart-watchers  # replace only the watchers and the status bar helper
 #
 # After launch:
 #   tmux attach -t squad     # attach to the session
@@ -41,7 +42,7 @@ DAEMON_PLIST="${LAUNCHAGENTS_DIR}/${DAEMON_LABEL}.plist"
 # background launchd job a precondition for running the product at all.
 #
 #   0                  loaded and verified against the plist this checkout owns
-#   DAEMON_ABSENT_RC   no daemon is installed; the launch continues without it
+#   DAEMON_ABSENT_RC   disabled or missing, so the launch continues without it
 #   anything else      a fault, and the launch still stops
 #
 # The faults stay fatal on purpose. Each of them -- a foreign plist, an
@@ -83,6 +84,11 @@ daemon_loaded_plist_path() {
 }
 
 ensure_daemon_loaded() {
+    # The local web server is hidden (2026-12-23): it answered an empty list to
+    # one caller, the status bar. Not started or adopted unless SQUAD_DAEMON=1.
+    if [[ "${SQUAD_DAEMON:-0}" != "1" ]]; then
+        return "${DAEMON_ABSENT_RC}"
+    fi
     local launchd_domain service_target bootstrap_rc attempt live want
     local verify_attempts="${SQUAD_DAEMON_VERIFY_ATTEMPTS:-20}"
     local verify_delay="${SQUAD_DAEMON_VERIFY_DELAY:-0.1}"
@@ -122,15 +128,8 @@ ensure_daemon_loaded() {
     fi
 
     if [[ ! -f "${DAEMON_PLIST}" ]]; then
-        # Not an error. Said once, here, and nowhere else: no other squad
-        # subcommand reaches this function, so an operator who never wants the
-        # daemon is not nagged by `squad status`, `squad doctor` or `squad attach`.
-        echo "NOTICE: the optional launchd daemon is not installed — continuing without it."
-        echo "        It adds two things: the live daemon/lane segment in the tmux status"
-        echo "        bar, and the documented POST /mcp/<server>/<tool> HTTP bridge."
-        echo "        Board dispatch, the outbox watcher, the reconciliation sweep and the"
-        echo "        Chrono coordinator do not use it. See docs/install/daemon.md."
-        echo "        Add it whenever you want it:  bash bin/install-routines.sh --daemon-only"
+        echo "SQUAD_DAEMON=1 requested the optional daemon, but ${DAEMON_PLIST} is missing."
+        echo "Continuing without it."
         return "${DAEMON_ABSENT_RC}"
     fi
     if LC_ALL=C grep -Eq '__[A-Z][A-Z0-9_]*__' "${DAEMON_PLIST}"; then
@@ -181,13 +180,15 @@ if [[ "${SQUAD_DAEMON_ENSURE_ONLY:-0}" == "1" ]]; then
 fi
 
 WATCHER_FLEET_CHILD=0
+RESTART_WATCHERS=0
 for arg in "$@"; do
     case "$arg" in
         --safe) SQUAD_UNSAFE_AUTONOMY=0 ;;
         --autonomous|--unsafe) SQUAD_UNSAFE_AUTONOMY=1 ;;
+        --restart-watchers) RESTART_WATCHERS=1 ;;
         --watcher-fleet-child) WATCHER_FLEET_CHILD=1 ;;
         --help|-h)
-            sed -n '2,18p' "$0"
+            sed -n '2,19p' "$0"
             exit 0
             ;;
     esac
@@ -320,6 +321,8 @@ if [[ "$WATCHER_FLEET_CHILD" == 1 ]]; then
     exit 0
 fi
 
+# A watcher-only restart must not bootstrap the daemon.
+if [[ "$RESTART_WATCHERS" == 0 ]]; then
 # Show the first-run autonomous warning here, but do NOT write its sentinel here.
 # The sentinel attests that a first autonomous launch was acknowledged AND made
 # it through every pre-flight gate below. Written at this point it would attest a
@@ -333,8 +336,8 @@ if [[ "${SQUAD_UNSAFE_AUTONOMY}" == "1" ]] && [[ ! -f "${FIRST_RUN_SENTINEL}" ]]
     FIRST_RUN_ACK_PENDING=1
     echo "WARNING: launching autonomous daily-driver profile."
     echo "Board-spawned CLI permissions are fixed by the controller ABI; --safe does not change them."
-    echo "Use 'squad up --safe' only to suppress this warning and skip the pre-flight doctor check."
-    echo "Run 'squad doctor' first if this is a fresh install."
+    echo "Use 'bin/squad up --safe' only to suppress this warning and skip the pre-flight doctor check."
+    echo "Run 'bin/squad doctor' first if this is a fresh install."
     echo ""
 fi
 
@@ -446,7 +449,7 @@ if [[ "${SQUAD_UNSAFE_AUTONOMY}" == "1" ]] \
             printf '%s\n' "${doctor_report}" | tail -40
             echo ""
         fi
-        echo "Investigate: squad doctor   |   Override: SQUAD_SKIP_DOCTOR=1 squad up"
+        echo "Investigate: bin/squad doctor   |   Override: SQUAD_SKIP_DOCTOR=1 bin/squad up"
         exit 1
     fi
 fi
@@ -465,6 +468,8 @@ fi
 if [[ "${SQUAD_PREFLIGHT_ONLY:-0}" == "1" ]]; then
     exit 0
 fi
+
+fi  # normal launch preflight
 
 # --- Live status poller ----------------------------------------------------
 # Background job: polls the daemon once/sec and writes /tmp/vs-*.status files
@@ -491,7 +496,25 @@ fi
 # died two seconds ago is still fresh), which is why liveness is settled by
 # finding the real process, never by the mtime alone.
 VS_LANE_STATUS_STATUS_DIR="${VIBESQUAD_STATUS_DIR:-/tmp}"
-VS_LANE_STATUS_PIDFILE="${VS_LANE_STATUS_STATUS_DIR}/vs-lane-status.pid"
+# The status FILES stay in /tmp: the poller rewrites every one each second, so a
+# temp sweep costs at most one tick, and the tmux formats read them there. The
+# PIDFILE is written once per spawn and is the only record `squad stop` reaps by,
+# so a /tmp sweep or reboot cleanup that removed it orphaned the poller. By
+# default it now lives under this root's _state/runtime. That also scopes it to
+# VAULT_ROOT like the identity check, where /tmp was shared by every checkout.
+# An explicit VIBESQUAD_STATUS_DIR still holds both, so isolated runs stay isolated.
+# BEGIN status-poller pidfile path
+# Kept byte-identical in bin/launch-squad.sh (the only writer), bin/squad-stop.sh
+# and bin/doctor.sh; scripts/python/tests/test_watcher_status_dir.py fails on drift.
+# shellcheck disable=SC2034
+if [[ -n "${VIBESQUAD_STATUS_DIR:-}" ]]; then
+    VS_LANE_STATUS_PIDFILE="${VIBESQUAD_STATUS_DIR}/vs-lane-status.pid"
+    VS_LANE_STATUS_LEGACY_PIDFILE=""
+else
+    VS_LANE_STATUS_PIDFILE="${VAULT_ROOT}/_state/runtime/status-poller/vs-lane-status.pid"
+    VS_LANE_STATUS_LEGACY_PIDFILE="/tmp/vs-lane-status.pid"
+fi
+# END status-poller pidfile path
 # pid_is_vs_lane_status_poller(): the exact positional argv check, shared with
 # bin/squad-stop.sh's reaper so the launcher can never adopt a process the
 # stopper would then refuse to kill.
@@ -525,7 +548,7 @@ source "${VAULT_ROOT}/shared/process-identity.sh" || {
 # LAUNCH_LOCK, so two near-simultaneous launches can both reach the spawn.
 write_vs_lane_status_pidfile() {
     local pid="$1" staged
-    mkdir -p "$VS_LANE_STATUS_STATUS_DIR" || return 1
+    mkdir -p "$(dirname -- "$VS_LANE_STATUS_PIDFILE")" || return 1
     staged="$(mktemp "${VS_LANE_STATUS_PIDFILE}.XXXXXX")" || return 1
     printf '%s\n' "$pid" > "$staged" || { rm -f "$staged"; return 1; }
     mv -f "$staged" "$VS_LANE_STATUS_PIDFILE" || { rm -f "$staged"; return 1; }
@@ -557,7 +580,7 @@ vs_lane_status_warn_stranded_pollers() {
         [[ -n "$p" ]] && stranded+=("$p")
     done < <(find_live_vs_lane_status_pollers)
     [[ "${#stranded[@]}" -gt 0 ]] || return 0
-    echo "WARNING: ${#stranded[@]} live status poller(s) (${stranded[*]}) are being replaced (${reason}); they stay running and UNTRACKED, so 'squad stop' will not reap them. Kill them by PID: kill ${stranded[*]}" >&2
+    echo "WARNING: ${#stranded[@]} live status poller(s) (${stranded[*]}) are being replaced (${reason}); they stay running and UNTRACKED, so 'bin/squad stop' will not reap them. Kill them by PID: kill ${stranded[*]}" >&2
 }
 
 vs_lane_status_poller_alive() {
@@ -602,32 +625,52 @@ vs_lane_status_poller_alive() {
         # Could not record it, but it is provably alive, so a second one would
         # still be a duplicate. Report alive and name the PID: an untrackable
         # poller is the operator's to reap, not a reason to leak another.
-        echo "WARNING: could not write ${VS_LANE_STATUS_PIDFILE}; live poller ${live_pollers[0]} stays untracked and 'squad stop' will not reap it." >&2
+        echo "WARNING: could not write ${VS_LANE_STATUS_PIDFILE}; live poller ${live_pollers[0]} stays untracked and 'bin/squad stop' will not reap it." >&2
     fi
     return 0
 }
+
+# --restart-watchers replaces the poller too: an old copy would go on running the code from
+# before an update. As in `squad stop`, only the PID in our own pidfile is signalled, and only
+# right after the identity check. Answers like vs_lane_status_poller_alive: 1 = start one below.
+replace_vs_lane_status_poller() {
+    local pid
+    # No session, no status bar: a poller started now would only be left behind.
+    tmux has-session -t "$SESSION" 2>/dev/null || return 0
+    if ! vs_lane_status_pidfile_names_live_poller; then
+        if pidfile_alive "$VS_LANE_STATUS_PIDFILE"; then
+            echo "WARNING: left PID $(cat "$VS_LANE_STATUS_PIDFILE") alone: ${VS_LANE_STATUS_PIDFILE} names it, but it is not this squad's status bar helper." >&2
+        fi
+        # As any launch does: put an untracked one on record, or report that none runs.
+        vs_lane_status_poller_alive || return $?
+    fi
+    pid="$(cat "$VS_LANE_STATUS_PIDFILE" 2>/dev/null)"
+    pid_is_vs_lane_status_poller "$pid" || return 0
+    echo "Replacing the status bar helper (PID ${pid})."
+    kill "$pid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        sleep 0.2
+        pid_is_vs_lane_status_poller "$pid" || return 1
+    done
+    kill -KILL "$pid" 2>/dev/null
+    return 1
+}
 vs_lane_status_poller_rc=0
-vs_lane_status_poller_alive || vs_lane_status_poller_rc=$?
+if [[ "${RESTART_WATCHERS:-0}" == 0 ]]; then
+    vs_lane_status_poller_alive || vs_lane_status_poller_rc=$?
+else
+    replace_vs_lane_status_poller || vs_lane_status_poller_rc=$?
+fi
 if [[ "$vs_lane_status_poller_rc" -gt 1 ]]; then
     echo "FATAL: refusing to replace or adopt a status poller without a trustworthy freshness timestamp." >&2
     exit 1
 fi
 if [[ "$vs_lane_status_poller_rc" -eq 1 ]]; then
-    # The poller needs one of two sources, and picking the wrong one is silent.
-    # Its HTTP mode opens with `: "${VIBESQUAD_DAEMON_TOKEN:?...}"`, so with no
-    # token it exits at that guard the instant it starts -- under `nohup
-    # >/dev/null`, where nobody sees it -- and /tmp/vs-daemon.status is never
-    # written, leaving the status bar's daemon segment BLANK. Blank reads as
-    # "fine". A fresh clone has no secrets file and therefore no token, so that
-    # is the default a new user would have got.
-    #
-    # Ask whether the token exists WITHOUT capturing it, then, only on the HTTP
-    # branch, extract it in a second subshell. That preserves the original
-    # property exactly: the token is scoped by an inline command prefix to the
-    # poller process, and never enters this launcher's memory or env, let alone
-    # the panes that inherit it -- API keys have leaked into terminal titles
-    # through that path before. NEVER source the whole secrets file here.
-    if zsh -c 'source "$HOME/.config/shell/secrets.zsh" 2>/dev/null; [[ -n "${VIBESQUAD_DAEMON_TOKEN:-}" ]]'; then
+    # Hidden and fixture modes use local files only. Read the token only
+    # for an explicitly requested HTTP poller, scoped to its child process.
+    if [[ "${VS_DAEMON_POLL:-0}" != "1" || -n "${VS_DAEMON_TASKS_FILE:-}" ]]; then
+        nohup bash "${VAULT_ROOT}/bin/vs-lane-status.sh" >/dev/null 2>&1 &
+    elif zsh -c 'source "$HOME/.config/shell/secrets.zsh" 2>/dev/null; [[ -n "${VIBESQUAD_DAEMON_TOKEN:-}" ]]'; then
         VIBESQUAD_DAEMON_TOKEN="$(zsh -c 'source "$HOME/.config/shell/secrets.zsh" 2>/dev/null; printf %s "${VIBESQUAD_DAEMON_TOKEN:-}"')" \
             nohup bash "${VAULT_ROOT}/bin/vs-lane-status.sh" >/dev/null 2>&1 &
     else
@@ -648,7 +691,7 @@ if [[ "$vs_lane_status_poller_rc" -eq 1 ]]; then
     # orphan window on the common path while the rare path was safe.
     VS_LANE_STATUS_SPAWNED_PID=$!
     if ! write_vs_lane_status_pidfile "$VS_LANE_STATUS_SPAWNED_PID"; then
-        echo "WARNING: spawned status poller ${VS_LANE_STATUS_SPAWNED_PID} could not be recorded in ${VS_LANE_STATUS_PIDFILE}; it is running UNTRACKED and 'squad stop' will not reap it. Kill it by PID: kill ${VS_LANE_STATUS_SPAWNED_PID}" >&2
+        echo "WARNING: spawned status poller ${VS_LANE_STATUS_SPAWNED_PID} could not be recorded in ${VS_LANE_STATUS_PIDFILE}; it is running UNTRACKED and 'bin/squad stop' will not reap it. Kill it by PID: kill ${VS_LANE_STATUS_SPAWNED_PID}" >&2
     fi
     disown 2>/dev/null || true
 fi
@@ -745,9 +788,8 @@ apply_squad_globals() {
     #
     # Palette: colour213 magenta questions, colour74 cyan accent, colour252
     # near-white, colour240 dim, colour214 amber, colour234/233 bg.
-    tmux set-option -g status on
+    tmux set-option -g status on                      # one row; the hints moved to C-b g
     tmux set-option -g status-position bottom
-    tmux set-option -g status 1                       # one row; the hints moved to C-b g
     tmux set-option -g status-interval 5
     tmux set-option -g status-style      'fg=colour252,bg=colour234'
     tmux set-option -g status-left-length 60
@@ -907,7 +949,7 @@ acquire_dir_lock() {
             # age would send the operator hunting a process that isn't there.
             if [[ ! -d "$lock_dir" ]]; then
                 echo "ERROR: ${label} (${lock_dir}) could not be CREATED after ${waited}s: mkdir keeps failing and the directory does not exist." >&2
-                echo "This is not a held lock. Check that $(dirname -- "$lock_dir") is writable by this user (one 'sudo squad up' is enough to leave it root-owned) and that the disk is not full." >&2
+                echo "This is not a held lock. Check that $(dirname -- "$lock_dir") is writable by this user (one 'sudo bin/squad up' is enough to leave it root-owned) and that the disk is not full." >&2
                 return 1
             fi
             if mtime="$(file_mtime_epoch "$lock_dir")"; then
@@ -1307,11 +1349,11 @@ ensure_watcher_fleet() (
         trap - EXIT HUP INT TERM
         return "$rc"
     fi
-    if watcher_fleet_healthy; then
+    if [[ "$RESTART_WATCHERS" == 0 ]] && watcher_fleet_healthy; then
         echo "Watcher fleet already healthy; no restart needed."
         watcher_fleet_report
     else
-        echo "Watcher fleet unhealthy; performing deterministic watcher-only repair."
+        echo "Replacing the watcher fleet."
         stop_watcher_fleet || rc=$?
         if [[ "$rc" -eq 0 ]]; then
             start_watcher_fleet || rc=$?
@@ -1331,6 +1373,15 @@ ensure_watcher_fleet() (
     return "$rc"
 )
 
+if [[ "$RESTART_WATCHERS" == 1 ]]; then
+    if [[ "${SQUAD_SKIP_WATCHER_FLEET:-0}" == 1 ]]; then
+        echo "ERROR: watcher management disabled" >&2
+        exit 1
+    fi
+    ensure_watcher_fleet
+    exit $?
+fi
+
 # --- LAUNCH_LOCK: serialize the has-session decision + session creation ----
 # This is the actual fix for the duplicate-Chrono race: without it, two
 # concurrent `squad up` runs both observe "no session yet" from `has-session`
@@ -1343,7 +1394,7 @@ ensure_watcher_fleet() (
 # highest-risk item in this remediation): LAUNCH_LOCK is always acquired
 # BEFORE WATCHER_FLEET_LOCK (below, inside ensure_watcher_fleet) and is always
 # released before this process can block on anything interactive --
-# `tmux attach` or the "Attach now?" prompt at the very end of a fresh launch.
+# `tmux attach` or the "Open it now?" prompt at the very end of a fresh launch.
 # Holding it through an attached operator's whole terminal session would
 # strand every other concurrent `squad up` for as long as that terminal stays
 # open. Never acquire WATCHER_FLEET_LOCK first and then try for LAUNCH_LOCK --
@@ -1544,6 +1595,9 @@ if ! tmux new-session -d -s "${SESSION}" -n "chrono" -c "${VAULT_ROOT}/chrono"; 
     exit 1
 fi
 apply_squad_globals
+# Drop paid-provider API keys from the tmux global environment so a hand-started
+# `claude` in a new pane cannot inherit them (the launch paths strip them already).
+"${VAULT_ROOT}/bin/scrub-tmux-provider-env.sh" >/dev/null || true
 
 # Per-pane log dir — pipe-pane writes pane stdout here for grep-able audit
 TMUX_LOG_DIR="${VAULT_ROOT}/_state/tmux-logs"
@@ -1645,7 +1699,7 @@ tmux send-keys -t "${SESSION}:chrono" "${PATH_PREFIX}" C-m
 tmux send-keys -t "${SESSION}:chrono" "${MEDIA_AUTH_PREFIX}" C-m
 tmux send-keys -t "${SESSION}:chrono" 'export CHRONO_VAULT_CLEARANCE=restricted' C-m
 # vs-welcome.sh clears, prints the coordinator greeting, then execs claude with
-# acceptEdits + opus + effort xhigh + --add-dir (keeps OPENAI_API_KEY for media).
+# bypassPermissions + opus + effort high + --add-dir (keeps OPENAI_API_KEY for media).
 #
 # LIFE-03b: record the coordinator's numeric exit CODE/SIGNAL. vs-welcome.sh
 # tees claude's stderr into a per-session capture file, but it `exec`s claude,
@@ -1837,35 +1891,24 @@ tmux select-pane -t "${SESSION}:chrono.0"
 # rejected that. One writer, one home (CLAUDE.md rule 10): the coordinator itself.
 
 # Session creation is fully converged -- release LAUNCH_LOCK now, before the
-# interactive "Attach now?" prompt / `tmux attach` below, so a waiting
+# interactive "Open it now?" prompt / `tmux attach` below, so a waiting
 # concurrent `squad up` is freed as soon as it is safe to do so rather than
 # for the rest of this operator's terminal session.
 release_launch_lock
 
-echo "✓ Session '${SESSION}' created:"
-echo "  0: chrono     (Coordinator + live dashboard sidebar)"
-echo "  5: ${WATCHERS_WIN} (1 consolidated outbox watcher, all ${#COMPATIBILITY_NAMESPACES[@]} namespaces + reconciliation sweep)"
-echo "  (per-model lane windows retired — specialists run as fresh board-spawned CLIs per task)"
-echo ""
-echo "Board dispatch is the default: specialists spawn as fresh capability-scoped CLIs per task."
-echo "Chrono window has the live dashboard sidebar. Toggle off: bin/sidebar-off.sh"
-if [[ "${DAEMON_PRESENT}" == "0" ]]; then
-    echo "Running WITHOUT the optional daemon: the status bar reads '● daemon offline' and the"
-    echo "documented HTTP tool bridge is unavailable. Everything above is unaffected."
-fi
-echo ""
-echo "To attach now:           tmux attach -t ${SESSION}"
-echo "To detach (keep alive):  Ctrl-b + d"
-echo "To stop daemon + session: bin/squad down"
-echo "To kill only the session: tmux kill-session -t ${SESSION}  (daemon keeps running)"
-echo "Skip first-run warning + doctor gate: bin/squad up --safe (permissions unchanged)"
-echo "Pre-trust Codex MCPs:    SQUAD_TRUST_CODEX_MCPS=1 bash bin/launch-squad.sh"
+# What the owner sees at the end of a start. Nothing here is read by a program.
+echo "✓ Vibe Squad is running: Chrono and the board."
+_phone=""
+IFS= read -r _phone 2>/dev/null < "${VAULT_ROOT}/_state/chrono/remote-control" || true
+[[ -z "${_phone}" ]] || echo "  On your phone: ${_phone}"
+echo "  bin/squad stop   bin/squad restart   bin/squad doctor"
+[[ "${DAEMON_PRESENT}" != "0" || "${SQUAD_DAEMON:-0}" != "1" ]] || echo "  The local web server was asked for and did not start: bin/squad doctor"
 echo ""
 # Only prompt when run interactively. Without a tty (automated restart via
 # `squad stop && squad up`, a background/detached launch), `read` blocks forever
 # and the launcher never returns — the classic "restart didn't restart" hang.
 if [[ -t 0 ]]; then
-    read -p "Attach now? (y/n) " -n 1 -r
+    read -p "Open it now? (y/n) " -n 1 -r
     echo ""
     if [[ "$REPLY" =~ ^[Yy]$ ]]; then
         tmux attach -t "${SESSION}"

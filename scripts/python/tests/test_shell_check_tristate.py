@@ -19,6 +19,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dispatch_checkout import normal_checkout_root  # noqa: E402
 import doctor_fixture  # noqa: E402
+from public_checkout import is_withheld  # noqa: E402
 
 # See dispatch_checkout: send-task.sh refuses to dispatch from a linked
 # worktree, and that refusal runs before the guards this suite tests -- so
@@ -103,7 +104,7 @@ class GraduationScanTriStateTest(unittest.TestCase):
                 "ts": now,
                 "routine_signature": "same-routine",
                 "engagement_id": f"engagement-{index}",
-                "specialist": "devops-engineer",
+                "specialist": "build",
             }
             for index in range(3)
         ]
@@ -375,6 +376,7 @@ class DispatchToolkitTriStateTest(unittest.TestCase):
         self.assertIn("FAIL: 1 mismatch(es) found", result.stdout)
 
 
+@unittest.skipIf(is_withheld("tools/wsguard/verify.sh"), "Private write-scope reproduction fixtures are not published")
 class WriteScopeGuardTriStateTest(unittest.TestCase):
     def make_repro(self, body: str) -> Path:
         path = Path(self.temporary.name) / "repro.sh"
@@ -389,15 +391,7 @@ class WriteScopeGuardTriStateTest(unittest.TestCase):
         shutil.copytree(ROOT / "tools/wsguard/fixtures", fixtures)
         for packet in fixtures.glob("*.md"):
             source = packet.read_text(encoding="utf-8")
-            self.assertNotIn("reviews:", source, packet)
-            packet.write_text(
-                source.replace(
-                    "direct_lane_work_allowed: true\n",
-                    "direct_lane_work_allowed: true\nreviews: none\n",
-                    1,
-                ),
-                encoding="utf-8",
-            )
+            self.assertIn("reviews: none\n", source, packet)
 
         verifier_source = (ROOT / "tools/wsguard/verify.sh").read_text(
             encoding="utf-8"
@@ -411,6 +405,12 @@ class WriteScopeGuardTriStateTest(unittest.TestCase):
             'find "$REPRO_LOG" -type f -delete',
             1,
         )
+        self.full_disk = temporary_root / "bin"
+        self.full_disk.mkdir()
+        (self.full_disk / "df").write_text(
+            "#!/bin/sh\necho Filesystem 1M-blocks Used Available Capacity Mounted\necho disk 460000 430000 30000 94% /\n",
+            encoding="utf-8")
+        (self.full_disk / "df").chmod(0o755)
         self.verifier = temporary_root / "verify.sh"
         self.verifier.write_text(verifier_source, encoding="utf-8")
 
@@ -422,8 +422,11 @@ class WriteScopeGuardTriStateTest(unittest.TestCase):
             self.verifier,
             # C1/C3 must reach the write-scope guard before C4's tri-state
             # result is meaningful, including in a detached CI checkout.
+            # The disk is always nearly full here: that notice is not this guard's business
+            # (2026-12-24: below 40 GB free, a good landing was refused over it).
             env={"WSGUARD_REPRO_UNDER_TEST": str(repro),
-                 "SQUAD_BASE_BRANCH": "v2"},
+                 "SQUAD_BASE_BRANCH": "v2",
+                 "PATH": f"{self.full_disk}:{os.environ['PATH']}"},
         )
 
     def test_completed_silent_twin_passes(self):

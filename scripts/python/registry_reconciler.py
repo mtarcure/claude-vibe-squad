@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # registry_reconciler is loaded both as a script (scripts/python on sys.path[0])
 # and via importlib.spec_from_file_location (e.g. bin/review-loop-guard-selftest.py),
@@ -44,10 +44,6 @@ VAULT_ROOT = resolve_vault_root()
 STATE_DIR = Path(os.environ.get("STATE_DIR", VAULT_ROOT / "_state"))
 REGISTRY_PATH = STATE_DIR / "active-tasks.json"
 CHRONO_QUEUE_PATH = STATE_DIR / "chrono-queue.md"
-LONG_RUNNING_NOTED_DIR = STATE_DIR / "long-running-noted"
-LONG_RUNNING_MIN_AGE = timedelta(minutes=15)
-LONG_RUNNING_DEBOUNCE = timedelta(minutes=15)
-LONG_RUNNING_STALE_AGE = timedelta(hours=12)
 SQUAD_SESSION = os.environ.get("SQUAD_SESSION", "squad")
 TMUX_BIN = os.environ.get("TMUX_BIN", "tmux")
 CHRONO_TMUX_TARGET = os.environ.get("CHRONO_TMUX_TARGET", f"{SQUAD_SESSION}:chrono")
@@ -436,14 +432,343 @@ def _prune_completed_digest_markers() -> None:
         pass
 
 
+# --- Pane input-state probe and verified submission -------------------------
+# THE one implementation of "put a notice into the coordinator's input box".
+# `nudge_chrono` below and `bin/outbox-watcher.sh` (which reaches it through
+# `registry_reconciler.py --type-notice`) both send through `type_notice`; the
+# shell no longer carries a copy. A successful `tmux send-keys` proves
+# keystrokes reached the pane, NOT that the CLI accepted and submitted them.
+# Measured 2026-10-31 on a real Claude Code CLI (2.1.316, private tmux server):
+#   * dialog open (the /model picker): the text is dropped and the trailing
+#     Enter CONFIRMS the highlighted option;
+#   * operator draft in the box: the notice is appended to it and both submit;
+#   * tmux copy-mode: tmux swallows the text.
+# Every one of those returned 0 from both send-keys calls.
+#
+# From then until 2026-12-23 the probe never once recognised the real window (all
+# 5,266 receipts said `unknown`): Claude Code puts a non-breaking space after the
+# sign, can write a sign or the session's name into the frame line, and since then
+# writes its dialog footers in lower case. Measured again on 2.1.357; the screens
+# are in test_registry_reconciler_notify.py.
+CHRONO_PROMPT_GLYPH_DEFAULT = "❯"
+# The sign of Claude Code's shell mode: whatever is typed there runs as a command.
+CHRONO_SHELL_GLYPH = "!"
+_DIALOG_MARKER_RE = re.compile(
+    r"\b(esc to (cancel|exit|close|go back)"
+    r"|enter to (confirm|select|set|save|use|continue|return)"
+    r"|to navigate|showing detailed transcript)\b",
+    re.IGNORECASE,
+)
+_RULE_CHARACTERS = frozenset("─━═-")
+# A half-typed message holds a notice back this long; then it is set aside with
+# Claude Code's own stash key, the notice is sent, and the message comes back. A
+# screen we cannot read gets the same time to become one we can.
+DRAFT_MAX_WAIT = timedelta(minutes=10)
+# Nobody may have touched the keyboard this recently when that happens.
+DRAFT_QUIET_SECONDS = 60
+STASH_KEY = "C-s"
+# Ctrl+G in Claude Code opens the message in one of these. On macOS nano is pico.
+EDITORS = frozenset({"vi", "vim", "nvim", "nano", "pico", "emacs"})
+PANE_READY = "ready"
+PANE_UNKNOWN = "unknown"
+# Delivery outcomes of `type_notice`.
+SEND_DELIVERED = "delivered"
+SEND_DEFERRED = "deferred"  # pane not safe to type into: NOTHING was typed
+SEND_UNVERIFIED = "unverified"  # typed, but submission could not be proven
+SEND_FAILED = "failed"  # a tmux call failed
+DELIVERY_VERIFIED = "submitted-verified"
+DELIVERY_UNVERIFIED = "sent-unverified"
+TYPE_NOTICE_EXIT_CODES = {
+    SEND_DELIVERED: 0,
+    SEND_FAILED: 1,
+    SEND_DEFERRED: 3,
+    SEND_UNVERIFIED: 4,
+}
+
+
+class PaneSend(NamedTuple):
+    outcome: str
+    delivery: str = ""  # DELIVERY_* when delivered, else empty
+    pane_state: str = PANE_UNKNOWN
+
+
+def _env_number(name: str, default: float) -> float:
+    """A non-negative number from the environment; anything else is the default."""
+    raw = os.environ.get(name, "")
+    return float(raw) if re.fullmatch(r"[0-9]+(\.[0-9]+)?", raw) else default
+
+
+def _tmux(*args: str) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(
+        [TMUX_BIN, *args], capture_output=True, text=True, errors="replace", timeout=5
+    )
+
+
+def _is_input_rule(line: str) -> bool:
+    """A frame line: line characters at both ends and for at least half of it.
+
+    It may carry a sign or the session's name.
+    """
+    line = line.rstrip()
+    return (
+        len(line) >= 8
+        and line[0] in _RULE_CHARACTERS
+        and line[-1] in _RULE_CHARACTERS
+        and 2 * sum(character in _RULE_CHARACTERS for character in line) >= len(line)
+    )
+
+
+def _squash(text: str) -> str:
+    """Text without any white space: a narrow window breaks a notice anywhere."""
+    return "".join(text.split())
+
+
+def _input_box(lines: list[str]) -> tuple[int, int | None] | None:
+    """The input box as (first line, closing frame line or None), or None.
+
+    It is a sign and a space directly under a frame line; the newest one within
+    the last 40 lines wins (history echoes use the sign too). The space may be a
+    normal or a non-breaking one, and tmux cuts a normal one off an empty line.
+    """
+    glyph = os.environ.get("CHRONO_PROMPT_GLYPH") or CHRONO_PROMPT_GLYPH_DEFAULT
+    starts = tuple(sign + space for sign in (glyph, CHRONO_SHELL_GLYPH) for space in (" ", "\u00a0"))
+    count = len(lines)
+    for index in range(count - 1, max(count - 41, 0), -1):
+        if f"{lines[index]} ".startswith(starts) and _is_input_rule(lines[index - 1]):
+            return index, next((j for j in range(index + 1, count) if _is_input_rule(lines[j])), None)
+    return None
+
+
+def _editor_in_front(tty: str) -> bool:
+    """Is a text editor open in the window with this terminal?
+
+    tmux's `#{pane_current_command}` cannot tell: Claude Code starts the editor in
+    its own process group, and tmux then goes on naming Claude (measured on 2.1.357).
+    So look at every program in the terminal's foreground, a "+" in the ps state.
+    """
+    listing = subprocess.run(
+        ["ps", "-t", tty.removeprefix("/dev/"), "-o", "stat=", "-o", "comm="],
+        capture_output=True, text=True, errors="replace", timeout=5,
+    )
+    rows = (line.split(None, 1) for line in (listing.stdout or "").splitlines())
+    return any(len(row) == 2 and "+" in row[0] and Path(row[1].strip()).name in EDITORS for row in rows)
+
+
+def pane_input_state(pane_id: str, head: str = "") -> str:
+    """Classify what owns the coordinator pane's keyboard right now.
+
+    ``ready``      an input box is on screen and the cursor sits on its empty
+                   first line -- the only state it is safe to type a notice into
+    ``mode``       a tmux mode (copy-mode...) is active: keys go to tmux, not the app
+    ``draft``      the box holds text the operator is writing
+    ``draft-ours`` the box holds OUR notice (``head`` is its first 40 chars): the
+                   Enter was swallowed, and only this state may be answered with
+                   another Enter
+    ``dialog``     a dialog/picker/question owns the keyboard: text is dropped and
+                   Enter confirms whatever is highlighted
+    ``editor``     a text editor is open in the window: a notice would land in its
+                   text or run as its commands
+    ``away``       the box is on screen but the cursor is not in it, and no dialog
+                   names itself: wait, but not for ever (`type_notice`)
+    ``unknown``    the UI is not recognised or a probe failed: wait the same way, and
+                   never claim verification
+
+    Keyed on the CURSOR, not on screen text: Claude Code parks the terminal cursor
+    on the input line (column 2, after the prompt glyph) only while that line is
+    live. Measured on 2.1.316: idle cx=2; draft cx>2; a multiline draft puts the
+    cursor on a continuation line; /help and /status dialogs put it on the
+    dialog's tab row, away from the input box. Measured on 2.1.357: the same, and
+    every dialog now replaces the box and names its keys in the footer. Known gap:
+    a draft whose cursor was moved back to its very start looks like the grey hint
+    text of an empty box, so it reads as ``ready``.
+    """
+    try:
+        probe = _tmux(
+            "display-message", "-p", "-t", pane_id,
+            "#{pane_in_mode} #{cursor_x} #{cursor_y} #{pane_tty}",
+        )
+        fields = (probe.stdout or "").split()
+        if probe.returncode != 0 or len(fields) < 3 or not all(
+            re.fullmatch(r"[0-9]+", field) for field in fields[:3]
+        ):
+            return PANE_UNKNOWN
+        mode, cursor_x, cursor_y = (int(field) for field in fields[:3])
+        if mode != 0:
+            return "mode"
+        if len(fields) > 3 and _editor_in_front(fields[3]):
+            return "editor"
+        capture = _tmux("capture-pane", "-p", "-t", pane_id)
+    except (OSError, subprocess.TimeoutExpired):
+        return PANE_UNKNOWN
+    if capture.returncode != 0:
+        return PANE_UNKNOWN
+
+    lines = (capture.stdout or "").rstrip("\n").split("\n")
+    text_column = int(_env_number("CHRONO_PROMPT_TEXT_COLUMN", 2))
+    found = _input_box(lines)
+    if found is None:
+        tail = [line.strip() for line in lines if line.strip()][-12:]
+        return "dialog" if _DIALOG_MARKER_RE.search(" ".join(tail)) else PANE_UNKNOWN
+    box, end = found
+    # Only what stands below the box: the owner's own text may name keys too.
+    footer = lines[box if end is None else end + 1:]
+    if _DIALOG_MARKER_RE.search(" ".join(line.strip() for line in footer)):
+        return "dialog"
+    if end is None or not box <= cursor_y < end:
+        return "away"
+    if cursor_y == box and cursor_x == text_column and not lines[box].startswith(CHRONO_SHELL_GLYPH):
+        return PANE_READY
+    holds = bool(head) and _squash(head) in _squash("".join(lines[box:end]))
+    return "draft-ours" if holds else "draft"
+
+
+def _signs_above_box(screen: str) -> str | None:
+    """The text right above the input box, where Claude Code puts its signs; None without a box."""
+    lines = screen.split("\n")
+    found = _input_box(lines)
+    return None if found is None else " ".join(" ".join(lines[max(found[0] - 4, 0):found[0] - 1]).split())
+
+
+def _verify_submission(pane_id: str, head: str, set_aside: bool = False) -> str:
+    """After Enter: did the notice leave the box, and is it on screen?
+
+    Returns DELIVERY_VERIFIED when both hold, DELIVERY_UNVERIFIED when it left the
+    box but is not in sight (scrolled off, or a screen we do not know): typing it
+    again would only double it. Empty means it may never have been submitted.
+
+    Other text in the box proves that only after ``set_aside``, because Claude Code
+    brings a stashed draft back on submit. Otherwise, or while the draft is still
+    stashed, it may be our notice shown as "[Pasted text #1]": not sent, still owed.
+
+    A notice we can read in the box means the Enter was swallowed (the CLI's
+    paste-burst heuristics), so press Enter again -- only in that provable state,
+    never over somebody else's draft.
+    """
+    settle = _env_number("CHRONO_NOTIFY_VERIFY_SETTLE_SECONDS", 0.5)
+    attempts = int(_env_number("CHRONO_NOTIFY_SUBMIT_ATTEMPTS", 3))
+    left_box = False
+    for _ in range(attempts):
+        time.sleep(settle)
+        state = pane_input_state(pane_id, head)
+        left_box = state in (PANE_READY, PANE_UNKNOWN)
+        if state == PANE_READY or (state == "draft" and set_aside):
+            screen = _tmux("capture-pane", "-p", "-t", pane_id)
+            text = (screen.stdout or "") if screen.returncode == 0 else ""
+            if state == "draft":
+                signs = _signs_above_box(text)
+                left_box = signs is not None and "draft stashed" not in signs
+            if left_box and _squash(head) in _squash(text):
+                return DELIVERY_VERIFIED
+        elif state == "draft-ours":
+            if _tmux("send-keys", "-t", pane_id, "Enter").returncode != 0:
+                return ""
+    return DELIVERY_UNVERIFIED if left_box else ""
+
+
+def _set_draft_aside(pane_id: str) -> bool:
+    """Stash the half-typed message in the box; True when the box is now empty.
+
+    Refuses while somebody is at the keyboard, whose next letters would land in
+    the notice; while another draft is already stashed, because Claude Code keeps
+    one and the key would throw the first away; and while a question waits behind
+    the draft, because an empty box would hand it the keyboard and our Enter.
+    """
+    clients = _tmux("list-clients", "-t", pane_id, "-F", "#{client_activity}")
+    last_keys = (clients.stdout or "").split()
+    if clients.returncode != 0 or any(
+        not last.isdigit() or time.time() - int(last) < DRAFT_QUIET_SECONDS for last in last_keys
+    ):
+        return False
+    # The signs are "draft stashed" and "Send or clear your message to answer".
+    above = _signs_above_box(_tmux("capture-pane", "-p", "-t", pane_id).stdout or "")
+    if above is None or "draft stashed" in above or "message to answer" in above:
+        return False
+    if _tmux("send-keys", "-t", pane_id, STASH_KEY).returncode != 0:
+        return False
+    for _ in range(3):
+        time.sleep(_env_number("CHRONO_NOTIFY_VERIFY_SETTLE_SECONDS", 0.5))
+        if pane_input_state(pane_id) == PANE_READY:
+            return True
+    return False
+
+
+def _bring_draft_back(pane_id: str) -> None:
+    """Undo `_set_draft_aside`, unless Claude Code already did.
+
+    It brings the draft back by itself when the notice is submitted, and a second
+    key press would then hide it again. So press only while the box is empty.
+    """
+    for _ in range(3):
+        if pane_input_state(pane_id) != PANE_READY:
+            return
+        try:
+            _tmux("send-keys", "-t", pane_id, STASH_KEY)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # the notice itself was sent; its receipt must not be lost over this
+        time.sleep(_env_number("CHRONO_NOTIFY_VERIFY_SETTLE_SECONDS", 0.5))
+
+
+def type_notice(pane_id: str, message: str, waited: timedelta = timedelta(0)) -> PaneSend:
+    """Type ``message`` into ``pane_id`` only when it is safe, and say what was proven.
+
+    Never types into a dialog, an operator draft, a text editor or a tmux mode
+    (``deferred``: nothing sent, so the caller must keep the notice owed and
+    retry). After a send into a recognised empty box it verifies the box emptied
+    and the notice is on screen. A pane whose UI is not recognised (a shell, a test
+    receiver) is typed into only after a wait and reported ``sent-unverified``; a
+    recognised pane whose submission cannot be proven is ``unverified`` and the
+    caller writes no receipt. The caller holds the notify lock, so no other
+    notifier interleaves.
+
+    ``waited`` is how long this notice has been refused. From DRAFT_MAX_WAIT on, a
+    half-typed message is set aside for it and brought back, and a pane whose UI is
+    not recognised, or whose box is without the cursor, is typed into: holding
+    notices for ever would be worse. An open question or editor is never touched.
+    """
+    head = message[:40]
+    state = pane_input_state(pane_id)
+    set_aside = False
+    try:
+        if waited >= DRAFT_MAX_WAIT:
+            if state == "draft" and _set_draft_aside(pane_id):
+                state, set_aside = PANE_READY, True
+            elif state == "away":
+                state = PANE_UNKNOWN
+        elif state == PANE_UNKNOWN:
+            return PaneSend(SEND_DEFERRED, "", state)
+        if state not in (PANE_READY, PANE_UNKNOWN):
+            return PaneSend(SEND_DEFERRED, "", state)
+        if _tmux("send-keys", "-l", "-t", pane_id, message).returncode != 0:
+            return PaneSend(SEND_FAILED, "", state)
+        # Settle delay between the text and Enter; the caller's lock stays held.
+        time.sleep(0.3)
+        if _tmux("send-keys", "-t", pane_id, "Enter").returncode != 0:
+            return PaneSend(SEND_FAILED, "", state)
+        if state != PANE_READY:
+            return PaneSend(SEND_DELIVERED, DELIVERY_UNVERIFIED, state)
+        delivery = _verify_submission(pane_id, head, set_aside)
+        return PaneSend(SEND_DELIVERED if delivery else SEND_UNVERIFIED, delivery, state)
+    except (OSError, subprocess.TimeoutExpired):
+        return PaneSend(SEND_FAILED, "", state)
+    finally:
+        if set_aside:
+            _bring_draft_back(pane_id)
+
+
 def nudge_chrono(
-    message: str, event_key: str | None = None, *, digest_events: tuple[tuple, ...] = ()
+    message: str, event_key: str | None = None, *, digest_events: tuple[tuple, ...] = (),
+    waited: timedelta = timedelta(0),
 ) -> bool:
     """Send one serialized, receipt-backed nudge to the ``chrono`` window.
 
-    The shared lock spans both tmux calls, so one notification's text cannot
-    interleave with another notification's Enter. A receipt is written only
-    after both calls succeed; concurrent/replayed senders for the same
+    The shared lock spans the state probe, the text, Enter and the submission
+    check, so one notification's text cannot interleave with another's Enter.
+    The text is typed only into an empty, normal-mode input box
+    (:func:`type_notice`, which also explains ``waited``); a pane showing anything
+    else returns False with nothing typed and no receipt, which leaves the event
+    pending for the next sweep. A receipt is written only after the submission was
+    proven (or, for an unrecognised UI typed into after the wait, honestly
+    labelled ``sent-unverified``); concurrent/replayed senders for the same
     length-prefixed event key therefore become no-ops. The caller appends the
     durable Chrono queue before entering this function.
     """
@@ -512,28 +837,26 @@ def nudge_chrono(
                 return False
             if not message.startswith(f"{CHRONO_NOTICE_PREFIX} "):
                 message = f"{CHRONO_NOTICE_PREFIX} {message}"
-            literal = subprocess.run(
-                [TMUX_BIN, "send-keys", "-l", "-t", pane_id, message],
-                capture_output=True,
-                timeout=5,
-            )
-            if literal.returncode != 0:
-                return False
-            # Match the shell fallback. The shared lock remains held across the
-            # settle delay and Enter, so no other notifier can interleave.
-            time.sleep(0.3)
-            submit = subprocess.run(
-                [TMUX_BIN, "send-keys", "-t", pane_id, "Enter"],
-                capture_output=True,
-                timeout=5,
-            )
-            if submit.returncode != 0:
+            sent = type_notice(pane_id, message, waited)
+            if sent.outcome != SEND_DELIVERED:
+                # Nothing proven: no receipt. A deferred notice (dialog, draft,
+                # editor, tmux mode) typed NOTHING; an unverified one may have landed,
+                # so the next sweep re-probes and will not type over a draft.
+                # Either way the event stays pending and the queue row stays.
+                print(
+                    f"chrono nudge not delivered: {sent.outcome} "
+                    f"(pane_state={sent.pane_state}); event stays pending: {event_key}",
+                    file=sys.stderr,
+                )
                 return False
             receipt_payload = {
                 "event_key": event_key,
                 "message_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
                 "sent_at": datetime.now(timezone.utc).isoformat(),
                 "target": pane_id,
+                # What was proven, not just that two tmux calls exited 0.
+                "delivery": sent.delivery,
+                "pane_state": sent.pane_state,
             }
             try:
                 atomic_write(
@@ -616,22 +939,26 @@ def registered_in_canonical_registry(task_id: str) -> bool:
 
 
 def emit_event(
-    status: str, task_ref: str, summary: str, nudge: str, generation: int = 1
+    status: str, task_ref: str, summary: str, nudge: str, generation: int = 1, entry: Any = None
 ) -> bool:
     # Durable-first: if queueing fails, do not type an unrecoverable nudge.
     # The queue append is VAULT_ROOT-scoped and idempotent -- it is the
     # recovery record, and withholding it would degrade replay. Only the
     # host-global page is gated (see registered_in_canonical_registry).
     append_chrono_queue(status, task_ref, notification_queue_detail(task_ref, summary, nudge), generation)
-    return deliver_event(status, task_ref, nudge)
+    return deliver_event(status, task_ref, nudge, entry=entry)
 
 
-def deliver_event(status: str, task_ref: str, nudge: str) -> bool:
+def deliver_event(
+    status: str, task_ref: str, nudge: str, entry: Any = None, waited: timedelta = timedelta(0)
+) -> bool:
     """Deliver an event whose durable queue record already exists."""
 
     if not registered_in_canonical_registry(task_ref.rsplit("/", 1)[-1]):
         return False
-    return nudge_chrono(compact_notice(status, task_ref, nudge), notification_event_key(task_ref, status))
+    return nudge_chrono(
+        compact_notice(status, task_ref, nudge, entry), notification_event_key(task_ref, status), waited=waited
+    )
 
 
 def notification_queue_detail(task_ref: str, summary: str, nudge: str) -> str:
@@ -639,10 +966,39 @@ def notification_queue_detail(task_ref: str, summary: str, nudge: str) -> str:
     return summary if not nudge or nudge == summary else f"{summary} / {nudge}"
 
 
-def compact_notice(status: str, task_ref: str, detail: str) -> str:
+_BRANCH_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def notice_ending(status: str, entry: Any = None) -> str:
+    """How the job really ended, in the words Chrono reads.
+
+    The reconciler closes finished and failed jobs alike, so "auto-closed" said
+    nothing about the result. The words are `complete`, `blocked`, or `blocked,
+    work saved on <branch>`; any other state keeps its own name. Only the text
+    changes: queue rows and receipts keep the registry status as their identity.
+    A new wording here must also be known to focus_gate.is_harness_notice.
+    """
+    state = _notification_state_token(status)
+    if not isinstance(entry, dict):
+        return state
+    if state == "auto-closed" and entry.get("closed_from_status") in ("blocked", "complete"):
+        state = entry["closed_from_status"]
+    # The same proof preserved_work_statement asks for: a named commit on a branch.
+    if (
+        state == "blocked"
+        and entry.get("terminal_receipt_evidence_status") in {"preserved", "preserved_existing", "preserved_partial"}
+        and entry.get("terminal_receipt_evidence_commit")
+    ):
+        branch = str(entry.get("terminal_receipt_evidence_ref") or "").removeprefix("refs/heads/")
+        if _BRANCH_NAME_RE.fullmatch(branch):
+            state = f"blocked, work saved on {branch}"
+    return state
+
+
+def compact_notice(status: str, task_ref: str, detail: str, entry: Any = None) -> str:
     """The pane is a signal and pointer; the queue carries unabridged detail."""
     task_id = task_ref.rsplit("/", 1)[-1]
-    state = _notification_state_token(status)
+    state = notice_ending(status, entry)
     message = f"{CHRONO_NOTICE_PREFIX} {state}: {task_id}; details: _state/chrono-queue.md."
     if "coordination requested" in detail.casefold() or state == "coordination-requested":
         message += " Coordination requested; see queue."
@@ -650,14 +1006,16 @@ def compact_notice(status: str, task_ref: str, detail: str) -> str:
 
 
 def notification_digest(events: list[tuple]) -> str:
-    counts = Counter(_notification_state_token(event[0]) for event in events)
+    """One line for many events. A seventh field, when present, is `notice_ending`."""
+    endings = [event[6] if len(event) > 6 else _notification_state_token(event[0]) for event in events]
+    # Counted by the first word only; the branch of saved work is named under `action`.
+    counts = Counter(ending.split(",", 1)[0] for ending in endings)
     statuses = ", ".join(f"{status}={count}" for status, count in sorted(counts.items()))
     action: dict[str, set[str]] = {}
     coordination = 0
-    for status, task_ref, _summary, nudge, *_rest in events:
-        state = _notification_state_token(status)
+    for (_status, task_ref, _summary, nudge, *_rest), state in zip(events, endings):
         task_id = task_ref.rsplit("/", 1)[-1]
-        if state in {"review-required", "needs-review", "needs-human", "blocked"}:
+        if state.split(",", 1)[0] in {"review-required", "needs-review", "needs-human", "blocked"}:
             action.setdefault(state, set()).add(task_id)
         if "coordination requested" in nudge.casefold() or state == "coordination-requested":
             action.setdefault("coordination-requested", set()).add(task_id)
@@ -672,88 +1030,22 @@ def notification_digest(events: list[tuple]) -> str:
     return message
 
 
-def publish_durable_notices(registry, deliveries, coordination_records, now, task_id_filter=None):
-    """Keep enqueue retries independent of legacy transport acknowledgment.
+def _refused_for(record: dict[str, Any], now: datetime) -> timedelta:
+    """How long a notice has been owed since Chrono's window first refused it.
 
-    Called under the registry lock. A successful enqueue precedes clearing its
-    intent; a crash in that gap safely replays the stable notice ID. Store failure
-    retains the full payload without blocking the P1 legacy transport.
+    `last_failed_at` is written once, at the first refusal
+    (`record_notification_delivery_failure`), so it needs no record of its own.
     """
-    from chrono_state.notifications import NotificationStore
-
-    before = {
-        task_id: json.dumps(entry.get("notice_pending_events"), sort_keys=True)
-        for task_id, entry in registry.items() if isinstance(entry, dict)
-    }
-    errors = []
-    for status, task_ref, summary, nudge, pending_key, _queued in deliveries:
-        task_id = task_ref.rsplit("/", 1)[-1]
-        entry = registry.get(task_id)
-        if not isinstance(entry, dict):
-            continue
-        record = _pending_notification_events(entry).get(pending_key, {})
-        generation = int(record.get("delivery_generation") or entry.get("delivery_generation") or 1)
-        key = f"{task_id}|{status}|{generation}"
-        intent = {"generation": generation, "kind": status,
-                  "summary": notification_queue_detail(task_ref, summary, nudge),
-                  "occurred_at": record.get("created_at") or now.isoformat()}
-        pending = entry.setdefault("notice_pending_events", {})
-        if pending.get(key) != intent:
-            pending[key] = intent
-        # Receipt-only completions coalesce their transport page, but the store
-        # retains the coordination obligation under its own event kind.
-        if (entry.get("coordination_requested")
-                and entry.get("coordination_notification_delivery_generation") == generation):
-            coordination_key = f"{task_id}|{COORDINATION_REQUESTED}|{generation}"
-            if coordination_key not in pending:
-                pending[coordination_key] = {
-                    "generation": generation, "kind": COORDINATION_REQUESTED,
-                    "summary": str(entry.get("coordination_request_summary") or "Coordination requested"),
-                    "occurred_at": intent["occurred_at"],
-                }
-    for status, task_ref, summary in coordination_records:
-        task_id = task_ref.rsplit("/", 1)[-1]
-        entry = registry[task_id]
-        generation = int(entry.get("delivery_generation") or 1)
-        key = f"{task_id}|{status}|{generation}"
-        pending = entry.setdefault("notice_pending_events", {})
-        if key not in pending:
-            pending[key] = {"generation": generation, "kind": status,
-                            "summary": summary, "occurred_at": now.isoformat()}
-    store = NotificationStore(VAULT_ROOT)
-    try:
-        store.initialize()
-        for task_id, entry in registry.items():
-            if task_id_filter and task_id != task_id_filter:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            pending = entry.get("notice_pending_events", {})
-            if not isinstance(pending, dict):
-                errors.append(f"durable-notice enqueue deferred for {task_id}: invalid pending intents")
-                continue
-            for key, intent in list(pending.items()):
-                try:
-                    store.enqueue_task(task_id, intent["generation"], intent["kind"],
-                                       intent["summary"], occurred_at=intent["occurred_at"])
-                except Exception as exc:
-                    errors.append(f"durable-notice enqueue deferred for {task_id}/{key}: {exc}")
-                    continue
-                del pending[key]
-            if "notice_pending_events" in entry and not pending:
-                del entry["notice_pending_events"]
-    except Exception as exc:
-        # Settlement and legacy delivery must survive optional store failures.
-        errors.append(f"durable-notice enqueue deferred: {exc}")
-    changed = any(
-        json.dumps(entry.get("notice_pending_events"), sort_keys=True) != before[task_id]
-        for task_id, entry in registry.items() if isinstance(entry, dict)
-    )
-    return changed, errors
+    failed = parse_dt(record.get("last_failed_at")) if record.get("outcome") == "failed" else None
+    return now - failed if failed is not None else timedelta(0)
 
 
 def deliver_notification_sweep(deliveries: list[tuple], registry: dict, now: datetime) -> list[bool]:
     """Coalesce bursts/old retries while preserving per-event queue and receipts.
+
+    A finish goes out at once, also while other jobs run. For one day, until
+    2026-12-24, it waited up to five minutes for its neighbours: half of the
+    finishes then lay about four minutes before Chrono took the next step.
 
     Selection is after the canonical-task guard. Already receipted events are
     acknowledged without counting toward a burst. A digest receipt commits all
@@ -777,23 +1069,33 @@ def deliver_notification_sweep(deliveries: list[tuple], registry: dict, now: dat
         if created is not None and now - created > timedelta(hours=6):
             old.add(index)
 
-    grouped = set(eligible) if len(eligible) > 3 else old
+    grouped = set(eligible) if len(eligible) > 3 else set(old)
+    grouped_waited = timedelta(0)
     for index, event in enumerate(deliveries):
         status, task_ref, summary, nudge, pending_key, queued = event
         entry = registry.get(task_ref.rsplit("/", 1)[-1], {})
         record = _pending_notification_events(entry).get(pending_key, {})
         generation = int(record.get("delivery_generation") or entry.get("delivery_generation") or 1)
+        if index in grouped:
+            grouped_waited = max(grouped_waited, _refused_for(record, now))
         if index not in grouped and not outcomes[index]:
             if pending_key and queued:
-                outcomes[index] = deliver_event(status, task_ref, nudge)
+                outcomes[index] = deliver_event(
+                    status, task_ref, nudge, entry=entry, waited=_refused_for(record, now)
+                )
             else:
-                outcomes[index] = emit_event(status, task_ref, summary, nudge, generation)
+                outcomes[index] = emit_event(status, task_ref, summary, nudge, generation, entry=entry)
         elif index in grouped and not (pending_key and queued):
             append_chrono_queue(status, task_ref, notification_queue_detail(task_ref, summary, nudge), generation)
 
     if grouped:
-        members = tuple(deliveries[index] for index in sorted(grouped))
-        sent = nudge_chrono("", digest_events=members)
+        members = tuple(
+            (*deliveries[index], notice_ending(
+                deliveries[index][0], registry.get(deliveries[index][1].rsplit("/", 1)[-1])
+            ))
+            for index in sorted(grouped)
+        )
+        sent = nudge_chrono("", digest_events=members, waited=grouped_waited)
         for index in grouped:
             outcomes[index] = sent
     elif not eligible and any(outcomes) and os.environ.get(TEST_ISOLATION_ENV) != "1":
@@ -966,7 +1268,7 @@ def acknowledge_notification_delivery(
     pending_key: str,
     delivered_at: datetime | None = None,
 ) -> bool:
-    """Retire legacy transport intent; this never acknowledges a durable notice."""
+    """Retire one pending notice after it was typed."""
 
     delivered_at = delivered_at or datetime.now(timezone.utc)
     with locked_registry() as _lock:
@@ -977,9 +1279,9 @@ def acknowledge_notification_delivery(
         pending = _pending_notification_events(entry)
         record = pending.get(pending_key)
         if record is None:
-            if str(entry.get("notification_key") or "") == pending_key:
-                return False
-            raise ValueError(f"pending notification missing: {pending_key}")
+            # Another sweep at the same time has retired it already. The entry's
+            # `notification_key` cannot confirm that: it names only the last notice.
+            return False
         if not isinstance(record, dict):
             raise ValueError(f"pending notification {pending_key!r} must be an object")
 
@@ -1036,9 +1338,8 @@ def record_notification_delivery_failure(
         pending = _pending_notification_events(entry)
         record = pending.get(pending_key)
         if record is None:
-            if str(entry.get("notification_key") or "") == pending_key:
-                return False
-            raise ValueError(f"pending notification missing: {pending_key}")
+            # Retired by another sweep, as in acknowledge_notification_delivery.
+            return False
         if not isinstance(record, dict):
             raise ValueError(f"pending notification {pending_key!r} must be an object")
         # A later reconcile must retry delivery, but an unchanged negative
@@ -2113,6 +2414,8 @@ def preserved_work_statement(
     # recovery proves committed in-scope code landed, while preservation may
     # still protect bridge-owned outputs or residue in the attempt worktree.
     preservation = preservation_statement()
+    if diagnostics.get("failure_class") == "process_died_without_receipt" and diagnostics.get("reason"):
+        preservation = f"{diagnostics['reason']}. {preservation}"  # it names what the job left running
     recovery_status = str(diagnostics.get("work_recovery_status") or "")
     recovery_commit = str(diagnostics.get("work_recovery_commit") or "")
     if recovery_status == "integrated" and recovery_commit:
@@ -3601,6 +3904,15 @@ def _standard_review_provenance(
     return review_task_id, review_target, reviewer_lane, reviewer_family
 
 
+def named_review_targets(raw: str) -> list[str]:
+    """Held task ids a review verdict file names in its `reviews` header.
+
+    One id is the ordinary case. A batch review lists several, separated by
+    commas or spaces; one APPROVE then releases each job it names.
+    """
+    return [part for part in re.split(r"[,\s]+", str(raw or "").strip()) if part]
+
+
 def _validate_standard_review(
     task_id: str,
     entry: dict[str, Any],
@@ -3620,13 +3932,19 @@ def _validate_standard_review(
         reviewer_lane,
         reviewer_family,
     ) = _standard_review_provenance(registry, review_path)
-    if reviewed_target != task_id:
+    echoed_target = meta.get("reviews", "").strip()
+    named = named_review_targets(echoed_target)
+    # A batch review: the controller dispatched the review for `reviewed_target`
+    # and the verdict file also names this job. Both must be named, so a file
+    # that never names the job (or that drops the registry target) still cannot
+    # release it.
+    batch_named = reviewed_target != task_id and task_id in named and reviewed_target in named
+    if reviewed_target != task_id and not batch_named:
         raise ValueError(
             "standard review registry provenance targets a different held task: "
             f"review={review_task_id} expected={task_id} observed={reviewed_target}"
         )
-    echoed_target = meta.get("reviews", "").strip()
-    if echoed_target and echoed_target != reviewed_target:
+    if named and reviewed_target not in named:
         raise ValueError(
             "standard review response reviews conflicts with registry provenance: "
             f"expected={reviewed_target} observed={echoed_target}"
@@ -3801,6 +4119,60 @@ def settle_review(task_id: str, review_ref: str, *, force: bool = False) -> bool
                     promotion[1],
                 )
     return True
+
+
+class BatchSettleStopped(ValueError):
+    """A batch release stopped at one job; the jobs before it are already settled."""
+
+    def __init__(self, message: str, settled: list[tuple[str, bool]], stopped_at: str,
+                 not_attempted: list[str]) -> None:
+        super().__init__(message)
+        self.settled = settled
+        self.stopped_at = stopped_at
+        self.not_attempted = not_attempted
+
+
+def settle_reviews(
+    task_ids: list[str], review_ref: str, *, force: bool = False
+) -> list[tuple[str, bool]]:
+    """Release every held job one review verdict file names.
+
+    With several ids, each must be named in the file's `reviews` header, checked
+    before any job changes. Each job then goes through the same `settle_review`
+    checks as a single release (its own review model, family, status and an exact
+    APPROVE). A refusal part-way stops the batch: earlier jobs stay settled,
+    the rest are listed, and a retry is safe because settled jobs report
+    "already-settled".
+    """
+    ids: list[str] = []
+    for raw in task_ids:
+        task_id = str(raw).strip()
+        if not task_id:
+            raise ValueError("--settle-review task ids must be non-empty")
+        if task_id in ids:
+            raise ValueError(f"duplicate --settle-review id: {task_id}")
+        ids.append(task_id)
+    if not ids:
+        raise ValueError("--settle-review requires at least one task id")
+    if len(ids) > 1:
+        review_path, _normalized = _review_reference(review_ref)
+        names = named_review_targets(strip_frontmatter(read_text(review_path)).get("reviews", ""))
+        unnamed = [task_id for task_id in ids if task_id not in names]
+        if unnamed:
+            raise ValueError(
+                "review verdict file does not name: " + ", ".join(unnamed) + "; nothing settled"
+            )
+    settled: list[tuple[str, bool]] = []
+    for index, task_id in enumerate(ids):
+        try:
+            settled.append((task_id, settle_review(task_id, review_ref, force=force)))
+        except ValueError as exc:
+            if not settled:
+                raise
+            raise BatchSettleStopped(
+                f"{task_id}: {exc}", settled, task_id, ids[index + 1 :]
+            ) from exc
+    return settled
 
 
 def repair_promoted_envelope(task_id: str) -> bool:
@@ -4263,7 +4635,7 @@ class BatchCloseRefused(ValueError):
 def close_task(
     task_ids: str | list[str],
     reason: str,
-    target_status: str = "superseded",
+    target_status: str = "closed",
 ) -> CloseReport:
     """Terminalize one or more stale registry tasks with durable audit records.
 
@@ -4463,21 +4835,6 @@ def append_drift(task_id: str, detail: str) -> None:
     atomic_write(path, existing + f"- {datetime.now(timezone.utc).isoformat()} {task_id}: {detail}\n")
 
 
-def marker_recent(task_id: str, now: datetime) -> bool:
-    marker = LONG_RUNNING_NOTED_DIR / f"{task_id}.noted"
-    try:
-        age = now - datetime.fromtimestamp(marker.stat().st_mtime, tz=timezone.utc)
-    except FileNotFoundError:
-        return False
-    return age < LONG_RUNNING_DEBOUNCE
-
-
-def touch_marker(task_id: str) -> None:
-    LONG_RUNNING_NOTED_DIR.mkdir(parents=True, exist_ok=True)
-    marker = LONG_RUNNING_NOTED_DIR / f"{task_id}.noted"
-    marker.touch()
-
-
 def meaningful_lines(text: str, limit: int = 3) -> list[str]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     return lines[-limit:]
@@ -4510,28 +4867,6 @@ def pane_snapshot(to_model: str) -> tuple[str, str]:
     if idle_re.search(joined):
         return "idle", snippet
     return "unknown", snippet
-
-
-def note_long_running(task_id: str, entry: dict[str, Any], now: datetime, dry_run: bool) -> str | None:
-    if entry.get("chrono_reconciled") is True:
-        return None
-    dispatched = parse_dt(entry.get("dispatched_at"))
-    if not dispatched:
-        return None
-    elapsed = now - dispatched
-    if elapsed < LONG_RUNNING_MIN_AGE or elapsed >= LONG_RUNNING_STALE_AGE:
-        return None
-    if response_candidates(task_id) or marker_recent(task_id, now):
-        return None
-    namespace = _canonical_mailbox_label()
-    to_model = str(entry.get("to_model") or "unknown-model")
-    state, snippet = pane_snapshot(to_model)
-    if not dry_run:
-        append_chrono_queue(f"long-running:{state}", f"{namespace}/{task_id}", snippet)
-        touch_marker(task_id)
-    return f"long-running:{state} {task_id}"
-
-
 
 
 _COORDINATION_MIGRATION_MUTATED_FIELDS = (
@@ -5807,9 +6142,6 @@ def reconcile(task_id_filter: str | None, dry_run: bool) -> tuple[int, list[str]
                 if not dry_run:
                     append_drift(task_id, f"no response after >12h; status={current_status}")
                 messages.append(f"drift {task_id}")
-            long_running_message = note_long_running(task_id, raw_entry, now, dry_run)
-            if long_running_message:
-                messages.append(long_running_message)
         if task_id_filter:
             held_entry = registry.get(task_id_filter)
             if isinstance(held_entry, dict) and str(held_entry.get("status") or "") in {"in-flight", REVIEW_REQUIRED, "needs_review"}:
@@ -5823,12 +6155,6 @@ def reconcile(task_id_filter: str | None, dry_run: bool) -> tuple[int, list[str]
         delivery_events, payload_changed = _prepare_notification_deliveries(
             registry, events, task_id_filter
         )
-        if not dry_run:
-            notices_changed, notice_errors = publish_durable_notices(
-                registry, delivery_events, coordination_queue_records, now, task_id_filter
-            )
-            payload_changed = payload_changed or notices_changed
-            messages.extend(notice_errors)
         if payload_changed and changed == 0:
             changed = 1
         if changed and not dry_run:
@@ -5849,7 +6175,9 @@ def reconcile(task_id_filter: str | None, dry_run: bool) -> tuple[int, list[str]
                     f"{_canonical_mailbox_label()}/{archived_task_id}"
                 )
         outcomes = deliver_notification_sweep(delivery_events, registry, now)
-        for (status, task_ref, summary, nudge, pending_key, queue_recorded), nudged in zip(delivery_events, outcomes):
+        for (status, task_ref, summary, nudge, pending_key, queue_recorded), nudged in zip(
+            delivery_events, outcomes
+        ):
             if pending_key:
                 task_id = task_ref.rsplit("/", 1)[-1]
                 if nudged:
@@ -5866,7 +6194,54 @@ def reconcile(task_id_filter: str | None, dry_run: bool) -> tuple[int, list[str]
     return changed, messages
 
 
+def type_notice_cli(pane_id: str, message: str) -> int:
+    """Entry point for bin/outbox-watcher.sh: ``--type-notice PANE MESSAGE``.
+
+    Prints ``delivery=`` / ``pane_state=`` lines and exits with
+    TYPE_NOTICE_EXIT_CODES (0 delivered, 1 failed, 3 deferred, 4 unverified).
+    CHRONO_NOTICE_WAITED_SECONDS says how long the watcher has been retrying.
+    The caller owns the lock and the receipt; this only touches the pane.
+    """
+    if not re.fullmatch(r"%[0-9]+", pane_id):
+        print(f"--type-notice needs a pane id like %3, got {pane_id!r}", file=sys.stderr)
+        return TYPE_NOTICE_EXIT_CODES[SEND_FAILED]
+    sent = type_notice(
+        pane_id, message, timedelta(seconds=_env_number("CHRONO_NOTICE_WAITED_SECONDS", 0))
+    )
+    print(f"delivery={sent.delivery}")
+    print(f"pane_state={sent.pane_state}")
+    return TYPE_NOTICE_EXIT_CODES[sent.outcome]
+
+
+def record_charter_line(
+    thread: str, verb: str, task_ids: list[str], why: str, resume: str
+) -> None:
+    """Write the one charter receipt for a settle or close (``--record-thread``).
+
+    Best-effort and loud: the registry change has already committed, so a
+    charter that cannot take the line never changes the exit status; it prints
+    the command that writes the line by hand instead.
+    """
+    if not task_ids:
+        return
+    try:
+        from chrono_state import thread_charters  # noqa: PLC0415
+
+        thread_charters.record_action(
+            thread, verb, task_ids, why=why, resume=resume, root=VAULT_ROOT
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        print(
+            f"registry-reconciler: RECORD NOT WRITTEN to thread {thread!r}: {exc}. "
+            f"The {verb} itself succeeded; write the line with bin/charter-append.sh "
+            f"{thread} FOLD '{verb} {', '.join(task_ids)} — why: ...; resume: ...'",
+            file=sys.stderr,
+        )
+
+
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--type-notice":
+        return type_notice_cli(sys.argv[2], sys.argv[3])
     parser = argparse.ArgumentParser()
     parser.add_argument("--task-id")
     parser.add_argument("--register-task")
@@ -5878,8 +6253,13 @@ def main() -> int:
     parser.add_argument("--lease-generation", type=int)
     parser.add_argument("--worker-lane")
     parser.add_argument("--now")
-    parser.add_argument("--settle-review")
+    # One verdict file may release several jobs: `--settle-review A B C` (or the
+    # flag repeated). Same `extend` reasoning as --close-task below.
+    parser.add_argument("--settle-review", nargs="+", action="extend", metavar="TASK_ID")
     parser.add_argument("--review-ref")
+    # After a successful settle or close, append one FOLD receipt to this thread
+    # charter (a thread id, or `active` for the one active charter).
+    parser.add_argument("--record-thread", metavar="THREAD")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--reopen")
     parser.add_argument("--reopen-status", choices=("needs_review", "needs_rework"))
@@ -5898,8 +6278,11 @@ def main() -> int:
     # produce the same batch, and the duplicate check inside close_task catches
     # an id supplied twice across the two forms.
     parser.add_argument("--close-task", nargs="+", action="extend", metavar="TASK_ID")
+    # `closed` is the plain default; `superseded` is for work a later dispatch
+    # replaced, and is always named. Of 672 hand closes labelled superseded in
+    # 60 days, none meant "replaced" by default; the label was only the default.
     parser.add_argument(
-        "--close-status", choices=("superseded", "closed"), default="superseded"
+        "--close-status", choices=("superseded", "closed"), default=None
     )
     parser.add_argument("--close-reason")
     parser.add_argument("--dry-run", action="store_true")
@@ -5944,11 +6327,13 @@ def main() -> int:
         parser.error("coordination migration cannot be combined with --task-id")
     if args.force and not args.settle_review:
         parser.error("--force is valid only with --settle-review")
+    if args.record_thread and not (args.close_task or args.settle_review):
+        parser.error("--record-thread requires --close-task or --settle-review")
     if args.reopen_status and not args.reopen:
         parser.error("--reopen-status requires --reopen")
     if bool(args.close_task) != bool(args.close_reason):
         parser.error("--close-task and --close-reason must be used together")
-    if args.close_status != "superseded" and not args.close_task:
+    if args.close_status is not None and not args.close_task:
         parser.error("--close-status requires --close-task")
     if args.claim_task and (
         args.register_task
@@ -6052,15 +6437,35 @@ def main() -> int:
     if args.settle_review:
         if args.dry_run or args.task_id:
             parser.error("--settle-review cannot be combined with --task-id or --dry-run")
+        stopped = None
         try:
-            changed = settle_review(args.settle_review, args.review_ref, force=args.force)
+            results = settle_reviews(args.settle_review, args.review_ref, force=args.force)
         except RegistryCorruptError as exc:
             print(f"registry-reconciler ERROR: {exc}", file=sys.stderr)
             return 2
+        except BatchSettleStopped as exc:
+            # The jobs before the stop are settled: report and record them first.
+            results, stopped = exc.settled, exc
         except ValueError as exc:
             parser.error(str(exc))
-        outcome = "settled" if changed else "already-settled"
-        print(f"registry-reconciler review: {outcome} task={args.settle_review}")
+        for done_id, done_changed in results:
+            outcome = "settled" if done_changed else "already-settled"
+            print(f"registry-reconciler review: {outcome} task={done_id}")
+        if args.record_thread:
+            record_charter_line(
+                args.record_thread,
+                "settled",
+                [done_id for done_id, done_changed in results if done_changed],
+                f"review verdict APPROVE in {args.review_ref}",
+                "nothing owed on the settled jobs",
+            )
+        if stopped:
+            print(
+                f"registry-reconciler review: STOPPED at {stopped.stopped_at}; not attempted: "
+                + (", ".join(stopped.not_attempted) or "(none)"),
+                file=sys.stderr,
+            )
+            parser.error(str(stopped))
         return 0
     if args.repair_envelope:
         if args.dry_run or args.task_id:
@@ -6095,7 +6500,9 @@ def main() -> int:
         if args.dry_run or args.task_id:
             parser.error("--close-task cannot be combined with --task-id or --dry-run")
         try:
-            report = close_task(args.close_task, args.close_reason, args.close_status)
+            report = close_task(
+                args.close_task, args.close_reason, args.close_status or "closed"
+            )
         except RegistryCorruptError as exc:
             print(f"registry-reconciler ERROR: {exc}", file=sys.stderr)
             return 2
@@ -6121,12 +6528,20 @@ def main() -> int:
         )
         print(
             f"registry-reconciler close: {outcome} {task_field}={task_value} "
-            f"status={args.close_status}"
+            f"status={args.close_status or 'closed'}"
         )
         # One line per requested id. A partial result cannot hide behind the
         # summary line, because the summary is no longer the only thing printed.
         for line in report.render():
             print(line)
+        if args.record_thread:
+            record_charter_line(
+                args.record_thread,
+                "closed",
+                [item.task_id for item in report.outcomes if item.disposition == CLOSE_CLOSED],
+                args.close_reason,
+                "nothing owed on the closed jobs",
+            )
         incomplete = report.follow_through_failures
         if incomplete:
             print(

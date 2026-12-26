@@ -288,6 +288,27 @@ class DoctorHonestyTest(unittest.TestCase):
 
     # ---- 1: withheld files must not decide health --------------------------
 
+    def test_public_validation_only_skips_live_evidence(self):
+        def checker(root):
+            path = root / "bin/validate-specialists.sh"
+            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            path.chmod(0o755)
+
+        status, report, summary = self._run("empty", hook_setup=checker)
+        self.assertEqual(status, 0, summary["issues"])
+        self.assertIn("All four work types, routes and generated adapters", report)
+        self.assertIn("live capability evidence requires", " | ".join(summary["skipped"]))
+
+    def test_public_configuration_failure_is_not_a_skip(self):
+        def checker(root):
+            path = root / "bin/validate-specialists.sh"
+            path.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+            path.chmod(0o755)
+
+        _, _, summary = self._run("empty", hook_setup=checker)
+        self.assertIn("specialist/routing validation could not run", " | ".join(summary["unknowns"]))
+        self.assertNotIn("specialist/routing", " | ".join(summary["skipped"]))
+
     def test_unpublished_brain_map_is_not_an_issue(self):
         status, report, summary = self._run("empty")
         self.assertNotIn(

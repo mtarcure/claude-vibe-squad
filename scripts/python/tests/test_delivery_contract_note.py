@@ -17,10 +17,8 @@ class DeliveryContractNoteTests(unittest.TestCase):
     TASK_ID = "TASK-2026-09-23-0450-contract-test"
     OUTBOX = f"departments/coding/outbox/{TASK_ID}-response.md"
     ARTIFACT = "reports/result.md"
-    NO_COMMIT = (
-        "Never stage or commit `return_artifact` or the outbox envelope, "
-        "even when asked to commit code."
-    )
+    # Shortened 2026-12-23 (v3 spec section 2); the meaning is the same.
+    NO_COMMIT = "Commit in-scope code, but never `return_artifact` or the envelope ("
 
     def render(self, artifact: str, *, assembled: bool) -> str:
         scope = [artifact, "src/worker.py"]
@@ -41,15 +39,9 @@ class DeliveryContractNoteTests(unittest.TestCase):
 
     def assert_commit_contract(self, prompt: str, artifact: str) -> None:
         self.assertIn(self.NO_COMMIT, prompt)
-        self.assertIn(
-            "Leave those files in the worktree for controller promotion.", prompt
-        )
-        self.assertIn(f"`return_artifact`: `{artifact}`", prompt)
-        self.assertIn(f"outbox envelope: `{self.OUTBOX}`", prompt)
-        self.assertIn(
-            "Packet-requested code commits remain allowed within the write scope.",
-            prompt,
-        )
+        self.assertIn("leave those two in the worktree", prompt)
+        self.assertIn(f"`{artifact}` must hold your real findings", prompt)
+        self.assertIn(f"the envelope (`{self.OUTBOX}`)", prompt)
 
     def test_delivery_outputs_are_excluded_from_commits_in_both_shapes(self) -> None:
         for artifact in (self.OUTBOX, self.ARTIFACT):
@@ -74,9 +66,9 @@ class DeliveryContractNoteTests(unittest.TestCase):
                 prompt = self.render(self.OUTBOX, assembled=assembled)
                 first_write = prompt.split("2. **Write only", 1)[0]
                 self.assertIn("frontmatter on the FIRST write", first_write)
-                self.assertIn("preserve it through every update", first_write)
+                self.assertIn("keep it through every update", first_write)
                 self.assertIn(
-                    "Use `status: blocked` until there is a usable result", first_write
+                    "Keep `status: blocked` until the result is usable", first_write
                 )
                 self.assertIn(
                     "Never fabricate a completion or a verdict.", first_write
@@ -112,21 +104,35 @@ class DeliveryContractNoteTests(unittest.TestCase):
         for assembled in (False, True):
             with self.subTest(assembled=assembled):
                 prompt = self.render(self.ARTIFACT, assembled=assembled)
-                self.assertIn("four ways good work gets discarded", prompt)
-                self.assertIn(
-                    f"Your envelope is a SECOND file here: also write `{self.OUTBOX}`",
-                    prompt,
-                )
-                self.assertIn("**not** a scope violation", prompt)
-                self.assertNotIn("artifact and envelope share this path", prompt)
-                self.assertNotIn("```yaml", prompt)
-                self.assertIn("4. **If you are running long", prompt)
+                self.assertIn(f"3. **Also write the envelope `{self.OUTBOX}`.**", prompt)
+                self.assertIn("not a scope violation", prompt)
+                self.assertNotIn("It is also your envelope", prompt)
+                self.assertIn("4. **Time.**", prompt)
+
+    def test_split_outputs_show_the_same_header_for_the_second_file(self) -> None:
+        # The engine refuses an envelope without this header, and one without a summary.
+        block = re.compile(r"```yaml\n(.*?)```", re.DOTALL)
+        one_file = block.findall(self.render(self.OUTBOX, assembled=True))
+        for assembled in (False, True):
+            with self.subTest(assembled=assembled):
+                prompt = self.render(self.ARTIFACT, assembled=assembled)
+                item = prompt.split("3. **Also write the envelope", 1)[1].split("4. **Time.**", 1)[0]
+                headers = block.findall(item)
+                self.assertEqual(headers, [one_file[0].replace(self.OUTBOX, self.ARTIFACT)])
+                self.assertEqual(block.findall(prompt), headers)
+                self.assertIn("a short summary", item)
+                self.assertIn("Never fabricate a completion or a verdict.", item)
+                fields, summary = dcb._parse_response_envelope(f"{headers[0]}\nFound two.".encode())
+                self.assertEqual((fields["status"], fields["return_artifact"], summary),
+                                 ("blocked", self.ARTIFACT, "Found two."))
+                with self.assertRaisesRegex(dcb.DispatchContextError, "summary is empty"):
+                    dcb._parse_response_envelope(headers[0].encode())
 
     def test_unspecified_envelope_does_not_assume_aliased_outputs(self) -> None:
         note = dcb.delivery_contract_note(self.ARTIFACT, [self.ARTIFACT])
         self.assertIn(self.NO_COMMIT, note)
-        self.assertIn("outbox envelope: the path declared in the packet", note)
-        self.assertNotIn("artifact and envelope share this path", note)
+        self.assertIn("the envelope (the path the packet declares)", note)
+        self.assertNotIn("It is also your envelope", note)
 
     def test_no_artifact_keeps_note_empty(self) -> None:
         self.assertEqual(dcb.delivery_contract_note("", []), "")

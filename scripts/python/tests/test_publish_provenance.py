@@ -120,8 +120,9 @@ class PublishProvenanceTests(unittest.TestCase):
 
         self.assertIn(commit, rendered)
         self.assertIn('path: "scripts/python/runtime.py"', rendered)
-        self.assertIn("bash scripts/send-task.sh coding", rendered)
-        self.assertIn("backend-engineer --mode project", rendered)
+        self.assertIn('RISK="${RISK:?', rendered)
+        self.assertIn('bash scripts/send-task.sh coding "$body" build', rendered)
+        self.assertNotIn("--mode", rendered)
 
     def test_ignores_unprotected_commits(self) -> None:
         self.write("docs/note.md", "documentation\n")

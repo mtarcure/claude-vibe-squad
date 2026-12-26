@@ -87,7 +87,7 @@ class SkillTelemetryTests(unittest.TestCase):
             {task_id: {"delivery_attempt_id": attempt_id, "status": "complete"}}
         )
         path = self._write_dispatch_log(
-            [{"ts": "now", "task_id": task_id, "specialist": "devops-engineer"}]
+            [{"ts": "now", "task_id": task_id, "specialist": "build"}]
         )
         self._write_attempt(
             task_id,
@@ -119,7 +119,7 @@ class SkillTelemetryTests(unittest.TestCase):
             {task_id: {"delivery_attempt_id": attempt_id, "status": "complete"}}
         )
         path = self._write_dispatch_log(
-            [{"ts": "now", "task_id": task_id, "specialist": "devops-engineer"}]
+            [{"ts": "now", "task_id": task_id, "specialist": "build"}]
         )
         self._write_attempt(
             task_id,
@@ -141,7 +141,7 @@ class SkillTelemetryTests(unittest.TestCase):
             {task_id: {"delivery_attempt_id": attempt_id, "status": "complete"}}
         )
         path = self._write_dispatch_log(
-            [{"ts": "now", "task_id": task_id, "specialist": "devops-engineer"}]
+            [{"ts": "now", "task_id": task_id, "specialist": "build"}]
         )
         self._write_attempt(task_id, attempt_id, ["not json"])
 
@@ -160,13 +160,13 @@ class SkillTelemetryTests(unittest.TestCase):
             {
                 "ts": f"legacy-{index}",
                 "task_id": f"TASK-legacy-{index}",
-                "specialist": "devops-engineer",
+                "specialist": "build",
             }
             for index in range(2180)
         ]
         path = self._write_dispatch_log(
             legacy_rows
-            + [{"ts": "new", "task_id": task_id, "specialist": "devops-engineer"}]
+            + [{"ts": "new", "task_id": task_id, "specialist": "build"}]
         )
         first_line_before = path.read_bytes().splitlines(keepends=True)[0]
         self._write_attempt(
@@ -230,7 +230,7 @@ class SkillTelemetryTests(unittest.TestCase):
         target = "TASK-update-target"
         queued = "TASK-concurrent-queued"
         path = self._write_dispatch_log(
-            [{"ts": "target", "task_id": target, "specialist": "devops-engineer"}]
+            [{"ts": "target", "task_id": target, "specialist": "build"}]
         )
         self._write_registry(
             {
@@ -251,7 +251,7 @@ class SkillTelemetryTests(unittest.TestCase):
                         {
                             "ts": "concurrent",
                             "task_id": queued,
-                            "specialist": "test-engineer",
+                            "specialist": "build",
                         },
                         separators=(",", ":"),
                     )

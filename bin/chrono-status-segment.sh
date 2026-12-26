@@ -16,22 +16,8 @@ source "${VAULT_ROOT}/bin/doctor-state.sh" || exit $?
 # Every task count in this badge comes from ONE live source: the registry
 # partition in scripts/python/chrono_state/registry.py.
 #
-# Why not a file read, and why no file precedence is correct. Neither task file
-# on disk encodes liveness:
-#
-#   _state/tasks/active.json  — frozen by the 2026-07-24 one-shot migration and
-#     fed by nothing since (registry.py:18-20 says so). It answers "what was
-#     live three weeks ago"; measured 2026-08-13 it held 1 record while the
-#     board held 14.
-#   _state/active-tasks.json  — the registry the board does feed, but it retains
-#     every terminal record (1,668 terminal of 1,737 total, measured
-#     2026-08-13), so a raw status filter over it has no notion of live at all.
-#
-# Preferring one file over the other only chooses which way to be wrong. The
-# live/deferred/unknown distinction exists ONLY in registry_view(), so that is
-# what this reads. Same root cause as the resume.py defect written up in
-# chrono/resume-contract-decision-record.md — this was the second call site that
-# repair never reached.
+# Snapshot files can be stale or include terminal records. registry_view()
+# distinguishes live, deferred and unknown tasks.
 #
 # The status vocabulary is DERIVED from registry.py rather than restated here
 # (Hard Rule 10: one fact, one home). A status added there is counted here
@@ -163,5 +149,33 @@ else
     label="CHRONO healthy"
 fi
 
+# Outbox-watcher liveness. bin/outbox-watcher.sh touches the heartbeat at start,
+# on every outbox event and on each 15-minute tick, and removes it on a clean
+# exit, so missing means down (shown within one status-interval) and older than
+# 20 minutes means killed or hung. Healthy prints nothing: silence is only safe
+# because both failure states are loud. Measured 2026-10-28: the watcher was
+# off for ~90 minutes, Chrono got no completion pings, and the bar showed
+# "healthy" throughout. GNU-first stat for the same reason as the watcher's
+# own lock code: GNU `stat -f` means --file-system and prints to stdout.
+watcher_segment() {
+    local session="${SQUAD_SESSION:-squad}" heartbeat mtime now age
+    heartbeat="${VAULT_ROOT}/_state/runtime/watcher-fleet/${session}/outbox-watcher.heartbeat"
+    if [[ ! -f "$heartbeat" ]]; then
+        printf '#[bg=colour203,fg=colour16,bold] watcher:down #[bg=default,fg=colour238]'
+        return
+    fi
+    mtime="$(stat -c %Y "$heartbeat" 2>/dev/null || stat -f %m "$heartbeat" 2>/dev/null || true)"
+    now="$(date +%s)"
+    if [[ ! "$mtime" =~ ^[0-9]+$ ]]; then
+        printf '#[bg=colour214,fg=colour16,bold] watcher:? #[bg=default,fg=colour238]'
+        return
+    fi
+    age=$(( now - mtime ))
+    if (( age > 1200 )); then
+        printf '#[bg=colour214,fg=colour16,bold] watcher:stale %sm #[bg=default,fg=colour238]' "$(( age / 60 ))"
+    fi
+}
+
 printf '#[bg=%s,fg=%s,bold] %s #[bg=default,fg=colour238]' "$bg" "$fg" "$label"
 disk_segment
+watcher_segment

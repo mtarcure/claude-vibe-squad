@@ -37,29 +37,29 @@ the property checklist. All tools are the **native host CLIs** (`echidna`, `medu
   `abs(spot - TWAP) / TWAP > maxDeviation`; no value-affecting path may silently fall back
   to the divergent spot. This targets the oracle/valuation-manipulation class represented by
   Moonwell (2026-08-27), Lazy Summer (2026-07-06), Makina (2026-01-20), and Edel
-  (2026-07-01) in `V114-51`.
+  (2026-07-01).
 - **Low-liquidity collateral:** within the protocol's configured manipulation budget, an
   atomic trade against a thin market cannot increase an account's borrowable value or
   liquidation proceeds by more than the attacker's net cost plus the configured safety
   margin. Reject collateral whose observable depth cannot support the valuation notional.
-  This is the Moonwell low-liquidity-collateral oracle shape from `V114-51`.
+  This is the Moonwell low-liquidity-collateral oracle shape.
 - **NAV manipulation bound:** absent external profit or loss, a deposit/reprice/redeem round
   trip across any supported asset must not return more value than entered after fees and
   rounding tolerance, and one manipulable component price must not move total NAV beyond
   its configured exposure and deviation caps. This targets the Lazy Summer, Makina, and
-  Edel valuation/NAV incident class from `V114-51`.
+  Edel valuation/NAV incident class.
 
 **2026 incident-derived governance/timelock invariants (second priority):**
 - **Delay cannot be bypassed or shortened:** for every queued privileged operation,
   `executedAt - queuedAt >= max(delayAtQueue, protocolMinimumDelay)`. Changing the delay,
   executor, proposer, or role graph after queueing cannot accelerate that operation, and a
-  delay change itself becomes effective only after the pre-change delay. This targets Term
-  Finance's 2026-08-24 timelock-zeroing shape from `V114-51`.
+  delay change itself becomes effective only after the pre-change delay. This targets the
+  timelock-zeroing shape of the Term Finance incident (August 2026).
 - A role or executor change cannot authorize its own proposal or execution; every privilege
   expansion must be queued and executed by the pre-change authority after the full
   pre-change delay. Snapshot the audited role graph and assert that no post-deployment role
-  drift broadens value-moving authority outside that path. This targets the TOP
-  (2026-06-26) and BonkDAO (2026-07-26) governance-bypass shapes from `V114-51`.
+  drift broadens value-moving authority outside that path. This targets governance
+  takeovers; TOP (June 2026) and BonkDAO (July 2026) are public examples of that wider class.
 
 **Rounding/precision invariants (third priority, still required):**
 - Exercise zero-supply initialization, one-unit deposits/withdrawals, values immediately
@@ -71,8 +71,8 @@ the property checklist. All tools are the **native host CLIs** (`echidna`, `medu
   operation into many dust-sized operations cannot improve that bound.
 - Fuzz solver domains and every fixed-point math-library boundary used by share conversion,
   including zero denominators, scale changes, and minimum/maximum supported values. These
-  properties retain the dust/zero-supply class seen twice at Thetanuts in June 2026, while
-  placing it behind the two larger 2026 code-level classes identified by `V114-51`.
+  properties retain the dust/zero-supply class (public example: Thetanuts, June 2026), while
+  placing it behind the two larger 2026 code-level classes.
 
 **Reentrancy invariants:**
 - Protocol state (balances, reserves, shares) after any external call must equal the state written before the call (CEI pattern verification).
@@ -150,8 +150,7 @@ echidna . --contract EchidnaTest --config echidna.yaml --test-limit 500000
 
 ## Recording (chrono-vault)
 
-The task packet's injected memory contract owns the exact call shape, sequence, and fields - see
-`wirework-reflect`. Do not copy a `record(...)` example or add fields (including `source_task`) from
+The task packet's injected memory contract owns the exact call shape, sequence, and fields. Do not copy a `record(...)` example or add fields (including `source_task`) from
 memory; the server binds them, and a baked example violates the run's authenticated schema. Memory is
 best-effort telemetry and never gates the work. What is worth recording here is the task-specific
 outcome: protocol class, invariants tested, violations, flash-loan/oracle-manip tested?.

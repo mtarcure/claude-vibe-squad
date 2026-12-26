@@ -24,6 +24,7 @@ if str(PYTHON_DIR) not in sys.path:
 import dispatch_context_builder as dcb  # noqa: E402
 import dispatch_preflight as preflight  # noqa: E402
 from verification_contract import derive_verification_contract  # noqa: E402
+from scripts.python.tests.dispatch_checkout import install_dispatch_assets  # noqa: E402
 from scripts.python.tests.ci_host_independence import (  # noqa: E402
     skip_in_host_independent_ci,
 )
@@ -90,165 +91,96 @@ EXPECTED_AUTHORITY_FIELDS = {
 }
 
 
-# The complete route matrix, regenerated whenever the runtime map moves:
-# test_all_declared_bindings_and_legacy_defaults asserts this table IS the live
-# map's divergence set, so it is a snapshot, not an independent fixture.
-# test_known_shadowed_bindings pins the old and requested profiles explicitly.
-# Columns: specialist, requested tier, lane, declared profile, shadowing profile.
-SHADOWED_BINDINGS = tuple(tuple(line.split()) for line in """
-accessibility-engineer escalate gemini gemini.argon.high gemini.argon.medium
-accessibility-engineer throughput gemini gemini.flash.default gemini.argon.medium
-agentops escalate claude claude.fable.max claude.fable.xhigh
-agentops throughput claude claude.haiku.default claude.fable.xhigh
-ai-engineer escalate claude claude.opus55.max claude.opus55.xhigh
-ai-engineer review claude claude.fable.xhigh claude.opus55.xhigh
-ai-engineer throughput codex codex.terra.default codex.astra.high
-architect escalate claude claude.fable.max claude.opus55.max
-asset-provenance-and-rights-auditor escalate claude claude.fable.max claude.fable.xhigh
-backend-engineer review claude claude.fable.xhigh claude.opus55.max
-backend-engineer throughput codex codex.terra.default codex.astra.high
-bounty-researcher throughput gemini gemini.flash.high gemini.argon.high
-brand-voice escalate claude claude.fable.max claude.fable.xhigh
-brand-voice throughput claude claude.haiku.default claude.fable.xhigh
-code-reviewer escalate codex codex.sol.ultra codex.astra.max
-code-reviewer review claude claude.opus55.high claude.mythos.max
-content-verifier escalate claude claude.fable.max claude.fable.xhigh
-data-extraction-engineer escalate codex codex.sol.ultra codex.sol.high
-data-extraction-engineer review claude claude.fable.xhigh claude.opus55.high
-data-extraction-engineer throughput codex codex.terra.default codex.sol.high
-database-engineer escalate claude claude.opus55.max claude.opus55.xhigh
-database-engineer review claude claude.opus55.high claude.opus55.xhigh
-detection-engineer escalate claude claude.mythos.max claude.fable.xhigh
-devops-engineer escalate codex codex.sol.ultra codex.astra.max
-devops-engineer throughput codex codex.terra.default codex.astra.max
-editor escalate claude claude.fable.max claude.fable.xhigh
-editor throughput claude claude.haiku.default claude.fable.xhigh
-exodia escalate codex codex.sol.ultra codex.astra.max
-exodia review claude claude.opus55.max claude.opus55.high
-experimental-attacker escalate claude claude.opus55.max claude.fable.max
-experimental-attacker review claude claude.opus55.max claude.fable.max
-exploit-developer review claude claude.mythos.max claude.opus55.max
-frontend-engineer escalate claude claude.opus55.max claude.opus55.xhigh
-frontend-engineer review codex codex.sol.high codex.astra.high
-frontend-engineer throughput claude claude.sonnet55.high claude.opus55.xhigh
-game-designer escalate claude claude.fable.max claude.fable.xhigh
-game-designer throughput claude claude.haiku.default claude.fable.xhigh
-game-engineer escalate claude claude.opus55.max claude.opus55.xhigh
-game-engineer review claude claude.fable.xhigh claude.opus55.xhigh
-game-engineer throughput codex codex.terra.default codex.astra.high
-growth-and-search-analyst throughput gemini gemini.flash.default gemini.argon.high
-harness-optimizer escalate claude claude.fable.max claude.fable.xhigh
-harness-optimizer throughput claude claude.haiku.default claude.fable.xhigh
-ichigo review codex codex.sol.ultra codex.sol.high
-image-designer escalate gemini gemini.argon.high gemini.argon.medium
-image-designer throughput gemini gemini.flash.default gemini.argon.medium
-incident-responder escalate claude claude.mythos.max claude.opus55.high
-interactive-audio-designer escalate gemini gemini.argon.high gemini.argon.medium
-interactive-audio-designer throughput gemini gemini.flash.default gemini.argon.medium
-kestrel escalate claude claude.opus55.max claude.opus55.high
-kestrel review codex codex.sol.ultra codex.sol.high
-knowledge-librarian escalate claude claude.fable.max claude.fable.xhigh
-knowledge-librarian throughput claude claude.haiku.default claude.fable.xhigh
-large-context-analyst throughput gemini gemini.flash.high gemini.argon.high
-level-narrative-designer escalate claude claude.fable.max claude.fable.xhigh
-level-narrative-designer throughput claude claude.haiku.default claude.fable.xhigh
-localization-specialist escalate claude claude.fable.max claude.fable.xhigh
-localization-specialist throughput claude claude.haiku.default claude.fable.xhigh
-loop-operator escalate claude claude.fable.max claude.fable.xhigh
-loop-operator throughput claude claude.haiku.default claude.fable.xhigh
-mac-ops escalate claude claude.fable.max claude.fable.xhigh
-mac-ops throughput claude claude.haiku.default claude.fable.xhigh
-memory-curator escalate claude claude.fable.max claude.fable.xhigh
-memory-curator throughput claude claude.haiku.default claude.fable.xhigh
-music-composer escalate gemini gemini.argon.high gemini.argon.medium
-music-composer throughput gemini gemini.flash.default gemini.argon.medium
-performance-optimizer escalate claude claude.opus55.max claude.opus55.xhigh
-performance-optimizer review claude claude.fable.xhigh claude.opus55.xhigh
-performance-optimizer throughput codex codex.terra.default codex.astra.high
-planner throughput claude claude.haiku.default claude.fable.max
-privacy-steward escalate claude claude.mythos.max claude.opus55.high
-product-manager escalate claude claude.fable.max claude.fable.xhigh
-product-manager throughput claude claude.haiku.default claude.fable.xhigh
-prompt-engineer escalate claude claude.fable.max claude.fable.xhigh
-prompt-engineer throughput claude claude.haiku.default claude.fable.xhigh
-red-team-operator review claude claude.mythos.max claude.opus55.max
-refactor-cleaner escalate claude claude.mythos.max claude.opus55.xhigh
-refactor-cleaner review claude claude.fable.xhigh claude.opus55.xhigh
-refactor-cleaner throughput codex codex.terra.default codex.astra.high
-research throughput gemini gemini.flash.high gemini.argon.high
-reverse-engineer review claude claude.mythos.max claude.opus55.max
-scout escalate claude claude.mythos.max claude.opus55.high
-security-analyst review claude claude.mythos.max claude.opus55.max
-site-reliability-engineer escalate codex codex.sol.ultra codex.astra.max
-smart-contract-engineer escalate claude claude.mythos.max claude.opus55.xhigh
-smart-contract-engineer review claude claude.opus55.high claude.opus55.xhigh
-social-strategist escalate gemini gemini.argon.high gemini.argon.medium
-social-strategist throughput gemini gemini.flash.default gemini.argon.medium
-software-supply-chain-engineer escalate claude claude.opus55.max claude.opus55.xhigh
-sound-designer escalate gemini gemini.argon.high gemini.argon.medium
-sound-designer throughput gemini gemini.flash.default gemini.argon.medium
-summarizer escalate gemini gemini.argon.medium gemini.flash.high
-summarizer throughput gemini gemini.flash.distill gemini.flash.high
-synthesizer escalate claude claude.fable.max claude.fable.xhigh
-systems-engineer escalate codex codex.sol.ultra codex.astra.max
-systems-engineer review claude claude.fable.xhigh claude.opus55.high
-systems-engineer throughput codex codex.terra.default codex.astra.max
-technical-artist throughput gemini gemini.flash.default gemini.argon.high
-technical-writer throughput gemini gemini.flash.default gemini.argon.high
-test-engineer escalate claude claude.opus55.max claude.opus55.high
-test-engineer review claude claude.fable.xhigh claude.opus55.high
-test-engineer throughput codex codex.terra.default codex.astra.high
-triage escalate claude claude.fable.max claude.fable.xhigh
-triage throughput claude claude.haiku.default claude.fable.xhigh
-ui-engineer escalate claude claude.opus55.max claude.sonnet55.high
-ui-engineer review codex codex.sol.high codex.astra.high
-ui-engineer throughput claude claude.haiku.default claude.sonnet55.high
-vibecoding-check escalate codex codex.sol.ultra codex.astra.high
-vibecoding-check review claude claude.fable.xhigh claude.opus55.high
-vibecoding-check throughput codex codex.terra.default codex.astra.high
-video-director escalate gemini gemini.argon.high gemini.argon.medium
-video-director throughput gemini gemini.flash.default gemini.argon.medium
-video-editor escalate gemini gemini.argon.high gemini.argon.medium
-video-editor throughput gemini gemini.flash.default gemini.argon.medium
-voice-agent-builder throughput claude claude.haiku.default claude.fable.xhigh
-voice-narrator escalate gemini gemini.argon.high gemini.argon.medium
-voice-narrator throughput gemini gemini.flash.default gemini.argon.medium
-""".strip().splitlines())
+# Each work type now routes once per lane. Exercise the shadowing regression
+# independently by putting two profiles on a lane in a disposable runtime map.
+# These choices span model changes, effort-only changes and explicit budget tiers.
+SHADOWED_BINDINGS = tuple(
+    (kind, tier, lane, requested, primary)
+    for kind in dcb.WORK_TYPES
+    for tier in ("backup", "escalate", "review", "throughput")
+    for lane, requested, primary in (
+        ("codex", "codex.sol.ultra", "codex.sol.high"),
+        ("codex", "codex.astra.max", "codex.sol.high"),
+        ("claude", "claude.fable.max", "claude.fable.xhigh"),
+        ("claude", "claude.opus56.max", "claude.fable.max"),
+        ("claude", "claude.mythos52.max", "claude.opus56.high"),
+        ("gemini", "gemini.neon.high", "gemini.neon.medium"),
+        ("gemini", "gemini.helium.high", "gemini.neon.high"),
+    )
+)
 
 
 class ExplicitRouteTierTests(unittest.TestCase):
     def test_throughput_only_lane_requires_explicit_tier(self) -> None:
-        row = dcb._runtime_row(ROOT, "synthesizer")
+        changes = dict(primary_lane="codex", primary_profile="codex.sol.high",
+                       throughput_lane="gemini", throughput_profile="gemini.neon.medium")
+        row = {**dcb._runtime_row(ROOT, "light"), **changes}
         self.assertEqual(row["throughput_lane"], "gemini")
         with self.assertRaisesRegex(dcb.DispatchContextError, "does not select a gemini profile"):
             dcb._selected_profile(row, "gemini")
         self.assertEqual(
             dcb._selected_profile(row, "gemini", route_tier="throughput"),
-            "gemini.flash.high",
+            "gemini.neon.medium",
         )
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(dcb.DispatchContextError, "does not select a gemini profile"):
-                self._build_binding(Path(directory), "synthesizer", None, "gemini")
+                self._build_binding(Path(directory), "light", None, "gemini", changes=changes)
         with tempfile.TemporaryDirectory() as directory:
             root, _packet, authority = self._build_binding(
-                Path(directory), "synthesizer", "throughput", "gemini"
+                Path(directory), "light", "throughput", "gemini", changes=changes
             )
             guard = self._supervisor_profile_guard(root, authority)
             self.assertEqual(guard["controller_model_sha256"], authority["selected_model_sha256"])
             self.assertEqual(
                 tuple(authority["lane_args"]),
                 dcb._trusted_lane_args("gemini", dcb._profile_row(
-                    ROOT, lane="gemini", profile_id="gemini.flash.high"
+                    ROOT, lane="gemini", profile_id="gemini.neon.medium"
                 )),
             )
 
 
+    def test_codex_lane_args_never_wait_for_an_approval(self) -> None:
+        profile = dcb._profile_row(ROOT, lane="codex", profile_id="codex.sol.high")
+        args = dcb._trusted_lane_args("codex", profile)
+        pairs = list(zip(args, args[1:]))
+        self.assertIn(("-c", 'approval_policy="never"'), pairs)
+        # The effort pin stays last: other tests and the supervisor read args[-2:].
+        self.assertEqual(args[-2:], ("-c", 'model_reasoning_effort="high"'))
+        for lane in ("claude", "gemini", "grok"):
+            other = dcb._trusted_lane_args(lane, {"model_id": "m", "effort": "high"})
+            self.assertNotIn('approval_policy="never"', other)
+
+    def test_model_table_is_cut_and_holds_medium_rows(self) -> None:
+        with (ROOT / "shared/registries/profiles.tsv").open() as stream:
+            table = {row["profile_id"]: row for row in csv.DictReader(stream, delimiter="\t")}
+        self.assertEqual(len(table), 25)
+        self.assertEqual(list(table), sorted(table))
+        for profile_id in ("claude.opus56.medium", "claude.sonnet56.medium", "gemini.neon.medium",
+                           "gemini.helium.medium", "codex.astra.default"):
+            self.assertEqual(table[profile_id]["effort"], "medium", profile_id)
+        # Anthropic: start Fable at high; without this row "normal" ran it at xhigh.
+        self.assertEqual(table["claude.fable.high"]["effort"], "high")
+        # The owner asked for these two by name (December 20 and 22).
+        self.assertLessEqual({"claude.mythos52.max", "gemini.helium.xhigh"}, set(table))
+        for retired in ("gpt-daybreak", "claude-mythos-5-1", "claude-opus-5-5", "claude-sonnet-5-5",
+                        "gemini-3.8-flash", "gemini-4-argon", "gemini-4-hydrogen", "gpt-6-luna",
+                        "grok-4.5", "grok-4.6"):
+            named = [p for p, row in table.items() if row["model_id"].startswith(retired)]
+            self.assertEqual(named, [], retired)
+        self.assertNotIn("claude-opus-5", {row["model_id"] for row in table.values()})
+        with (ROOT / "shared/specialist-runtime-map.tsv").open() as stream:
+            for row in csv.DictReader(stream, delimiter="\t"):
+                for tier in ("primary", "backup", "escalate", "review", "throughput"):
+                    cell = row[f"{tier}_profile"]
+                    if cell != "none":
+                        with self.subTest(specialist=row["specialist"], tier=tier):
+                            self.assertIn(cell, table)
+                            self.assertEqual(table[cell]["lane"], row[f"{tier}_lane"])
+
     def test_effort_comparison_detects_codex_high_max_difference(self) -> None:
         args = {}
-        for effort in ("high", "max"):
-            profile = dcb._profile_row(
-                ROOT, lane="codex", profile_id=f"codex.astra.{effort}"
-            )
+        for effort, profile_id in (("high", "codex.sol.high"), ("max", "codex.astra.max")):
+            profile = dcb._profile_row(ROOT, lane="codex", profile_id=profile_id)
             args[effort] = dcb._trusted_lane_args("codex", profile)
             self.assertEqual(args[effort][-2:], (
                 "-c", f'model_reasoning_effort="{effort}"'
@@ -260,24 +192,26 @@ class ExplicitRouteTierTests(unittest.TestCase):
         # Regression guard for the harness bug where a static codex adapter/overlay pin
         # of model_reasoning_effort shadowed the selected profile. The launch args are
         # the single source of effort truth and must render the escalate profile's
-        # effort (devops-engineer escalate -> codex.sol.ultra -> effort "ultra").
-        specialist = "devops-engineer"
-        row = dcb._runtime_row(ROOT, specialist)
+        # effort even if it is different from the primary effort.
+        specialist = "build"
+        row = dict(dcb._runtime_row(ROOT, specialist),
+                   escalate_lane="codex", escalate_profile="codex.sol.ultra")
         profile_id = dcb._selected_profile(row, "codex", route_tier="escalate")
         self.assertEqual(profile_id, "codex.sol.ultra")
         profile = dcb._profile_row(ROOT, lane="codex", profile_id=profile_id)
         self.assertEqual(profile["effort"], "ultra")
-        args = dcb.trusted_lane_args_for(
-            ROOT, lane="codex", specialist=specialist, route_tier="escalate"
-        )
+        with mock.patch.object(dcb, "_runtime_row", return_value=row):
+            args = dcb.trusted_lane_args_for(
+                ROOT, lane="codex", specialist=specialist, route_tier="escalate"
+            )
         self.assertEqual(
             args[-2:], ("-c", f'model_reasoning_effort="{profile["effort"]}"')
         )
 
     def test_known_shadowed_bindings(self) -> None:
-        self.assertEqual(len(SHADOWED_BINDINGS), 117)
-        self.assertEqual(len({case[0] for case in SHADOWED_BINDINGS}), 65)
-        self.assertEqual(sum(case[1] == "review" for case in SHADOWED_BINDINGS), 22)
+        self.assertEqual(len(SHADOWED_BINDINGS), 112)
+        self.assertEqual({case[0] for case in SHADOWED_BINDINGS}, set(dcb.WORK_TYPES))
+        self.assertEqual(sum(case[1] == "review" for case in SHADOWED_BINDINGS), 28)
         for specialist, tier, lane, expected, previous in SHADOWED_BINDINGS:
             with self.subTest(specialist=specialist, tier=tier):
                 # An earlier matching tier must not shadow the explicit one.
@@ -328,7 +262,9 @@ class ExplicitRouteTierTests(unittest.TestCase):
                         kwargs = dict(lane=lane, specialist=row["specialist"], route_tier=requested)
                         self.assertEqual(
                             dcb.trusted_lane_args_for(ROOT, **kwargs),
-                            dcb._trusted_lane_args(lane, selected),
+                            # `security` is the only Grok-routed role without web search.
+                            dcb._trusted_lane_args(
+                                lane, selected, web_search=row["specialist"] != "security"),
                         )
                         self.assertEqual(
                             dcb.selected_model_sha256_for(ROOT, **kwargs),
@@ -339,12 +275,13 @@ class ExplicitRouteTierTests(unittest.TestCase):
                     if legacy_id is not None and legacy_id != profile_id:
                         divergences.append((row["specialist"], tier, lane, profile_id, legacy_id))
                         model_changes += legacy["model_id"] != expected["model_id"]
-        self.assertEqual((len(rows), count, model_changes), (71, 328, 86))
-        self.assertEqual(divergences, list(SHADOWED_BINDINGS))
+        self.assertEqual((len(rows), count, model_changes), (4, 16, 0))
+        self.assertEqual(divergences, [])
 
     @staticmethod
-    def _build_binding(base: Path, specialist: str, tier: str | None, lane: str):
-        row = dcb._runtime_row(ROOT, specialist)
+    def _build_binding(base: Path, specialist: str, tier: str | None, lane: str, profile: str | None = None,
+                       aperture: str | None = None, changes: dict[str, str] | None = None):
+        row = {**dcb._runtime_row(ROOT, specialist), **(changes or {})}
         root, packet = DispatchContextBuilderTests()._fake_repo_for_lane(
             base, lane=lane, model=dcb.LANE_TO_MODEL[lane],
             specialist=specialist, source_namespace=row["source_namespace"],
@@ -358,7 +295,16 @@ class ExplicitRouteTierTests(unittest.TestCase):
         )
         if tier is not None:
             packet.write_text(packet.read_text().replace(
-                "mode: project\n", f"mode: project\nroute_tier: {tier}\n"
+                "mode: modeless\n", f"mode: modeless\nroute_tier: {tier}\n"
+            ))
+        if aperture is not None:
+            packet.write_text(packet.read_text().replace(
+                "mode: modeless\n", f"mode: modeless\nmemory_aperture: {aperture}\n"
+            ))
+        if profile is not None:
+            packet.write_text(packet.read_text().replace(
+                "mode: modeless\n", f"mode: modeless\nroute_profile: {profile}\n"
+                "model_override_reason: Operator requested this model profile.\n"
             ))
         with mock.patch.dict(dcb.LANE_CLI_PATHS, {lane: Path("/bin/sh")}):
             context = dcb.build_context(
@@ -391,6 +337,9 @@ class ExplicitRouteTierTests(unittest.TestCase):
             "ContractError": vc.ContractError,
             "DispatchContextError": dcb.DispatchContextError,
             "packet_route_tier": dcb.packet_route_tier,
+            "parse_task_packet": dcb.parse_task_packet,
+            "packet_profile_id": dcb.packet_profile_id,
+            "_runtime_row": dcb._runtime_row,
             "trusted_lane_args_for": dcb.trusted_lane_args_for,
             "selected_model_sha256_for": dcb.selected_model_sha256_for,
             "lane_policy_evidence_for": dcb.lane_policy_evidence_for,
@@ -399,9 +348,13 @@ class ExplicitRouteTierTests(unittest.TestCase):
         return namespace
 
     def test_builder_and_supervisor_agree_for_every_shadowed_binding(self) -> None:
-        for specialist, tier, lane, profile_id, _previous in SHADOWED_BINDINGS:
+        for specialist, tier, lane, profile_id, previous in SHADOWED_BINDINGS:
             with self.subTest(specialist=specialist, tier=tier), tempfile.TemporaryDirectory() as directory:
-                root, _packet, authority = self._build_binding(Path(directory), specialist, tier, lane)
+                changes = {"primary_lane": lane, "primary_profile": previous,
+                           f"{tier}_lane": lane, f"{tier}_profile": profile_id}
+                root, _packet, authority = self._build_binding(
+                    Path(directory), specialist, tier, lane, changes=changes
+                )
                 profile = dcb._profile_row(ROOT, lane=lane, profile_id=profile_id)
                 expected_hash = hashlib.sha256(dcb._canonical_json(
                     {"profile_id": profile_id, "profile": profile}
@@ -424,26 +377,150 @@ class ExplicitRouteTierTests(unittest.TestCase):
                 self.assertEqual(guard["controller_lane_args"], tuple(authority["lane_args"]))
                 self.assertEqual(set(authority), EXPECTED_AUTHORITY_FIELDS)
 
+    def test_grok_builder_and_supervisor_agree_on_web_search(self) -> None:
+        # The fake repo has no role briefs, and an unreadable brief counts as blind,
+        # so each case states the answer. The memory setting must not change it.
+        for blind in (False, True):
+            for aperture in ("none", "default", "cold"):
+                with self.subTest(blind=blind, aperture=aperture), \
+                        tempfile.TemporaryDirectory() as directory, \
+                        mock.patch.object(dcb, "role_requires_blind_discovery", return_value=blind):
+                    root, _packet, authority = self._build_binding(
+                        Path(directory), "light", "escalate", "grok", aperture=aperture
+                    )
+                    self.assertEqual(authority["memory_context"]["aperture"], aperture)
+                    self.assertEqual("--disable-web-search" in authority["lane_args"], blind)
+                    self.assertNotIn("--no-subagents", authority["lane_args"])
+                    guard = self._supervisor_profile_guard(root, authority)
+                    self.assertEqual(guard["controller_lane_args"], tuple(authority["lane_args"]))
+                    if blind:  # a launch that claims web search anyway is refused
+                        forged = dict(authority, lane_args=[
+                            a for a in authority["lane_args"] if a != "--disable-web-search"
+                        ])
+                        with self.assertRaisesRegex(ValueError, "lane arguments"):
+                            self._supervisor_profile_guard(root, forged)
+
     def test_primary_positive_control_and_quoted_review(self) -> None:
         for tier in (None, "primary", "review", "'review'", '\"review\"'):
             with self.subTest(tier=tier), tempfile.TemporaryDirectory() as directory:
-                lane = "codex" if tier in (None, "primary") else "claude"
+                lane = "codex" if tier in (None, "primary") else "gemini"
                 root, _packet, authority = self._build_binding(
-                    Path(directory), "backend-engineer", tier, lane
+                    Path(directory), "build", tier, lane
                 )
                 guard = self._supervisor_profile_guard(root, authority)
                 self.assertEqual(guard["controller_model_sha256"], authority["selected_model_sha256"])
-                profile_id = "codex.astra.high" if lane == "codex" else "claude.fable.xhigh"
+                profile_id = "codex.sol.high" if lane == "codex" else "gemini.neon.high"
                 profile = dcb._profile_row(ROOT, lane=lane, profile_id=profile_id)
                 self.assertEqual(tuple(authority["lane_args"]), dcb._trusted_lane_args(lane, profile))
+
+    def test_profile_override_builder_and_supervisor_agree(self) -> None:
+        for profile_id in (None, "claude.opus56.max", "claude.sonnet56.high"):
+            with self.subTest(profile=profile_id), tempfile.TemporaryDirectory() as directory:
+                root, packet, authority = self._build_binding(
+                    Path(directory), "build", None, "claude", profile_id
+                )
+                expected = dcb._profile_row(ROOT, lane="claude", profile_id=profile_id or "claude.opus56.high")
+                guard = self._supervisor_profile_guard(root, authority)
+                self.assertEqual(guard["controller_model_sha256"], authority["selected_model_sha256"])
+                self.assertEqual(guard["controller_lane_args"], dcb._trusted_lane_args("claude", expected))
+                self.assertEqual(tuple(authority["lane_args"]), guard["controller_lane_args"])
+                # Keep the packet authenticated while independently testing both equality guards.
+                for field, wrong, message in (
+                    ("lane_args", ["--model", "wrong"], "lane arguments"),
+                    ("selected_model_sha256", "0" * 64, "selected model"),
+                ):
+                    with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+                        self._supervisor_profile_guard(root, {**authority, field: wrong})
+
+    def test_profile_override_supervisor_refuses_invalid_authenticated_packet(self) -> None:
+        for profile in ("codex.sol.high", "claude.unknown"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                root, packet, authority = self._build_binding(Path(directory), "build", None, "claude")
+                packet.write_text(packet.read_text().replace("mode: modeless\n", f"mode: modeless\nroute_profile: {profile}\n"))
+                authority["packet_sha256"] = dcb._sha256_file(packet)
+                with self.assertRaisesRegex(ValueError, "trusted launch profile cannot be resolved"):
+                    self._supervisor_profile_guard(root, authority)
+                with self.assertRaises(dcb.DispatchContextError):
+                    self._build_binding(Path(directory) / "invalid", "build", None, "claude", profile)
+
+    def test_native_fallback_profiles_are_refused_by_builder_and_supervisor(self) -> None:
+        with (ROOT / "shared/registries/profiles.tsv").open() as stream:
+            profiles = {row["profile_id"]: row for row in csv.DictReader(stream, delimiter="\t")}
+        for profile_id in ("claude.sonnet.default", "claude.sonnet.default"):
+            with self.subTest(profile=profile_id), tempfile.TemporaryDirectory() as directory:
+                root, packet, authority = self._build_binding(
+                    Path(directory), "build", None, "claude", "claude.sonnet56.high"
+                )
+                profile = profiles[profile_id]
+                packet.write_text(packet.read_text().replace("claude.sonnet56.high", profile_id))
+                authority.update(
+                    packet_sha256=dcb._sha256_file(packet),
+                    lane_args=list(dcb._trusted_lane_args("claude", profile)),
+                    selected_model_sha256=hashlib.sha256(dcb._canonical_json(
+                        {"profile_id": profile_id, "profile": profile}
+                    )).hexdigest(),
+                )
+                # Arguments, packet hash and model hash all agree with the refused profile.
+                with self.assertRaisesRegex(ValueError, "native-fallback-only"):
+                    self._supervisor_profile_guard(root, authority)
+                with self.assertRaisesRegex(dcb.DispatchContextError, "native-fallback-only"):
+                    self._build_binding(Path(directory) / "invalid", "build", None, "claude", profile_id)
+
+    def test_supervisor_requires_reason_even_when_override_hashes_match(self) -> None:
+        for lane, profile_id in (("codex", "codex.sol.ultra"), ("claude", "claude.sonnet56.high")):
+            for reason in (None, "none", '"none"', "...", ""):
+                with self.subTest(lane=lane, reason=reason), tempfile.TemporaryDirectory() as directory:
+                    root, packet, authority = self._build_binding(
+                        Path(directory), "build", None, lane, profile_id
+                    )
+                    self._supervisor_profile_guard(root, authority)
+                    reason_line = "model_override_reason: Operator requested this model profile.\n"
+                    packet.write_text(packet.read_text().replace(
+                        reason_line, "" if reason is None else f"model_override_reason: {reason}\n"
+                    ))
+                    authority["packet_sha256"] = dcb._sha256_file(packet)
+                    with self.assertRaisesRegex(ValueError, "explanatory model_override_reason"):
+                        self._supervisor_profile_guard(root, authority)
+                    fields, _ = dcb.parse_task_packet(packet)
+                    with self.assertRaisesRegex(dcb.DispatchContextError, "explanatory model_override_reason"):
+                        dcb.packet_profile_id(root, dcb._runtime_row(root, "build"), lane, fields)
+
+    def test_supervisor_and_builder_reject_nested_profile_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root, packet, authority = self._build_binding(
+                Path(directory), "build", None, "claude", "claude.sonnet56.high"
+            )
+            original = packet.read_text()
+            for spelling in ('"claude.sonnet56.high"', "'claude.sonnet56.high'", '\"\'claude.sonnet56.high\'\"'):
+                with self.subTest(spelling=spelling):
+                    packet.write_text(original.replace("route_profile: claude.sonnet56.high", f"route_profile: {spelling}"))
+                    authority["packet_sha256"] = dcb._sha256_file(packet)
+                    if spelling == '\"\'claude.sonnet56.high\'\"':
+                        with self.assertRaisesRegex(ValueError, "profile registry id"):
+                            self._supervisor_profile_guard(root, authority)
+                        fields, _ = dcb.parse_task_packet(packet)
+                        with self.assertRaisesRegex(dcb.DispatchContextError, "profile registry id"):
+                            dcb.packet_profile_id(root, dcb._runtime_row(root, "build"), "claude", fields)
+                    else:
+                        guard = self._supervisor_profile_guard(root, authority)
+                        self.assertEqual(guard["controller_model_sha256"], authority["selected_model_sha256"])
+
+    def test_profile_override_keeps_tier_guards(self) -> None:
+        row = dcb._runtime_row(ROOT, "build")
+        with self.assertRaisesRegex(dcb.DispatchContextError, "route_tier"):
+            dcb._selected_profile(row, "claude", route_tier="primary", route_profile="claude.sonnet56.high")
+        self.assertIsNone(dcb.packet_route_profile({}))
+        for raw in (None, "", "none", "[]", [], {}, True, 1, "claude.sonnet56.high\ncontinued"):
+            with self.subTest(raw=raw), self.assertRaises(dcb.DispatchContextError):
+                dcb.packet_route_profile({"route_profile": raw})
 
     def test_invalid_tiers_and_unbound_routes_fail_closed(self) -> None:
         self.assertIsNone(dcb.packet_route_tier({}))
         for raw in (None, "", "none", "null", "Review", "escalation", "[]", [], {}, True, 1):
             with self.subTest(raw=raw), self.assertRaises(dcb.DispatchContextError):
                 dcb.packet_route_tier({"route_tier": raw})
-        row = {"primary_lane": "codex", "primary_profile": "codex.astra.high",
-               "review_lane": "claude", "review_profile": "claude.opus55.max"}
+        row = {"primary_lane": "codex", "primary_profile": "codex.sol.high",
+               "review_lane": "claude", "review_profile": "claude.opus56.max"}
         for tier, lane in (("review", "codex"), ("backup", "codex"), ("throughput", "codex"), ("typo", "codex")):
             with self.subTest(tier=tier), self.assertRaises(dcb.DispatchContextError):
                 dcb._selected_profile(row, lane, route_tier=tier)
@@ -455,15 +532,15 @@ class ExplicitRouteTierTests(unittest.TestCase):
         for tier in ("", "none", "null", "[]", "true", "Review", "review"):
             with self.subTest(tier=tier), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaisesRegex(dcb.DispatchContextError, "route_tier"):
-                    self._build_binding(Path(directory), "backend-engineer", tier, "codex")
+                    self._build_binding(Path(directory), "build", tier, "codex")
         # A real heightened row still has no throughput slot to select.
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(dcb.DispatchContextError, "route_tier"):
-                self._build_binding(Path(directory), "security-analyst", "throughput", "codex")
+                self._build_binding(Path(directory), "security", "throughput", "codex")
 
     def test_explicit_tier_keeps_registry_lane_and_model_checks(self) -> None:
         row = {"review_lane": "claude", "review_profile": "missing-profile"}
-        for profile in ("missing-profile", "codex.astra.high"):
+        for profile in ("missing-profile", "codex.sol.high"):
             row["review_profile"] = profile
             with mock.patch.object(dcb, "_runtime_row", return_value=row):
                 for resolver in (dcb.selected_model_sha256_for, dcb.trusted_lane_args_for):
@@ -473,12 +550,13 @@ class ExplicitRouteTierTests(unittest.TestCase):
     def test_supervisor_rejects_substitution_and_packet_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root, packet, authority = self._build_binding(
-                Path(directory), "experimental-attacker", "review", "claude"
+                Path(directory), "media", "review", "claude",
+                changes={"backup_lane": "claude", "backup_profile": "claude.fable.max"},
             )
             self._supervisor_profile_guard(root, authority)
             for field, value, reason in (
-                ("lane_args", list(dcb.trusted_lane_args_for(root, lane="claude", specialist="experimental-attacker")), "lane arguments"),
-                ("selected_model_sha256", dcb.selected_model_sha256_for(root, lane="claude", specialist="experimental-attacker"), "selected model"),
+                ("lane_args", list(dcb.trusted_lane_args_for(root, lane="claude", specialist="media")), "lane arguments"),
+                ("selected_model_sha256", dcb.selected_model_sha256_for(root, lane="claude", specialist="media"), "selected model"),
                 ("lane_policy_row_sha256", "0" * 64, "auth policy"),
             ):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
@@ -518,11 +596,11 @@ class DispatchContextBuilderTests(unittest.TestCase):
         )
 
     def test_empty_scope_survives_preflight_context_and_supervisor_guard(self) -> None:
-        for specialist in ("code-reviewer", "security-analyst", "skeptic", "architect"):
+        for specialist in dcb.WORK_TYPES:
             for scope, typed in (("[]", False), ("[]", True), ("[_state/canary/]", False)):
                 with self.subTest(specialist=specialist, scope=scope, typed=typed):
                     with tempfile.TemporaryDirectory() as directory:
-                        lane = "claude" if specialist == "skeptic" else "codex"
+                        lane = "claude" if specialist == "light" else "codex"
                         model = "claude" if lane == "claude" else "gpt-codex"
                         root, packet = self._fake_repo_for_lane(
                             Path(directory), lane=lane, model=model,
@@ -643,9 +721,9 @@ class DispatchContextBuilderTests(unittest.TestCase):
 
     def test_context_admission_requires_return_artifact_by_both_names(self) -> None:
         base_fields = {
-            "source_namespace": "coding",
+            "source_namespace": "shared",
             "run_id": "RUN-RETURN-ARTIFACT",
-            "mode": "project",
+            "mode": "modeless",
         }
         for raw in (None, "", "''", '\"\"'):
             with self.subTest(raw=raw):
@@ -668,6 +746,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             fixture_root = Path(directory)
+            install_dispatch_assets(fixture_root)
             packet = fixture_root / "packet.md"
 
             def dispatch(
@@ -678,9 +757,10 @@ class DispatchContextBuilderTests(unittest.TestCase):
                     f"id: {task_id}",
                     "run_id: RUN-RETURN-ARTIFACT-DRY-RUN",
                     "to_model: gpt-codex",
-                    "specialist: none",
-                    "source_namespace: coding",
-                    "mode: project",
+                    "specialist: build",
+                    "risk: []",
+                    "source_namespace: shared",
+                    "mode: modeless",
                     "result_type: normal",
                     f"write_scope: [{artifact}]",
                     "parallel_safe: false",
@@ -735,7 +815,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
                 "codex": "openai-subscription",
                 "claude": "anthropic-subscription",
                 "gemini": "google-oauth",
-                "grok": "xai-api-key",
+                "grok": "xai-subscription",
             },
         )
 
@@ -747,7 +827,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
                         Path(directory), lane=lane, model=lane
                     )
                     args = dcb.trusted_lane_args_for(
-                        root, lane=lane, specialist=f"{lane}-canary"
+                        root, lane=lane, specialist="build"
                     )
                     self.assertEqual(
                         args[args.index("--model") + 1], f"{lane}-test-model"
@@ -783,12 +863,40 @@ class DispatchContextBuilderTests(unittest.TestCase):
             (
                 "--permission-mode",
                 "bypassPermissions",
-                "--no-subagents",
+                "--no-memory",
                 "--disable-web-search",
                 "--model",
                 "grok-4.7",
             ),
         )
+
+    def test_grok_web_search_is_on_only_when_the_caller_allows_it(self) -> None:
+        profile = {"model_id": "grok-4.7", "effort": "default"}
+        # Grok's own notes stay off whatever web search does.
+        self.assertEqual(
+            dcb._trusted_lane_args("grok", profile, web_search=True),
+            ("--permission-mode", "bypassPermissions", "--no-memory",
+             "--model", "grok-4.7"),
+        )
+        self.assertIn("--disable-web-search", dcb._trusted_lane_args("grok", profile))
+        self.assertEqual(
+            dcb._trusted_lane_args("codex", profile, web_search=True),
+            dcb._trusted_lane_args("codex", profile),
+        )
+
+    def test_grok_web_search_is_refused_for_blind_security_and_unknown_work(self) -> None:
+        for specialist in ("light", "build", "media"):
+            with self.subTest(specialist=specialist):
+                self.assertTrue(dcb._grok_web_search_allowed(ROOT, specialist))
+        for specialist in ("security", "no-such-type"):
+            with self.subTest(specialist=specialist):
+                self.assertFalse(dcb._grok_web_search_allowed(ROOT, specialist))
+        # Each reason is enough by itself: a blind brief outside security, and the
+        # `security` type even if its brief stopped saying it is blind.
+        with mock.patch.object(dcb, "role_requires_blind_discovery", return_value=True):
+            self.assertFalse(dcb._grok_web_search_allowed(ROOT, "light"))
+        with mock.patch.object(dcb, "role_requires_blind_discovery", return_value=False):
+            self.assertFalse(dcb._grok_web_search_allowed(ROOT, "security"))
 
     def test_agy_external_mcp_budget_is_numeric_and_deny_by_default(self) -> None:
         self.assertEqual(dcb.agy_external_mcp_max_calls({}), 0)
@@ -833,7 +941,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
                 "claude": "subscription",
                 "codex": "subscription",
                 "gemini": "subscription",
-                "grok": "xai-api-key",
+                "grok": "subscription",
             },
         )
         self.assertEqual(
@@ -842,32 +950,9 @@ class DispatchContextBuilderTests(unittest.TestCase):
                 for lane, row in by_lane.items()
             },
             {
-                "claude": {
-                    "claude.fable.max",
-                    "claude.fable.xhigh",
-                    "claude.haiku.default",
-                    "claude.mythos.max",
-                    "claude.opus55.high",
-                    "claude.opus55.max",
-                    "claude.opus55.xhigh",
-                    "claude.sonnet55.high",
-                },
-                # Runtime-map selections include Terra budget slots.
-                "codex": {
-                    "codex.astra.high",
-                    "codex.astra.max",
-                    "codex.daybreak.default",
-                    "codex.daybreak.max",
-                    "codex.sol.high",
-                    "codex.sol.ultra",
-                    "codex.terra.default",
-                },
-                "gemini": {
-                    "gemini.argon.medium", "gemini.argon.high",
-                    "gemini.flash.default", "gemini.flash.distill", "gemini.flash.high",
-                },
-                # Profiles are inventoried from live runtime-map selections;
-                # 4.5 and 4.6 remain optional; mapped Grok routes select 4.7.
+                "claude": {"claude.opus56.high"},
+                "codex": {"codex.sol.high"},
+                "gemini": {"gemini.neon.high"},
                 "grok": {"grok.4.7.default"},
             },
         )
@@ -922,11 +1007,11 @@ class DispatchContextBuilderTests(unittest.TestCase):
         lane: str,
         model: str,
         specialist: str | None = None,
-        source_namespace: str = "coding",
+        source_namespace: str = "shared",
         mailbox_return_namespace: str | None = None,
     ) -> tuple[Path, Path]:
         root = base / lane
-        specialist = specialist or f"{lane}-canary"
+        specialist = specialist or "build"
         namespace = source_namespace
         header = (
             (ROOT / "shared" / "specialist-runtime-map.tsv")
@@ -941,6 +1026,8 @@ class DispatchContextBuilderTests(unittest.TestCase):
                 "source_namespace": namespace,
                 "capability_class": "implementation",
                 "safety_tags": "[]",
+                "safety_level": "high" if specialist == "security" else "medium",
+                "tags": "[work-type]",
                 "primary_lane": lane,
                 "primary_profile": f"{lane}-default",
             }
@@ -1068,7 +1155,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
             {
                 "task_id": task_id,
                 "run_id": "RUN-TEST",
-                "mode": "project",
+                "mode": "modeless",
                 "result_type": "normal",
                 "to_model": model,
                 "dispatch_kind": "single",
@@ -1083,13 +1170,19 @@ class DispatchContextBuilderTests(unittest.TestCase):
             / dcb.canonical_mailbox_relative("inbox", task_id)
         )
         packet.parent.mkdir(parents=True)
+        safety = "risk: []\n" if specialist == "build" else ""
+        if specialist == "security":
+            reviewer = "gpt-codex" if model == "claude" else "claude"
+            safety = ("mandatory_review: true\nreview_triggers: [blast_radius]\n"
+                      f"review_model: {reviewer}\n")
         packet.write_text(
             "---\n"
             f"id: {task_id}\n"
             f"to_model: {model}\n"
             f"specialist: {specialist}\n"
             f"source_namespace: {namespace}\n"
-            "mode: project\n"
+            f"{safety}"
+            "mode: modeless\n"
             "run_id: RUN-TEST\n"
             f"write_scope: {write_scope}\n"
             f"return_artifact: {return_artifact}\n"
@@ -1124,7 +1217,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
                 },
                 dcb.lane_policy_evidence_for(root, "codex"),
             )
-            entry = dcb.scs.load_source(root)[0][("codex-canary", "gpt-codex")]
+            entry = dcb.scs.load_source(root)[0][("build", "gpt-codex")]
             self.assertEqual(
                 authority["capability_surface_sha256"],
                 dcb.scs.role_surface_sha256(entry),
@@ -1160,7 +1253,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
                 Path(directory),
                 lane="codex",
                 model="gpt-codex",
-                specialist="shared-canary",
+                specialist="light",
                 source_namespace="shared",
                 mailbox_return_namespace="shared",
             )
@@ -1374,7 +1467,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
                 dcb.trusted_lane_args_for(
                     root,
                     lane="codex",
-                    specialist="codex-canary",
+                    specialist="build",
                 ),
             )
             self.assertEqual(
@@ -1457,7 +1550,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
                         dcb.trusted_lane_args_for(
                             root,
                             lane=lane,
-                            specialist=f"{lane}-canary",
+                            specialist="build",
                         ),
                     )
                     self.assertIn("--model", authority["lane_args"])
@@ -1485,15 +1578,14 @@ class DispatchContextBuilderTests(unittest.TestCase):
                         dcb.SETTLED_T1P1_BUNDLE_SHA256,
                     )
 
-    def test_memory_aperture_defaults_to_default_and_focused_requires_exact_target(
+    def test_memory_aperture_defaults_to_none_and_focused_requires_exact_target(
         self,
     ) -> None:
         # Changed 2026-08-17 (memory-loop spec §4): a packet with no
         # `memory_aperture` used to resolve to `cold`, which is why 2,665 of
         # 2,669 measured dispatches ran memory-blind. The equality below is
-        # exact on purpose -- it must fail if the default is put back to
-        # `cold`, and it must fail on any other aperture too, so do not
-        # relax it to "is a member of MEMORY_APERTURES".
+        # exact on purpose, so do not relax it to "is a member of
+        # MEMORY_APERTURES".
         with tempfile.TemporaryDirectory() as directory:
             root, packet = self._fake_repo_for_lane(
                 Path(directory), lane="codex", model="gpt-codex"
@@ -1509,20 +1601,37 @@ class DispatchContextBuilderTests(unittest.TestCase):
                     now=1_784_800_000,
                     nonce="6" * 64,
                 )
+            # Changed 2026-12-23 (v3 spec section 5): workers read no memory
+            # unless a packet names an aperture, so an omitted field is `none`.
             self.assertEqual(
-                omitted["authority"]["memory_context"]["aperture"], "default"
+                omitted["authority"]["memory_context"]["aperture"], "none"
             )
             self.assertIsNone(omitted["authority"]["memory_context"]["focus"])
-            # The prompt has to agree with the policy the broker enforces.
-            # `memory.default.v1` permits recall, so a launch prompt telling
-            # the worker otherwise would switch memory back off in the only
-            # place that runs.
-            self.assertIn("Recall prior context ONCE", omitted["task_prompt"])
-            self.assertNotIn(
-                "Do not call recall or get_note", omitted["task_prompt"]
-            )
+            self.assertIn("Memory is off", omitted["task_prompt"])
+            self.assertNotIn("Recall prior context ONCE", omitted["task_prompt"])
+            self.assertNotIn("record_usage", omitted["task_prompt"])
 
             original = packet.read_text(encoding="utf-8")
+            # An explicit `default` still lets the worker recall, and the prompt
+            # has to agree with the policy the broker enforces for it.
+            packet.write_text(
+                original.replace(
+                    "\n---\n\nWrite the result.",
+                    "\nmemory_aperture: default\n---\n\nWrite the result.",
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                dcb.LANE_CLI_PATHS, {"codex": Path("/bin/sh")}, clear=True
+            ):
+                explicit = dcb.build_context(
+                    root, packet, attempt_id="d-" + "5" * 32, generation=1,
+                    now=1_784_800_000, nonce="6" * 64,
+                )
+            self.assertEqual(explicit["authority"]["memory_context"]["aperture"], "default")
+            self.assertIn("Recall prior context ONCE", explicit["task_prompt"])
+            self.assertNotIn("Do not call recall or get_note", explicit["task_prompt"])
+            packet.write_text(original, encoding="utf-8")
             packet.write_text(
                 original.replace(
                     "\n---\n\nWrite the result.",
@@ -1612,7 +1721,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
         admission = {
             "task_id": "TASK-2026-08-24-9001-review-agreement",
             "run_id": "PRJ-REVIEW",
-            "mode": "project",
+            "mode": "modeless",
             "result_type": "normal",
             "to_model": "gpt-codex",
             "dispatch_kind": "single",
@@ -1697,7 +1806,7 @@ class DispatchContextBuilderTests(unittest.TestCase):
         admission: dict[str, object] = {
             "task_id": task_id,
             "run_id": "RUN-TEST",
-            "mode": "project",
+            "mode": "modeless",
             "result_type": "normal",
             "to_model": "gpt-codex",
             "dispatch_kind": dispatch_kind,
@@ -2013,7 +2122,7 @@ class OutputBridgeTests(unittest.TestCase):
             self.assertTrue(retry["artifact_idempotent"])
             self.assertTrue(retry["envelope_idempotent"])
 
-    def _stage_project_close(
+    def _stage_run_close(
         self,
         directory: str,
         *,
@@ -2026,7 +2135,7 @@ class OutputBridgeTests(unittest.TestCase):
         result_relative = "_state/cutover-canary/close.md"
         result = worktree / result_relative
         result.parent.mkdir(parents=True)
-        result.write_text("Project close package.\n", encoding="utf-8")
+        result.write_text("Run close package.\n", encoding="utf-8")
         manifest_relative = f"_state/runs/{run_id}/manifest.yaml"
         manifest = worktree / manifest_relative
         manifest.parent.mkdir(parents=True)
@@ -2045,7 +2154,7 @@ class OutputBridgeTests(unittest.TestCase):
             "status: complete\n"
             f"return_artifact: {result_relative}\n"
             "---\n\n"
-            "Project close completed.\n",
+            "Run close completed.\n",
             encoding="utf-8",
         )
         authority = {
@@ -2054,7 +2163,7 @@ class OutputBridgeTests(unittest.TestCase):
             "attempt_id": "d-" + "c" * 32,
             "generation": 1,
             "run_id": run_id,
-            "mode_profile": "project",
+            "mode_profile": "modeless",
             "write_paths": [result_relative, manifest_relative],
             "evidence_outputs": [
                 {
@@ -2066,11 +2175,11 @@ class OutputBridgeTests(unittest.TestCase):
         }
         return root, worktree, authority, manifest_relative
 
-    def test_project_close_pass_record_releases_result_and_envelope(self) -> None:
-        task_id = "TASK-2026-08-11-0771-project-close-pass"
-        run_id = "V4-PROJECT-CLOSE-PASS"
+    def test_run_close_pass_record_releases_result_and_envelope(self) -> None:
+        task_id = "TASK-2026-08-11-0771-run-close-pass"
+        run_id = "V4-RUN-CLOSE-PASS"
         with tempfile.TemporaryDirectory() as directory:
-            root, worktree, authority, manifest_relative = self._stage_project_close(
+            root, worktree, authority, manifest_relative = self._stage_run_close(
                 directory, task_id=task_id, run_id=run_id
             )
             prepared = dcb.prepare_worktree_outputs(root, worktree, authority)
@@ -2081,10 +2190,10 @@ class OutputBridgeTests(unittest.TestCase):
             state_text = (
                 "---\n"
                 f"run_id: {run_id}\n"
-                "mode: project\n"
+                "mode: modeless\n"
                 "verdict: PASS\n"
                 "---\n\n"
-                "# Project close PASS canary\n"
+                "# Run close PASS canary\n"
             )
 
             def passing_verifier(command, **kwargs):
@@ -2112,11 +2221,11 @@ class OutputBridgeTests(unittest.TestCase):
                 "PASS",
             )
 
-    def test_project_close_retry_record_blocks_result_and_envelope(self) -> None:
-        task_id = "TASK-2026-08-11-0772-project-close-retry"
-        run_id = "V4-PROJECT-CLOSE-RETRY"
+    def test_run_close_retry_record_blocks_result_and_envelope(self) -> None:
+        task_id = "TASK-2026-08-11-0772-run-close-retry"
+        run_id = "V4-RUN-CLOSE-RETRY"
         with tempfile.TemporaryDirectory() as directory:
-            root, worktree, authority, manifest_relative = self._stage_project_close(
+            root, worktree, authority, manifest_relative = self._stage_run_close(
                 directory, task_id=task_id, run_id=run_id
             )
             prepared = dcb.prepare_worktree_outputs(root, worktree, authority)
@@ -2127,10 +2236,10 @@ class OutputBridgeTests(unittest.TestCase):
             state_text = (
                 "---\n"
                 f"run_id: {run_id}\n"
-                "mode: project\n"
+                "mode: modeless\n"
                 "verdict: RETRY-NEEDED\n"
                 "---\n\n"
-                "# Project close RETRY canary\n"
+                "# Run close RETRY canary\n"
             )
 
             def failing_verifier(command, **kwargs):

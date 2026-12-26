@@ -3,8 +3,8 @@ auth.role_required	authority	onlyOwner; onlyRole(X); require(msg.sender == admin
 auth.role_grantable	authority	grantRole reachable; setAdmin reachable; set_authority reachable by a non-admin path
 auth.caller_unconstrained	authority	no msg.sender check; AccountInfo without is_signer; permissionless entrypoint
 auth.signature_required	authority	ECDSA/ed25519 recover-and-compare; TSS threshold signature; is_signer enforced on the payer
-state.one_shot	state	isExecuted[id] set once and never cleared; executed_sub_tx marker; nonce burned; replay marker PDA never closed
-state.value_unbound	state	attacker-chosen field reaching a sink unvalidated; stored_ix_data unchecked; req.token unvalidated
+state.one_shot	state	sample_used[id] set once and never cleared; example_receipt marker; nonce burned; replay marker PDA never closed
+state.value_unbound	state	attacker-chosen field reaching a sink unvalidated; example_payload unchecked; sample.asset unvalidated
 state.domain_split	state	two stores that must agree but are written independently; vault vs gateway marker in separate accounts; two entrypoints sharing one #[derive(Accounts)]
 state.record_absent	state	expected account/entry missing rather than zeroed; uninitialised PDA treated as valid; mapping default read as truth
 state.slot_unset	state	proxy/implementation storage slot never written; EIP-1967 slot empty; uninitialised implementation

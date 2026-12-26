@@ -142,9 +142,10 @@ class FocusGateHookTests(unittest.TestCase):
         )
         self.assertNotIn("THE ASK:", prompt.message)
         self.assertNotIn("DONE-WHEN:", prompt.message)
-        self.assertIn("FOLD / QUEUE / DROP", prompt.message)
-        self.assertIn(focus_gate.ANCHOR_MECHANISM, prompt.message)
-        self.assertIn("quote the operator sentence that asked for it", prompt.message)
+        # The three fixed lines go out once, from fixed_reminders(), not per prompt.
+        self.assertNotIn("FOLD / QUEUE / DROP", prompt.message)
+        self.assertNotIn(focus_gate.ANCHOR_MECHANISM, prompt.message)
+        self.assertIn("FOLD / QUEUE / DROP", focus_gate.fixed_reminders())
         self.assertNotIn("Do not dispatch or mutate until", prompt.message)
 
     def harness_notices(self) -> tuple[str, ...]:
@@ -615,7 +616,11 @@ class FocusGateHookTests(unittest.TestCase):
                 self.assertFalse(marker.exists())
         self.assertTrue(focus_gate.is_board_worktree_path(worker_cwd))
 
-    def test_non_coordinator_context_is_a_true_noop(self) -> None:
+    def test_non_coordinator_prompt_says_the_gate_is_off(self) -> None:
+        # A hand-started Claude in the squad root is not the registered
+        # coordinator. On 2026-10-28 that case exited silently for a whole
+        # session (0 anchors over 16 prompts) and the operator found out by
+        # feel. One line per operator prompt, to both the operator and Claude.
         self.active_board()
         result = self.run_entrypoint(
             {
@@ -626,8 +631,30 @@ class FocusGateHookTests(unittest.TestCase):
             helper_body="chrono_pane_has_coordinator() { return 1; }\n",
         )
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
+        output = json.loads(result.stdout)
+        self.assertIn("FOCUS GATE OFF", output["systemMessage"])
+        self.assertIn("%fixture", output["systemMessage"])
+        self.assertEqual(
+            output["hookSpecificOutput"]["hookEventName"], focus_gate.USER_PROMPT_SUBMIT
+        )
+        self.assertIn("FOCUS GATE OFF", output["hookSpecificOutput"]["additionalContext"])
+
+    def test_non_coordinator_tool_and_stop_hooks_stay_silent(self) -> None:
+        # The off notice is for the operator's prompt, not for every tool call.
+        self.active_board()
+        for payload in (
+            {"hook_event_name": focus_gate.PRE_TOOL_USE, "tool_name": "Write"},
+            {"hook_event_name": focus_gate.STOP},
+        ):
+            with self.subTest(event=payload["hook_event_name"]):
+                result = self.run_entrypoint(
+                    {"cwd": str(self.tempdir), **payload},
+                    helper_body="chrono_pane_has_coordinator() { return 1; }\n",
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
 
     def test_entrypoint_python_failure_is_loud_but_open(self) -> None:
         self.active_board()

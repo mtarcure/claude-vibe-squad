@@ -127,7 +127,7 @@ class ReconciliationScopeTests(unittest.TestCase):
 
 
 class BoardSupervisorLaunchTests(unittest.TestCase):
-    def test_project_close_verifier_runs_on_bridge_before_commit_marker(self) -> None:
+    def test_manifest_verifier_runs_on_bridge_before_commit_marker(self) -> None:
         supervisor = (REPO_ROOT / "bin" / "board-supervisor.sh").read_text(
             encoding="utf-8"
         )
@@ -139,7 +139,7 @@ class BoardSupervisorLaunchTests(unittest.TestCase):
         function = bridge.split("def publish_prepared_worktree_outputs(", 1)[1].split(
             "\ndef ", 1
         )[0]
-        verifier = function.index("_invoke_project_mode_exit_verifier")
+        verifier = function.index("_invoke_manifest_verifier")
         result = function.index("prepared.result_relative")
         envelope = function.index("prepared.outbox_relative")
         self.assertLess(verifier, result)
@@ -272,7 +272,7 @@ class BoardSupervisorLaunchTests(unittest.TestCase):
             context_path = root / "runtime.json"
             effect_path = root / "result.md"
             executable = Path("/bin/bash")
-            role_path.write_text("# Systems engineer\n", encoding="utf-8")
+            role_path.write_text("# Build\n", encoding="utf-8")
             overlay_path.write_text("# Codex overlay\n", encoding="utf-8")
             request = {
                 "task_id": "TASK-integration-fixture",
@@ -312,8 +312,8 @@ class BoardSupervisorLaunchTests(unittest.TestCase):
                         "schema": "board-supervisor-runtime-context/v1",
                         "canonical_role_path": str(role_path),
                         "lane_overlay_path": str(overlay_path),
-                        "specialist": "systems-engineer",
-                        "mode_profile": "project",
+                        "specialist": "build",
+                        "mode_profile": "modeless",
                         "executable": str(executable),
                         "lane_args": [],
                         "claims": claims,
@@ -637,7 +637,7 @@ class CodexVaultContextConfigTests(unittest.TestCase):
             )
 
             generated = (spawn_home / "config.toml").read_text(encoding="utf-8")
-            self.assertEqual(generated, base_text)
+            self.assertEqual(generated, 'approval_policy = "never"\n' + base_text)
             self.assertNotIn("CHRONO_VAULT_CONTEXT", generated)
 
     def test_codex_launch_overrides_parses_model_and_effort(self) -> None:
@@ -695,6 +695,96 @@ class CodexVaultContextConfigTests(unittest.TestCase):
             self.assertEqual(generated.count("model_reasoning_effort ="), 1)
             self.assertEqual(generated.count('model = "'), 1)
 
+    def _generated_codex_config(self, original: str, selected_model="fixture") -> str:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, spawn = root / "base", root / "spawn"
+            base.mkdir()
+            source = base / "config.toml"
+            source.write_text(original, encoding="utf-8")
+            self._prepare_codex_home()(
+                base, root / "missing.toml", spawn, "{}", selected_model=selected_model
+            )
+            self.assertEqual(source.read_bytes(), original.encode("utf-8"))
+            return (spawn / "config.toml").read_text(encoding="utf-8")
+
+    def test_codex_home_approves_browser_servers(self) -> None:
+        import tomllib
+
+        original = (
+            '[mcp_servers.playwright]\ncommand = "pw"\n'
+            '[mcp_servers.chrome-devtools]\ncommand = "cd"\n'
+            '[mcp_servers.other]\ncommand = "other"\n'
+        )
+        servers = tomllib.loads(self._generated_codex_config(original))["mcp_servers"]
+        for name in ("playwright", "chrome-devtools"):
+            self.assertEqual(servers[name]["default_tools_approval_mode"], "approve")
+        self.assertNotIn("default_tools_approval_mode", servers["other"])
+
+    def test_codex_home_preserves_browser_override_and_absent_server(self) -> None:
+        import tomllib
+
+        original = ('[mcp_servers.playwright]\n'
+                    '"default_tools_approval_mode" = "prompt" # owner\n')
+        servers = tomllib.loads(self._generated_codex_config(original))["mcp_servers"]
+        self.assertEqual(servers, {"playwright": {"default_tools_approval_mode": "prompt"}})
+
+    def test_codex_home_appends_missing_agents_table(self) -> None:
+        original = '[agents.reviewer]\ndescription = "Review changes"'
+        generated = self._generated_codex_config(original)
+        self.assertEqual(
+            generated,
+            'approval_policy = "never"\nmodel = "fixture"\n' + original
+            + "\n\n[agents]\nmax_concurrent_threads_per_session = 6\n",
+        )
+
+    def test_codex_home_defaults_threads_inside_existing_agents_table(self) -> None:
+        original = "[ agents ] # live\nmax_depth = 2\n[other]\nmax_threads = 1\n"
+        generated = self._generated_codex_config(original)
+        self.assertIn(
+            "[ agents ] # live\nmax_concurrent_threads_per_session = 6\n"
+            "max_depth = 2\n[other]\nmax_threads = 1\n",
+            generated,
+        )
+
+    def test_codex_home_preserves_operator_thread_limit(self) -> None:
+        for key in ("max_concurrent_threads_per_session", "max_threads"):
+            for original in (
+                f"[agents]\nmax_depth = 2\n  {key}=3 # operator\n",
+                f'agents."{key}" = 3\n',
+                f"agents = {{ max_depth = 2, {key} = 3 }}\n",
+            ):
+                with self.subTest(original=original):
+                    generated = self._generated_codex_config(original)
+                    self.assertEqual(generated, 'approval_policy = "never"\nmodel = "fixture"\n' + original)
+
+    def test_codex_home_leaves_agents_unchanged_without_selected_model(self) -> None:
+        original = "[agents]\nmax_depth = 2\n"
+        self.assertEqual(self._generated_codex_config(original, None),
+                         'approval_policy = "never"\n' + original)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib requires Python 3.11")
+    def test_codex_home_agent_limit_parses_as_toml_integer(self) -> None:
+        import tomllib
+
+        for table in (
+            "[agents]\nmax_depth = 2",
+            "agents.max_depth = 2",
+            "agents = {max_depth = 2}",
+        ):
+            with self.subTest(table=table):
+                original = (
+                    'instructions = """\n[agents]\n"""\n'
+                    f'{table}\n[mcp_servers.example]\ncommand = "/x"\n'
+                )
+                parsed = tomllib.loads(self._generated_codex_config(original))
+                self.assertEqual(parsed["instructions"], "[agents]\n")
+                self.assertEqual(
+                    parsed["agents"],
+                    {"max_depth": 2, "max_concurrent_threads_per_session": 6},
+                )
+                self.assertEqual(parsed["mcp_servers"]["example"], {"command": "/x"})
+
     def test_codex_home_inserts_effort_when_base_omits_it(self) -> None:
         prepare = self._prepare_codex_home()
         base_text = "[mcp_servers.sequential-thinking]\ncommand = \"/x\"\n"
@@ -726,17 +816,17 @@ class CodexVaultContextConfigTests(unittest.TestCase):
 
     def test_config_effort_equals_selected_profile_effort_by_tier(self) -> None:
         # Ask 3: the per-attempt config effort equals the SELECTED profile's effort
-        # for primary and escalate tiers, driven end-to-end from the real profile
+        # for primary, backup, and review tiers, driven end-to-end from the real profile
         # registry through the same launch args the dispatcher authenticates.
         import dispatch_context_builder as dcb
 
         namespace = self._supervisor_codex_namespace()
         prepare = namespace["_prepare_codex_home"]
         overrides = namespace["_codex_launch_overrides"]
-        specialist = "devops-engineer"
         base_text = 'model = "gpt-5-codex"\nmodel_reasoning_effort = "high"\n'
 
-        for tier in ("primary", "escalate"):
+        # Each kind routes to Codex at one tier only.
+        for specialist, tier in (("build", "primary"), ("media", "backup"), ("light", "review")):
             with self.subTest(tier=tier):
                 lane_args = dcb.trusted_lane_args_for(
                     REPO_ROOT, lane="codex", specialist=specialist, route_tier=tier
@@ -785,7 +875,7 @@ class BlockReasonClassificationTests(unittest.TestCase):
 
     It is derived by substring match, and several reasons append the offending
     file list -- so the evidence can outvote the diagnosis. A real integration
-    failure whose file list contained `memory-curator.md` was reported as
+    failure whose file list mentioned memory was reported as
     `memory_proof`, which sent the follow-up investigation at the wrong layer.
     """
 
@@ -803,8 +893,8 @@ class BlockReasonClassificationTests(unittest.TestCase):
         classify = self._classifier()
         reason = (
             "fresh lane code integration failed: worker left uncommitted in-scope "
-            "code changes: model-lanes/claude/.claude/agents/memory-curator.md, "
-            "model-lanes/claude/.claude/agents/systems-engineer.md"
+            "code changes: docs/memory.md, "
+            "model-lanes/claude/.claude/agents/build.md"
         )
 
         self.assertEqual(classify(reason), "integration")

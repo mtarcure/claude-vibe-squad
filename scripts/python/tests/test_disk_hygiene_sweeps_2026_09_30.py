@@ -211,6 +211,8 @@ import json, os, pathlib, sys
 data = pathlib.Path(DATA)
 state_path = data / "fixture.json"
 state = json.loads(state_path.read_text())
+if state.get("down"):
+    sys.exit(2)  # psql: could not connect to the server
 name = pathlib.Path(sys.argv[0]).name
 sql = sys.stdin.read() if name == "psql" else ""
 assert "--host=" + str(data) in sys.argv and "--port=55432" in sys.argv
@@ -285,6 +287,13 @@ class PostgresTests(SweepFixture):
                 mock.patch.object(hygiene.shutil, "disk_usage", return_value=SimpleNamespace(free=free)):
             hygiene.sweep_test_databases(self.root, self.now)
         return output.getvalue()
+
+    def test_a_cluster_that_is_not_running_is_not_a_failure(self):
+        """psql exit 2 means it could not connect: nothing to sweep, say so."""
+        self.set_databases([self.row("example_test")], down=True)
+        log = self.run_pg()
+        self.assertIn("not running", log)
+        self.assertEqual(hygiene.periodic_sweep(self.root), 0)
 
     def test_fake_dropdb_obeys_age_connections_name_and_compacts_idle_main(self):
         names = ("example_test_b_old", "example_test_a_young", "example_test_fa_connected",

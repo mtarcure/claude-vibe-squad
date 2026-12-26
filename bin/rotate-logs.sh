@@ -201,6 +201,19 @@ if [[ -n "$PG_LOG_PATH" ]]; then
     rotate_file "$PG_LOG_PATH" "$DAEMON_LOG_CAP" "$DAEMON_LOG_KEEP"
 fi
 
+# Settled worker job logs (_state/board-dispatch and board-dispatch-archive) are
+# not held open by anything, so they are not rotated by size: they are gzipped in
+# place three days after the task settled (20 logs held 1.9 GB on 2026-12-23).
+# The readers that can still ask about a settled log read the .gz.
+if [[ -f "${VAULT_ROOT}/scripts/python/state_archive.py" ]]; then
+    echo
+    compress_flags=(--compress-logs)
+    [[ "$MODE" == "apply" ]] && compress_flags+=(--apply)
+    VAULT_ROOT="$VAULT_ROOT" python3 -B "${VAULT_ROOT}/scripts/python/state_archive.py" \
+        "${compress_flags[@]}" \
+        || echo "rotate-logs.sh: job log compression failed; logs left as they are" >&2
+fi
+
 echo
 echo "## Summary"
 echo

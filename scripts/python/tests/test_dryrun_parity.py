@@ -46,15 +46,16 @@ from ci_host_independence import (  # noqa: E402
     skip_if_trusted_lane_executable_missing,
     skip_in_host_independent_ci,
 )
-from verification_contract import derive_verification_contract  # noqa: E402
+from dispatch_checkout import install_dispatch_assets  # noqa: E402
+from verification_contract import derive_verification_contract, reconstruct_archived_contract  # noqa: E402
 
 SEND_TASK = ROOT / "bin" / "send-task.sh"
 LANE = "codex"
 TO_MODEL = "gpt-codex"
 # A real specialist on the Codex lane with no operator gates, so the
 # fixture stays about dry-run parity rather than gate policy.
-SPECIALIST = "backend-engineer"
-NAMESPACE = "coding"
+SPECIALIST = "build"
+NAMESPACE = "shared"
 TASK_ID = "TASK-2026-08-29-1620-dryrunparity"
 RETURN_ARTIFACT = f"departments/coding/outbox/{TASK_ID}-response.md"
 
@@ -117,7 +118,8 @@ def build_fixture_repo(
         ["git", "init", "-q", "-b", "v2", str(root)], check=True, capture_output=True
     )
 
-    contract = derive_verification_contract(
+    derive = derive_verification_contract if contract_mode == "modeless" else reconstruct_archived_contract
+    contract = derive(
         {
             "task_id": TASK_ID,
             "run_id": "RUN-DRYRUN-PARITY",
@@ -138,6 +140,7 @@ def build_fixture_repo(
         f"to_model: {TO_MODEL}",
         f"specialist: {SPECIALIST}",
         f"source_namespace: {NAMESPACE}",
+        "risk: []",
         "run_id: RUN-DRYRUN-PARITY",
         "result_type: normal",
         "parallel_safe: false",
@@ -184,52 +187,28 @@ class ModeRuleHasOneHomeTests(unittest.TestCase):
 
     def test_absence_defaults_and_an_explicit_empty_does_not(self) -> None:
         self.assertEqual(dcb.resolve_packet_mode({}), "modeless")
-        self.assertEqual(dcb.resolve_packet_mode({"mode": "project"}), "project")
+        self.assertEqual(dcb.resolve_packet_mode({"mode": "invalid"}), "invalid")
         # Negative control. An explicitly empty row is malformed, not modeless;
         # defaulting it would silently repair a packet its author got wrong.
         self.assertEqual(dcb.resolve_packet_mode({"mode": ""}), "")
 
     def test_preflight_delegates_to_the_builder_rather_than_restating(self) -> None:
-        """`dispatch_preflight` must CALL the home, not agree with it.
-
-        The discriminating control: point the resolver at a DIFFERENT valid
-        mode and run preflight's contract validation on a packet that omits
-        `mode:` and whose contract declares that same mode. A preflight that
-        delegates resolves the diverted mode and the contract agrees; a
-        preflight carrying its own copy resolves `modeless`, disagrees with the
-        contract, and raises. That is exactly what the previous implementation
-        did -- and why comparing the two `modeless` constants proved nothing.
-
-        A valid mode rather than a nonsense sentinel because the resolved mode
-        is then checked against the contract; a sentinel fails there for the
-        wrong reason and would pass this test without proving delegation.
-        """
-
-        original = dcb.resolve_packet_mode
+        """Preflight must ask the builder to resolve the actual omitted field."""
         with tempfile.TemporaryDirectory() as directory:
-            # Positive control: undiverted, absent `mode:` still resolves modeless.
             root, packet = build_fixture_repo(Path(directory), mode_row=None)
             fields, body = dcb.parse_task_packet(packet)
             self.assertNotIn("mode", fields)
-            contract = dispatch_preflight._validate_contract(
-                root, fields, body, packet.read_text(encoding="utf-8")
-            )
-            self.assertEqual(contract.fields["mode"], dcb.resolve_packet_mode({}))
-
-        with tempfile.TemporaryDirectory() as directory:
-            root, packet = build_fixture_repo(
-                Path(directory), mode_row=None, contract_mode="project"
-            )
-            fields, body = dcb.parse_task_packet(packet)
             text = packet.read_text(encoding="utf-8")
-            dcb.resolve_packet_mode = lambda mapping: "project"
-            try:
-                diverted = dispatch_preflight._validate_contract(
-                    root, fields, body, text
-                )
-            finally:
-                dcb.resolve_packet_mode = original
-        self.assertEqual(diverted.fields["mode"], "project")
+            with mock.patch.object(dcb, "resolve_packet_mode", wraps=dcb.resolve_packet_mode) as resolve:
+                contract = dispatch_preflight._validate_contract(root, fields, body, text)
+                resolve.assert_called_once_with(fields)
+            self.assertEqual(contract.fields["mode"], "modeless")
+
+            # A copied default would pass here. Substituting an invalid token
+            # also proves preflight uses the value returned by the resolver.
+            with mock.patch.object(dcb, "resolve_packet_mode", return_value="invalid"):
+                with self.assertRaisesRegex(dcb.DispatchContextError, "unsupported mode"):
+                    dispatch_preflight._validate_contract(root, fields, body, text)
 
     def test_send_task_shell_mirror_agrees_with_the_builder(self) -> None:
         """The shell default is a mirror; a drifting copy must fail here.
@@ -577,9 +556,11 @@ class SendTaskDryRunRunsTheLaunchValidatorTests(unittest.TestCase):
     def test_dry_run_measures_the_assembled_prompt_not_the_raw_packet(self) -> None:
         """Proof that the preflight runs on the ASSEMBLED bytes.
 
-        The packet below is ~33 KB -- comfortably under the 40,960-byte
-        trusted-launch ceiling on its own. It only breaches the ceiling once the
-        contract rows and the injected toolkit block are added, which is exactly
+        The packet below is ~40 KB -- just under the 40,960-byte
+        trusted-launch ceiling on its own (it was ~33 KB until the 2026-12-23
+        toolkit shrink, when the injected block fell from ~12 KB to ~3 KB). It
+        only breaches the ceiling once the contract rows and the injected
+        toolkit block are added, which is exactly
         what launch assembles. A preflight fed the RAW packet, as first
         specified, would pass this green and the launch would then die on it.
         """
@@ -590,7 +571,7 @@ class SendTaskDryRunRunsTheLaunchValidatorTests(unittest.TestCase):
             )
             packet.write_text(
                 packet.read_text(encoding="utf-8")
-                + "filler line to grow the packet body\n" * 900,
+                + "filler line to grow the packet body\n" * 1090,
                 encoding="utf-8",
             )
             raw_bytes = packet.stat().st_size
@@ -603,16 +584,22 @@ class SendTaskDryRunRunsTheLaunchValidatorTests(unittest.TestCase):
     def test_an_unmeasurable_preflight_is_reported_not_greenwashed(self) -> None:
         """The one skip path must announce itself as UNMEASURED.
 
-        A root with no runtime map is not a dispatchable checkout, so the launch
-        validator has no inputs to read. That is the ONLY case the dry-run
-        declines to run it, and it says so loudly rather than printing a green
-        it never measured. Reproduced the way it actually occurs: a bare scratch
-        root with a direct-lane packet, which is what a fixture dispatch looks
-        like.
+        Keep the sender's adapter check real. Drop the scratch map only after
+        adapter validation so the launch preflight sees the missing input.
         """
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            install_dispatch_assets(root)
+            validator = root / "scripts/python/lane_adapter_registry.py"
+            validator.write_text(
+                "import subprocess, sys\n"
+                "from pathlib import Path\n"
+                f"source = {str(ROOT / 'scripts/python/lane_adapter_registry.py')!r}\n"
+                "subprocess.run([sys.executable, source, *sys.argv[1:]], check=True)\n"
+                "root = Path(sys.argv[sys.argv.index('--repo-root') + 1])\n"
+                "(root / 'shared/specialist-runtime-map.tsv').unlink()\n",
+                encoding="utf-8",
+            )
             packet = root / "packet.md"
             packet.write_text(
                 "\n".join(
@@ -621,14 +608,14 @@ class SendTaskDryRunRunsTheLaunchValidatorTests(unittest.TestCase):
                         f"id: {TASK_ID}",
                         "run_id: RUN-DRYRUN-PARITY",
                         "to_model: gpt-codex",
-                        "specialist: none",
-                        "source_namespace: coding",
-                        "mode: project",
+                        "specialist: build",
+                        "source_namespace: shared",
+                        "risk: []",
                         "result_type: normal",
                         f"write_scope: [{RETURN_ARTIFACT}]",
                         f"return_artifact: {RETURN_ARTIFACT}",
                         "parallel_safe: false",
-                        "direct_lane_work_allowed: true",
+                        "direct_lane_work_allowed: false",
                         "mandatory_review: false",
                         "review_triggers: []",
                         "review_model: none",
@@ -641,8 +628,8 @@ class SendTaskDryRunRunsTheLaunchValidatorTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertFalse((root / "shared").exists())
             result = self._dry_run(root, packet)
+            self.assertFalse((root / "shared/specialist-runtime-map.tsv").exists())
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 2, msg=output)
         self.assertIn("LAUNCH PREFLIGHT NOT RUN", output)

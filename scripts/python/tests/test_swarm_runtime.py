@@ -73,12 +73,12 @@ class SwarmRuntimeTest(unittest.TestCase):
             (root / "shared").mkdir()
             (root / "shared/specialist-runtime-map.tsv").write_text(
                 "specialist\tc2\tc3\tc4\tc5\tc6\tprimary_lane\n"
-                "systems-engineer\tx\tx\tx\tx\tx\tcodex\n", encoding="utf-8"
+                "build\tx\tx\tx\tx\tx\tcodex\n", encoding="utf-8"
             )
             task_id = "TASK-sweep-landed"
             entry = {
                 "compatibility_namespace": "coding", "source_namespace": "coding",
-                "specialist": "systems-engineer", "to_model": "gpt-codex",
+                "specialist": "build", "to_model": "gpt-codex",
                 "mandatory_review": "false", "review_model": "none",
                 "status": "in-flight",
             }

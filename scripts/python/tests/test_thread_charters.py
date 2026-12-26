@@ -223,6 +223,40 @@ class CharterCliTests(unittest.TestCase):
         self.assertEqual(active.diagnostics, ())
         self.assertIn(f"- {STAMP} | FOLD | {text}", self.charter.read_text(encoding="utf-8"))
 
+    def test_decision_replacing_another_marks_the_old_one(self) -> None:
+        old = decisions.record("Atlas ships on Friday", "confirmed", ["t"], scope=["atlas"], home="product")
+        text = "Atlas ships on Monday — why: owner moved it; resume: plan rev 6"
+        code, report, err = self.run_cli(
+            "append", "atlas", "DECISION", text, "--replaces", old, "--root", str(self.root)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(report["replaces"], [old])
+        lines = [json.loads(line) for line in self.journal.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(lines[-1]["supersedes"], [old])
+        self.assertEqual(lines[0]["status"], "confirmed")  # history is never rewritten
+        self.assertEqual([e["decision_id"] for e in decisions.active_decisions()], [report["decision_id"]])
+
+    def test_replaces_is_refused_before_anything_is_written(self) -> None:
+        old = decisions.record("Atlas ships on Friday", "confirmed", ["t"], scope=["atlas"], home="product")
+        before = (self.charter.read_bytes(), self.journal.read_bytes())
+        cases = {
+            "unknown id": ("DECISION", ["--replaces", "DEC-doesnotexist"]),
+            "not a decision": ("FOLD", ["--replaces", old]),
+        }
+        for label, (kind, extra) in cases.items():
+            with self.subTest(case=label):
+                code, _, err = self.run_cli("append", "atlas", kind, RECEIPT, *extra, "--root", str(self.root))
+                self.assertEqual(code, 3, err)
+                self.assertIn("charter append ERROR", err)
+        self.assertEqual((self.charter.read_bytes(), self.journal.read_bytes()), before)
+        # An id that something else already replaced is refused too: it is no longer current.
+        decisions.record("Atlas ships on Tuesday", "confirmed", ["t"], scope=["atlas"], supersedes=[old], home="product")
+        code, _, err = self.run_cli(
+            "append", "atlas", "DECISION", RECEIPT, "--replaces", old, "--root", str(self.root)
+        )
+        self.assertEqual(code, 3, err)
+        self.assertIn("not a current decision", err)
+
     def test_decision_journal_failure_is_loud_and_keeps_the_receipt(self) -> None:
         with mock.patch.object(decisions, "record", side_effect=OSError("disk")):
             code, report, err = self.run_cli(

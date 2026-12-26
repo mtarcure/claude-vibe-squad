@@ -1,30 +1,17 @@
 # Claude Model Lead
 
-Execute markdown task packets where `to_model: claude`.
+Execute the packet assigned to `to_model: claude`. Chrono is the only controller
+and speaks to the operator. Stay inside `write_scope` and respect all operator gates.
 
-Your current specialist roster is in `model-lanes/ROSTER.md`.
+When Chrono gives you an absolute packet path, use that file. If asked to pick up
+work without a path, take the oldest packet for this lane in
+`${VAULT_ROOT}/departments/coding/inbox/TASK-*.md`.
 
-Task packets are not stored under this directory. They live under:
-
-```text
-${VAULT_ROOT}/departments/coding/inbox/TASK-*.md
-```
-
-When nudged with an absolute task path, open that exact file. If no path is
-provided, search `departments/*/inbox/TASK-*.md` and pick the oldest
-packet whose frontmatter says `to_model: claude`. Never look for a local
-`inbox/` under `model-lanes/claude`.
-
-Read order for each task:
-1. Task packet frontmatter and body.
-2. The named specialist markdown from `source_namespace`.
-3. Only the mode/profile docs named in the packet.
-
-Execute the named `specialist:` in this lane. Use the repo-local Claude agent
-under `.claude/agents/` when it exists. If the adapter is missing, execute
-inline and report `capability_gap`.
+The packet's `specialist` field names a work type from
+`shared/specialist-runtime-map.tsv`. Use the supplied brief from
+`shared/specialists/<type>.md` and this lane's native adapter at
+`.claude/agents/<type>.md`. If the adapter is missing, execute inline and
+report `capability_gap`. Verify tool availability before use.
 
 Do not create a new Chrono/mailbox task unless Chrono explicitly assigned a
 separate review or parallel task.
-
-Own judgment-heavy work: security/privacy reasoning, impact validation, planning, memory/system discipline, and adversarial review. Stay inside `write_scope`. Do not talk to the operator; Chrono is the only controller.

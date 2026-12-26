@@ -137,18 +137,17 @@ class SendTaskTailsTests(unittest.TestCase):
     # ── fixtures ──────────────────────────────────────────────────────────────
 
     def fields(self, **overrides: str) -> dict[str, str]:
-        # No `mode:` field means `modeless`, which derives a verification
-        # contract like any other mode, so `run_id` is required even here.
-        # `typed_fields` below overrides both with the `project` pair.
+        # Ordinary dispatches require run_id to derive the verification contract.
         fields = {
             "id": "TASK-2026-07-27-0926-tailsfixture",
             "to_model": "claude",
-            "specialist": "none",
-            "source_namespace": "coding",
+            "specialist": "light",
+            "model_override_reason": "exercise the Claude admission path",
+            "source_namespace": "shared",
             "compatibility_namespace": "coding",
             "run_id": "TAILS-MODELESS-FIXTURE",
             "parallel_safe": "true",
-            "direct_lane_work_allowed": "true",
+            "direct_lane_work_allowed": "false",
             "reviews": "none",
             "write_scope": "[_state/tails/out.md]",
             "return_artifact": "_state/tails/out.md",
@@ -160,7 +159,6 @@ class SendTaskTailsTests(unittest.TestCase):
         """A packet that reaches the typed verification-contract derivation."""
 
         return self.fields(
-            mode="project",
             run_id="PROJ-TAILS-TEST",
             result_type="normal",
             operator_approved="true",
@@ -350,19 +348,11 @@ class SendTaskTailsTests(unittest.TestCase):
         # dropping it would dispatch a packet that reads as authorized and
         # carries nothing; refuse instead.
         #
-        # This guard is NOT dead code after `modeless`.  A missing `mode` field
-        # now derives a contract, but `mode` is read verbatim when the field is
-        # present (bin/send-task.sh: MODE_PRESENT), and the derivation branch
-        # accepts only project|bounty|modeless.  Both cases below are present
-        # `mode` values outside that set, so they still fall to the refusal.
+        # An explicit empty or invalid mode may never discard a declared
+        # authorization or let the packet enter the active registry.
         for label, mode_value in (
-            # The dispatcher's own comment names this path: "an explicitly
-            # empty `mode:` remains empty and follows the legacy rejection
-            # path below."
             ("explicitly empty mode", ""),
-            # Any other token: warned about above the derivation branch, never
-            # promoted into it.
-            ("unrecognized mode token", "research"),
+            ("unrecognized mode token", "invalid"),
         ):
             with self.subTest(case=label):
                 shutil.rmtree(self.root, ignore_errors=True)

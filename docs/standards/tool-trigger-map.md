@@ -95,17 +95,12 @@ Run one live probe before concluding a search capability is unavailable; prior-s
 - **Then:** recall *before* deriving; record the generalised lesson *after*.
 - **Availability:** governed by `memory_aperture` on the packet.
 
-### When you are about to claim a lane/specialist can do something
+### When you are about to claim a lane or work type can do something
 
-**Reach for:** the capability cards (`shared/capabilities/<mode>/<card>.md`)
-- **Trigger (fires when):** a routing / architecture / GO decision is about to **rest on a
-  capability** — you are planning around "this lane can do X". Hard Rule 9: declared ≠ delivered ≠
-  actual; only *actual* counts.
-- **Not when:** you are only reading and no decision rests on it, or the capability is already proven
-  by a live receipt this session.
-- **Then:** read the card for the S0–S7 workflow and gates, **and require a live probe/receipt**
-  before treating the capability as available. Agreement between config files that share an origin
-  is not proof.
+**Reach for:** a live bounded probe (and check `shared/specialists/` and `model-lanes/lane-capabilities.tsv` for declared expectations)
+- **Trigger (fires when):** a routing, architecture, or GO decision is about to **rest on a capability**, such as planning around "this lane can do X". Hard Rule 9: declared != delivered != actual; only *actual* counts.
+- **Not when:** you are only reading and no decision rests on it, or the capability is already proven by a live receipt this session.
+- **Then:** require a live probe or receipt before treating the capability as available. Agreement between config files that share an origin is not proof.
 
 ### When you are about to say "done" / hand off
 
@@ -128,11 +123,9 @@ Run one live probe before concluding a search capability is unavailable; prior-s
 ### When you are on an authorized offensive/bounty engagement
 
 **Reach for:** `systematic-attacking` (before acting/submitting) and `systematic-bug-hunting` (at the bench).
-- **Trigger (fires when):** `mode: bounty`, or any authorized offensive-security scope — before the
-  first offensive action, and before any submission.
+- **Trigger (fires when):** any authorized offensive-security or bug-bounty scope, before the first offensive action and before any submission.
 - **Not when:** no authorized verified scope exists (then the iron law is *stop*, not *reach*).
-- **Then:** follow the two iron laws — never act outside authorized verified scope; no finding
-  without a reproduced, negative-controlled, intrinsic-impact proof.
+- **Then:** follow the two iron laws: never act outside authorized verified scope, and no finding without a reproduced, negative-controlled, intrinsic-impact proof.
 
 ---
 
@@ -153,6 +146,7 @@ unlike git-ignored `_state/` — reachable inside every board worktree (the F-GA
 valid home; moving it there is a one-line follow-on if the operator prefers the `shared/` location.
 
 **Not copied into the briefs.** The map is *content*, invariant across roles, so it lives once and is
-pointed to. Contrast the `generic_pointer_line` repeated in every brief (pinned by
+pointed to. Contrast the `generic_pointer_line` repeated in every brief except the four
+work types, which carry `work_type_pointer_line` (both pinned by
 `scripts/python/validate_capability_homes.py`): that is a *pointer*, repeated on purpose. Duplicating
 a pointer is infrastructure; duplicating content is the duplication defect the audits keep finding.

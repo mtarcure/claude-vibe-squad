@@ -216,6 +216,7 @@ class ExternalWorktreeTests(unittest.TestCase):
         result = self.run_script("--apply")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("RETAINED (preservation incomplete)", result.stdout)
+        self.assertIn("failed: 1", result.stdout)
         self.assertTrue(wt.is_dir())
         self.assertEqual(stat.S_IMODE(wt.stat().st_mode), 0o555)
         self.assertFalse(self.calls("remove"))
@@ -225,12 +226,50 @@ class ExternalWorktreeTests(unittest.TestCase):
         wt, _, _ = self.add_worktree(self.external, 1)
         self.git(self.external, "worktree", "lock", str(wt))
         result = self.run_script("--apply")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        # Keeping a folder because git refuses it is the SAFE outcome, not a failure.
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(wt.is_dir())
         self.assertIn("RETAINED (git refused removal)", result.stdout)
         self.assertIn("removed=0", self.repo_line(result, self.external))
         self.assertIn("reclaimed=0.000000 GiB", self.repo_line(result, self.external))
         self.assertIn(str(wt), self.git(self.external, "worktree", "list", "--porcelain").stdout)
+
+    def test_a_git_fsmonitor_daemon_is_stopped_so_the_worktree_can_go(self):
+        """git's file-watching helper holds the folder open; it must not pin it.
+
+        2026-12-23: the nightly failed because `git fsmonitor--daemon` (started
+        by an ordinary `git status`) was the only open handle on a settled
+        worktree. The pruner now asks git to stop that helper, and nothing else.
+        """
+        wt, _, _ = self.add_worktree(self.external, 1)
+        self.git(wt, "-c", "core.fsmonitor=true", "status", "-s")
+        self.addCleanup(lambda: self.git(wt, "fsmonitor--daemon", "stop", check=False))
+        held = subprocess.run(["lsof", "-nP", "-t", "+D", str(wt)],
+                              capture_output=True, text=True).stdout.split()
+        if not any("fsmonitor--daemon" in subprocess.run(
+                ["ps", "-o", "command=", "-p", pid], capture_output=True, text=True
+        ).stdout for pid in held):
+            self.skipTest("git fsmonitor--daemon is not available here")
+        result = self.run_script("--apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(wt.exists(), result.stdout)
+        self.assertTrue(any("fsmonitor--daemon" in row and "stop" in row
+                            for row in map(json.loads, self.trace.read_text().splitlines())
+                            ) , "git was never asked to stop the helper")
+
+    def test_some_other_program_holding_the_folder_still_retains_it(self):
+        """Only git's own helper is stopped. Any other holder keeps the folder."""
+        wt, _, _ = self.add_worktree(self.external, 1)
+        holder = subprocess.Popen(["sleep", "30"], cwd=wt)
+        self.addCleanup(holder.wait)  # cleanups run last-in first-out: kill, then wait
+        self.addCleanup(holder.kill)
+        result = self.run_script("--apply", PRUNE_LSOF_RETRY_DELAY="0")
+        self.assertTrue(wt.is_dir())
+        self.assertIn("RETAINED (removal preflight failed)", result.stdout)
+        self.assertIn("held by pid", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(any("fsmonitor--daemon" in row
+                             for row in map(json.loads, self.trace.read_text().splitlines())))
 
     def test_prune_failure_is_reported_with_nonzero_exit(self):
         wt, _, _ = self.add_worktree(self.external, 1)

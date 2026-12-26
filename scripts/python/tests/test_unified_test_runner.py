@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import shutil
@@ -57,6 +58,48 @@ class UnifiedTestRunnerContractTests(unittest.TestCase):
             runner,
         )
         self.assertIn('--scan-root "$suite_tmp"', runner)
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "pytest is not installed")
+    def test_plain_pytest_functions_run_next_to_unittest_discovery(self) -> None:
+        """unittest discovery finds no plain test functions, so they need pytest."""
+        source = re.search(
+            r"^run_dispatch_enforcement\(\) \{\n.*?^\}\n",
+            RUNNER.read_text(encoding="utf-8"), re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(source)
+        plain = "from sibling import check\n\ndef test_plain():\n    check('plain')\n"
+        case = (
+            "import unittest\nfrom sibling import check\n\nclass Case(unittest.TestCase):\n"
+            "    def test_case(self):\n        check('case')\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tests = root / "scripts/python/tests"
+            tests.mkdir(parents=True)
+            (root / "scripts/python/chrono_state").mkdir()
+            (tests / "__init__.py").touch()
+            (tests / "sibling.py").write_text(
+                "import os\n\ndef check(name):\n"
+                "    with open('ran', 'a') as log:\n        log.write(name + '\\n')\n"
+                "    assert os.environ.get('BREAK') != name\n"
+            )
+            (tests / "test_plain.py").write_text(plain)
+            (tests / "test_case.py").write_text(case)
+            (root / "scripts/python/chrono_state/test_thread_charters.py").write_text(
+                case.replace("from sibling import check\n", "").replace("check('case')", "pass")
+            )
+            (tests / "orphan_supervisor_leak_test.py").touch()
+            for broken, expected in (("", 0), ("case", 1), ("plain", 1)):
+                with self.subTest(broken=broken):
+                    (root / "ran").unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", "-c", source.group(0) + "run_dispatch_enforcement"],
+                        cwd=root, capture_output=True, text=True, timeout=60, check=False,
+                        env={**os.environ, "PYTHON_BIN": sys.executable,
+                             "TMPDIR": str(root), "BREAK": broken, "PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertEqual((root / "ran").read_text().split(), ["case", "plain"])
 
     def test_unsupported_explicit_python_blocks_without_running_python_suites(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -297,6 +340,36 @@ class UnifiedTestRunnerContractTests(unittest.TestCase):
                 f"sync --locked --project {root}",
                 f"pip install --python {root}/.venv/bin/python -r {root}/requirements-dev.txt",
             ] * 2)
+
+    def test_public_projection_keeps_all_published_route_checks(self) -> None:
+        source = re.search(
+            r"^run_projection_and_specialist_validation\(\) \{\n.*?^\}\n",
+            RUNNER.read_text(encoding="utf-8"), re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(source)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bin").mkdir()
+            (root / "bin/validate-specialists.sh").write_text(
+                'echo "routes:$VAULT_ROOT"\nexit "$VALIDATOR_EXIT"\n', encoding="utf-8"
+            )
+            script = (
+                'path_is_deliberately_private() { [[ "$1" == shared/registries/skill-tool-registry.tsv ]]; }\n'
+                + source.group(0) + "run_projection_and_specialist_validation"
+            )
+            for expected in (0, 1):
+                with self.subTest(validation_exit=expected):
+                    result = subprocess.run(
+                        ["bash", "-c", script], cwd=root, capture_output=True, text=True,
+                        env={**os.environ, "ROOT": str(root), "PYTHON_BIN": "echo",
+                             "VALIDATOR_EXIT": str(expected)}, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertIn("gen_runtime_tool_summary.py --check", result.stdout)
+                    self.assertIn("lane_adapter_registry.py --check", result.stdout)
+                    self.assertIn("gen_crew_cards.py --check", result.stdout)
+                    self.assertIn(f"routes:{root}", result.stdout)
+                    self.assertNotIn("build_public_catalog.py --check", result.stdout)
 
     def test_private_projection_suite_has_an_explicit_na_contract(self) -> None:
         runner = RUNNER.read_text(encoding="utf-8")

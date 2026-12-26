@@ -2,7 +2,7 @@
 
 Tool: arxiv_search.
 
-Used by all chrono roles needing external data (research, scout, scraping, etc).
+Used by workers that need external research data.
 Rebuilt from a predecessor project's research tools using FastMCP for consistency.
 Sync `def` for blocking ops (FastMCP runs them in a background thread).
 Per Rule 17.1 (TOOLS.md): never str(httpx_exc) — only status_code + reason_phrase.

@@ -26,14 +26,12 @@ def registry_paths(tmp_path, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("field", ["notice_pending_events", "notification_pending_events"])
 @pytest.mark.parametrize("pending", [{"event": {}}, None, [], ["event"], "", "event", 0, False])
-def test_pending_or_malformed_queues_stay_active(registry_paths, field, pending):
+def test_pending_or_malformed_queues_stay_active(registry_paths, pending):
     task = "TASK-2020-01-01-0000-pending"
     drained = "TASK-2020-01-01-0001-drained"
-    registry = {task: {"status": "complete", field: pending},
-                drained: {"status": "complete", "notice_pending_events": {},
-                          "notification_pending_events": {}}}
+    registry = {task: {"status": "complete", "notification_pending_events": pending},
+                drained: {"status": "complete", "notification_pending_events": {}}}
     archive.REGISTRY.write_text(json.dumps(registry))
     cutoff = dt.date(2026, 10, 1)
     assert archive.archive_registry(cutoff, False)[:2] == (1, 1)
@@ -58,47 +56,12 @@ def test_registry_retention_still_uses_task_date(registry_paths):
     }
 
 
-def test_failed_notice_survives_settlement_archive_and_retry(registry_paths, monkeypatch):
-    import registry_reconciler as rr
-    from chrono_state.notifications import NotificationStore
-
-    root = registry_paths.parent
-    monkeypatch.setattr(rr, "VAULT_ROOT", root)
-    monkeypatch.setattr(rr, "STATE_DIR", registry_paths)
-    monkeypatch.setattr(rr, "REGISTRY_PATH", archive.REGISTRY)
-    monkeypatch.setenv(rr.TEST_ISOLATION_ENV, "1")
-    # Settlement and retry exercise the real reconciler, with external delivery
-    # stubbed. Only the durable local store is the delivery oracle here.
-    monkeypatch.setattr(rr, "deliver_notification_sweep", lambda events, *_: [True] * len(events))
-    monkeypatch.setattr(rr, "RESPONSE_MIN_AGE", dt.timedelta(0))
-    task = "TASK-2020-01-01-0000-retry"
-    archive.REGISTRY.write_text(json.dumps({task: {
-        "status": "in-flight", "to_model": "gpt-codex",
-        "dispatched_at": "2020-01-01T00:00:00Z"}}))
-    outbox = root / "departments/coding/outbox"
-    outbox.mkdir(parents=True)
-    (outbox / f"{task}-response.md").write_text("---\nstatus: complete\n---\n\nDone.\n")
-    with monkeypatch.context() as failure:
-        def unavailable(*args, **kwargs):
-            raise OSError("fixture store unavailable")
-        failure.setattr(NotificationStore, "enqueue_task", unavailable)
-        rr.reconcile(task, False)
-    settled = json.loads(archive.REGISTRY.read_text())[task]
-    assert settled["status"] == "complete"
-    assert settled["notice_pending_events"]
-    store = NotificationStore(root)
-    assert store.list_pending() == []
-    cutoff = dt.date(2026, 10, 1)
-    assert archive.archive_registry(cutoff, True)[:2] == (0, 1)
-    rr.reconcile(task, False)
-    retried = json.loads(archive.REGISTRY.read_text())[task]
-    assert not retried.get("notice_pending_events")
-    notices = store.list_pending()
-    assert len(notices) == 1
-    assert task in notices[0]["identity"]
-    store.acknowledge([notices[0]["id"]])
-    assert store.list_pending() == []
-    assert archive.archive_registry(cutoff, True)[:2] == (1, 0)
+@pytest.mark.parametrize("leftover", [{"event": {}}, {}, None, ["event"], "event"])
+def test_a_leftover_of_the_old_message_box_holds_no_job_back(registry_paths, leftover):
+    """`notice_pending_events` waited for a box that is gone; nothing clears it any more."""
+    task = "TASK-2020-01-01-0000-leftover"
+    archive.REGISTRY.write_text(json.dumps({task: {"status": "complete", "notice_pending_events": leftover}}))
+    assert archive.archive_registry(dt.date(2026, 10, 1), True)[:2] == (1, 0)
     assert task in json.loads(archive.REGISTRY_ARCHIVE.read_text())
 
 

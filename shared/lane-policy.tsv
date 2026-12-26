@@ -1,29 +1,13 @@
 record_kind	subject	value	scope	notes
-adapter_template	claude	model-lanes/claude/.claude/agents/{specialist}.md	frontmatter_optional	Claude native markdown adapter.
+adapter_template	claude	model-lanes/claude/.claude/agents/{specialist}.md	exact_frontmatter_name	Claude native markdown adapter.
 adapter_template	codex	model-lanes/gpt-codex/.codex/agents/{specialist}.toml	underscore_toml_name	Codex TOML name uses underscores while the filename remains canonical hyphenated specialist.
 adapter_template	gemini	model-lanes/gemini/.gemini/agents/{specialist}.md	exact_frontmatter_name	Gemini native markdown adapter with exact canonical name.
 adapter_template	grok	model-lanes/grok/.grok/agents/{specialist}.yaml	main_yaml_registration	Grok YAML adapter must also be registered in model-lanes/grok/main.yaml.
-heightened_role	asset-provenance-and-rights-auditor	true	all	Heightened rights gate.
-heightened_role	detection-engineer	true	all	Heightened defensive security.
-heightened_role	experimental-attacker	true	all	Authorized experimental offensive lead generation.
-heightened_role	exploit-developer	true	all	Authorized exploit reproduction.
-heightened_role	impact-validator	true	all	Bounty impact authority.
-heightened_role	incident-responder	true	all	Live incident work.
-heightened_role	privacy-steward	true	all	Privacy-sensitive judgment.
-heightened_role	red-team-operator	true	all	Authorized adversary emulation.
-heightened_role	reverse-engineer	true	all	Untrusted binary analysis.
-heightened_role	scout	true	all	Authorized target reconnaissance.
-heightened_role	scraping-engineer	true	all	Target-facing extraction.
-heightened_role	security-analyst	true	all	Security judgment.
-heightened_role	smart-contract-engineer	true	all	On-chain security engineering.
-heightened_role	software-supply-chain-engineer	true	all	Supply-chain security.
-heightened_role	threat-modeler	true	all	Adversarial security reasoning.
+heightened_role	security	true	all	Always enforce the high safety floor and independent review.
 primary_default	claude	allow	all	Heavy-hitter judgment lane.
 primary_default	codex	allow	all	Heavy-hitter implementation lane.
 primary_default	gemini	allow	all	Grounded research and multimodal lane.
 primary_default	grok	deny	all	Grok primary remains forbidden unless an explicit role exception exists.
-primary_exception	grok	allow	smokey	Operator-ratified 2026-08-30: persona-blank, artifact-only advisor used as the first and only specialist binding that proves the Grok lane.
-throughput_exception	privacy	allow	memory-curator	Operator-approved 2026-10-26 map: same-lane routine vault-hygiene sub-work only; the per-task downshift gate still excludes note content that carries personal or restricted data.
 vocabulary	anti_affinity	author_family	all	Review anti-affinity.
 vocabulary	anti_affinity	none	all	No anti-affinity.
 vocabulary	capability_class	code_review	all	Code review.

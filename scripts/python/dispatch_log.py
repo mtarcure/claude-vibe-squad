@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import gzip
 import json
 import os
 import stat
@@ -107,7 +108,11 @@ def _descriptor_rows(
     repo_root: Path, task_id: Optional[str] = None
 ) -> Tuple[List[Tuple[Path, Dict[str, Any]]], int]:
     dispatch_dir = repo_root / "_state" / "board-dispatch"
-    if not dispatch_dir.is_dir():
+    # Nightly moves whole attempts without rewriting their descriptor. Only
+    # explicit lookups need the archive. Its retention is owned by pack_history.
+    if task_id is not None and not any(dispatch_dir.glob(f"{task_id}.*{DESCRIPTOR_SUFFIX}")):
+        dispatch_dir = repo_root / "_state" / "board-dispatch-archive"
+    if dispatch_dir.is_symlink() or not dispatch_dir.is_dir():
         return [], 0
     rows: List[Tuple[Path, Dict[str, Any]]] = []
     invalid = 0
@@ -181,10 +186,20 @@ def _transcript_path(
     expected_name = descriptor_path.name[: -len(DESCRIPTOR_SUFFIX)] + ".log"
     expected = descriptor_path.with_name(expected_name).resolve(strict=False)
     resolved = candidate.resolve(strict=False)
+    if (descriptor_path.parent == repo_root / "_state" / "board-dispatch-archive"
+            and resolved == repo_root / "_state" / "board-dispatch" / expected_name):
+        resolved = descriptor_path.with_name(expected_name)
+        if resolved.is_symlink():
+            raise DispatchLogError(f"archived transcript is a symlink: {resolved}")
     if resolved != expected:
         raise DispatchLogError(
             f"descriptor log_path escapes its attempt identity: {candidate}"
         )
+    # A settled transcript older than three days is stored as <name>.log.gz
+    # (state_archive.compress_job_logs); it is the same transcript.
+    packed = resolved.with_name(resolved.name + ".gz")
+    if not resolved.is_file() and packed.is_file() and not packed.is_symlink():
+        return packed
     if require_exists and not resolved.is_file():
         raise DispatchLogError(f"worker transcript is missing: {resolved}")
     return resolved
@@ -210,7 +225,8 @@ def count_skill_invocations(transcript: Path) -> int:
     parsed_lines = 0
     skill_events = 0
     try:
-        with transcript.open(encoding="utf-8", errors="replace") as stream:
+        opener = gzip.open if transcript.suffix == ".gz" else open
+        with opener(transcript, "rt", encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 try:
                     value = json.loads(line)

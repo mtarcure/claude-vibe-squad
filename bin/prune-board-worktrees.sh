@@ -75,7 +75,8 @@ if os.environ.get("SQUAD_TEST_ISOLATION") == "1":
 # carve-out executable: a missing/broken telemetry module fails before cleanup.
 sys.path.insert(0, str(pathlib.Path.cwd() / "scripts" / "python"))
 from dispatch_log import DispatchLogError, enforce_transcript_retention
-from disk_hygiene import RESCUE_BULK_NAMES
+from disk_hygiene import (RESCUE_BULK_NAMES, RESCUE_BULK_PATHS, Retained,
+                          check_wallet_entries, remove_regenerable)
 
 try:
     transcript_summary = enforce_transcript_retention(
@@ -189,14 +190,79 @@ def attempt_settled(attempt):
     return terminal_outcome(receipt, value) is not None
 
 
-def idle_path(path):
-    """lsof's quiet exit 1 alone means no open files, cwd, or mapped files."""
+LSOF_ATTEMPTS = 3
+LSOF_TIMEOUT = 60
+LSOF_RETRY_DELAY = float(os.environ.get("PRUNE_LSOF_RETRY_DELAY", "2"))
+
+
+def stop_git_fsmonitor(path, pids):
+    """True only when EVERY open-handle holder is git's file-watching helper
+    and git was asked to stop it. Any other holder returns False and nothing is
+    touched. Measured 2026-12-23: an ordinary `git status` leaves a
+    `git fsmonitor--daemon` holding the worktree, and that alone failed the
+    nightly. `git fsmonitor--daemon stop` is git's own way to end it; this never
+    signals a process."""
+    pids = sorted(set(pids))
+    if not pids:
+        return False
+    for pid in pids:
+        try:
+            command = subprocess.run(["ps", "-o", "command=", "-p", pid],
+                                     capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if "fsmonitor--daemon" not in command:
+            return False
     try:
-        result = subprocess.run(["lsof", "-nP", "-t", "+D", str(path)],
-                                capture_output=True, timeout=15)
-        return result.returncode == 1 and not result.stdout and not result.stderr
+        stopped = subprocess.run(["git", "-C", str(path), "fsmonitor--daemon", "stop"],
+                                 capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return False
+    return stopped.returncode == 0
+
+
+def idle_report(path):
+    """(idle, detail). lsof's quiet exit 1 alone means no open files, cwd, or mapped files.
+
+    Measured 2026-10-30: lsof itself is sound here (a 2.5 GB tree answers in
+    under 1.2 s, identically under launchd), so a "could not prove idle" is a
+    real holder seen at that instant, and an earlier probe caught one that was
+    gone a moment later. Short-lived holders must not pin a settled worktree
+    for the night, so a busy answer is re-checked a few times. A tree is idle
+    only when one run is clean (exit 1, no output, no warnings); a persistent
+    holder, timeout, or warning still retains it. `detail` names the holder so
+    the log says WHO, not just that lsof was unsure.
+    """
+    detail = "lsof did not run"
+    for attempt in range(LSOF_ATTEMPTS):
+        if attempt:
+            time.sleep(LSOF_RETRY_DELAY)
+        try:
+            result = subprocess.run(["lsof", "-nP", "-F", "pc", "+D", str(path)],
+                                    capture_output=True, timeout=LSOF_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            detail = f"lsof timed out after {LSOF_TIMEOUT}s"
+            continue
+        except OSError as exc:
+            return False, f"lsof unavailable: {exc}"
+        if result.returncode == 1 and not result.stdout and not result.stderr:
+            return True, ""
+        lines = result.stdout.decode("utf-8", "replace").split("\n")
+        holders = sorted({f"pid {a[1:]} ({b[1:]})" for a, b in zip(lines, lines[1:])
+                          if a.startswith("p") and b.startswith("c")})
+        if holders and stop_git_fsmonitor(path, [a[1:] for a in lines if a.startswith("p")]):
+            continue  # git's own file-watching helper was told to stop; look again
+        if holders:
+            detail = "held by " + ", ".join(holders[:5])
+        elif result.stderr:
+            detail = "lsof stderr: " + result.stderr.decode("utf-8", "replace").strip()[:200]
+        else:
+            detail = f"lsof exit {result.returncode} with no holders listed"
+    return False, detail
+
+
+def idle_path(path):
+    return idle_report(path)[0]
 
 def promoted(task_id):
     """True only if the declared return_artifact is real at the canonical path.
@@ -417,8 +483,9 @@ def prepare_removal(wt):
         raise OSError("worktree became a symlink")
     if wt.parent == worktrees and not attempt_settled(wt.name):
         raise OSError("attempt is live or no longer settled")
-    if not idle_path(wt):
-        raise OSError("open files or lsof could not prove path idle")
+    idle, why_busy = idle_report(wt)
+    if not idle:
+        raise OSError(f"open files or lsof could not prove path idle: {why_busy}")
     if wt.name in descriptors and not attempt_settled(wt.name):
         raise OSError("attempt changed during open-file census")
 
@@ -448,6 +515,16 @@ def report_repos():
         print(f"repo: {repo or '<unresolved>'}  prunable={counts['prunable']}  "
               f"keep-live={counts['keep-live']}  NEEDS-RESCUE={counts['rescue']}  "
               f"removed={counts['removed']}  reclaimed={counts['bytes'] / 2**30:.6f} GiB")
+
+
+def wallet_safe(path):
+    """A wallet match or incomplete scan retains the entire candidate."""
+    try:
+        check_wallet_entries(path)
+    except Retained as exc:
+        print(f"  RETAINED (wallet protection)  {path}  ({exc})")
+        return False
+    return True
 
 
 prunable, keep, rescue = [], [], []
@@ -506,15 +583,47 @@ if mode == "report":
     print("\nreport only — rerun with --preserve or --apply")
     sys.exit(0)
 
+# Package-manager and compiler caches that a worker's tooling writes under names
+# RESCUE_BULK_NAMES does not carry (measured 2026-10-30: 4,515 of 4,663 rescued
+# files were npm-cache and node-compile-cache entries). They are skipped only
+# when git itself reports the directory ignored; an ignored directory with any
+# other name (`scratch/`, a PoC folder) is still copied, which
+# test_contents_of_an_ignored_directory_are_preserved pins.
+IGNORED_CACHE_NAMES = frozenset({
+    ".npm-cache", "npm-cache", ".npm", "node-compile-cache", ".pnpm-store",
+    ".yarn", ".turbo", ".parcel-cache", ".gradle", ".ruff_cache",
+})
+
+
+def git_ignores(wt, path):
+    """True only when `git check-ignore -q` exits 0. Any error means keep copying."""
+    r = subprocess.run(["git", "-C", str(wt), "check-ignore", "-q", "--no-index", str(path)],
+                       capture_output=True)
+    return r.returncode == 0
+
+
 def rescue_selection(wt, found):
     """Select documents and measure excluded directory trees without following links."""
     kept, bulk = [], set()
+    ignored_cache = {}
     for src, kind in found:
         relative = src.relative_to(wt)
+        fixed = next((p for p in RESCUE_BULK_PATHS if relative.parts[:len(p)] == p
+                      and len(relative.parts) > len(p)), None)
+        if fixed:
+            bulk.add(wt.joinpath(*fixed))
+            continue
         for index, part in enumerate(relative.parts[:-1]):
             if part in RESCUE_BULK_NAMES:
                 bulk.add(wt.joinpath(*relative.parts[:index + 1]))
                 break
+            if part in IGNORED_CACHE_NAMES:
+                directory = wt.joinpath(*relative.parts[:index + 1])
+                if directory not in ignored_cache:
+                    ignored_cache[directory] = git_ignores(wt, directory)
+                if ignored_cache[directory]:
+                    bulk.add(directory)
+                    break
         else:
             kept.append((src, kind))
     skipped = []
@@ -621,6 +730,28 @@ def preserve(wt, task, attempt, out, *, verify_only=False):
     return True, n
 
 
+# End of task: rebuildable folders that git ignores go BEFORE leftovers are
+# saved, so the copy is small and a kept worktree stops holding gigabytes of
+# node_modules. Settled attempts only (rescue + prunable are settled by
+# construction); a wallet inside keeps the whole tree untouched.
+if mode == "apply":
+    regenerable_count = regenerable_bytes = 0
+    for wt, task, _ in rescue + prunable:
+        if (not repos.get(wt.name) or owning_repo(wt)[0] != repos[wt.name]
+                or not attempt_settled(wt.name)):
+            continue
+        try:
+            check_wallet_entries(wt)
+            if not idle_report(wt)[0]:
+                continue  # still open, e.g. a preview server: the loops below say who
+            n, freed = remove_regenerable(wt)
+        except OSError:
+            continue  # wallet or unreadable tree: the loops below report why it is kept
+        regenerable_count += n
+        regenerable_bytes += freed
+    print(f"rebuildable folders removed: {regenerable_count} "
+          f"({regenerable_bytes / 2**30:.3f} GiB allocated)")
+
 # Preservation covers EVERY terminal worktree, not just the rescue list.
 #
 # The previous version preserved only `rescue` -- worktrees whose declared
@@ -638,14 +769,26 @@ def preserve(wt, task, attempt, out, *, verify_only=False):
 saved = 0
 out = pathlib.Path(RESCUE_DIR)
 unsafe = []
+wallet_retained = set()
 for wt, task, _ in rescue + prunable:
+    # Keep wallets in place; do not copy their keys into the rescue archive.
+    try:
+        safe = wallet_safe(wt)
+    except OSError as exc:
+        print(f"  RETAINED (wallet scan failed)  {wt}  ({exc})")
+        unsafe.append(wt.name)
+        continue
+    if not safe:
+        wallet_retained.add(wt.name)
+        continue
     ok, n = preserve(wt, task, wt.name, out) if attempt_settled(wt.name) else (False, 0)
     saved += n
     if not ok:
         unsafe.append(wt.name)
 # Incomplete preservation withdraws the worktree from pruning. (Names are the
 # worktree directory names from one glob, so they are unique across both lists.)
-prunable = [row for row in rescue + prunable if row[0].name not in set(unsafe)]
+prunable = [row for row in rescue + prunable
+            if row[0].name not in set(unsafe) | wallet_retained]
 print(f"preserved {saved} residue file(s) under {RESCUE_DIR}/")
 if unsafe:
     print(f"RETAINED (preservation incomplete): {', '.join(sorted(set(unsafe)))}")
@@ -676,6 +819,10 @@ for wt, task, _ in prunable:
             raise OSError("preservation verification failed before removal")
         if not attempt_settled(wt.name):
             raise OSError("attempt became live before removal")
+        # Recheck after the slow preflight and preservation census, immediately
+        # before Git's forced removal, including tracked/ignored/bulk subtrees.
+        if not wallet_safe(wt):
+            continue
     except OSError as exc:
         preflight_failed.append((wt.name, str(exc)))
         continue
@@ -752,6 +899,8 @@ for label, root, unit, suffix in (
                 or task is None or not attempt_settled(d.name)):
             continue
         try:
+            if not wallet_safe(d):
+                continue
             if label == "scratch":
                 from disk_hygiene import tree_usage, LiveReferences, Retained, process_idle, tmp_policy
                 policy = tmp_policy(pathlib.Path.cwd())
@@ -770,6 +919,10 @@ for label, root, unit, suffix in (
                 tree_usage(d, time.time() - 12 * 3600, protect=True, policy=policy)
                 if not references.unreferenced(d.name):
                     continue
+            # Codex homes also need the wallet guard; they do not pass through
+            # scratch's tree_usage policy. Recheck after removal preflight.
+            if not wallet_safe(d):
+                continue
             shutil.rmtree(d)
         except OSError as exc:
             scratch_failed.append(d)
@@ -785,10 +938,19 @@ if mode == "apply" and args.sweep_tmp:
     from disk_hygiene import sweep_test_tmp
     try:
         sweep_test_tmp(pathlib.Path.cwd(), time.time())
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except Retained as exc:
         scratch_failed.append(str(exc))
         print(f"  RETAINED (tmp sweep unavailable)  ({exc})")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        prune_failed.append(str(exc))
+        print(f"  FAILED (tmp sweep)  ({exc})")
 
-# Report every retained item and finish the summaries before signalling failure.
-sys.exit(1 if refused or unsafe or preflight_failed or prune_failed or scratch_failed else 0)
+# Keeping a folder because a safety guard said so (git refused, a file is open,
+# a wallet is inside, the scratch rules say too young) is the SAFE outcome, so
+# it is reported above but is not a failure. What is: a worktree whose leftovers
+# could not be copied out first (that needs a person), or `git worktree prune`
+# itself failing.
+kept = len(refused) + len(preflight_failed) + len(scratch_failed) + len(wallet_retained)
+print(f"kept for safety: {kept} folder(s); failed: {len(set(unsafe)) + len(prune_failed)}")
+sys.exit(1 if unsafe or prune_failed else 0)
 PY

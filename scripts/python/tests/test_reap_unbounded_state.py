@@ -398,7 +398,7 @@ class SnapshotDestinationIdentityTests(unittest.TestCase):
         self.assertEqual(producer.returncode, 0, producer.stdout + producer.stderr)
         archive = re.search(r"^Archive  : (.+)$", producer.stdout, re.MULTILINE)
         self.assertIsNotNone(archive, producer.stdout)
-        self.assertIn("OK: 1 notes captured and verified.", producer.stdout)
+        self.assertRegex(producer.stdout, r"(?m)^OK: 1 notes and \d+ private files captured and verified\.$")
         archive_path = Path(archive[1])
         if not archive_path.is_absolute():
             archive_path = self.repo / archive_path

@@ -3,11 +3,11 @@
 The lane may prohibit process-table access. The identity predicate is covered
 separately with positive/negative ps fixtures; this rehearsal measures actual
 tmux recipient routing, active-pane changes, queueing, and digest delivery.
-This is not a native Claude asyncRewake or editor-draft acceptance canary.
+This is not an editor-draft acceptance canary.
 The fixture session is deliberately never named squad.
 """
 from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -68,6 +68,8 @@ class IsolatedTmuxRehearsal(unittest.TestCase):
             }.items():
                 stack.enter_context(mock.patch.object(rr, name, value))
             stack.enter_context(mock.patch.object(rr, "registered_in_canonical_registry", return_value=True))
+            # The receiver is a plain `cat`, a screen that would wait ten minutes for its notice.
+            stack.enter_context(mock.patch.object(rr, "DRAFT_MAX_WAIT", timedelta(0)))
             self.assertEqual(rr.chrono_pane_resolve_coordinator_id(), pane)
             sleep = time.sleep
 

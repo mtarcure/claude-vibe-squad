@@ -1,30 +1,25 @@
 #!/bin/bash
 # Install the Vibe Squad launchd routines (LaunchAgents) from the templates in launchd/.
 #
-# The optional launchd daemon adds the status-bar daemon segment and HTTP tool bridge.
-# `bin/squad up` runs without it; an installed but broken/foreign daemon still blocks launch.
+# These routines are optional. You can run bin/squad up without installing them.
 #
 # Usage:
 #   bash bin/install-routines.sh                # install all repo-managed routines, then load
-#   bash bin/install-routines.sh --daemon-only  # install and load only the optional daemon
 #   bash bin/install-routines.sh --dry-run      # render + validate, change nothing
 #   bash bin/install-routines.sh --status       # report installed/loaded state
 #   bash bin/install-routines.sh --force        # replace a differing installed plist
 #   bash bin/install-routines.sh --uninstall    # unload + remove the managed routines
 #   bash bin/install-routines.sh --uninstall --dry-run  # preview removal
 #
-# --daemon-only also limits uninstall. The monitor is an optional managed agent.
-# Chrome belongs to the operator: --status reports it; lifecycle commands refuse it.
+# Only the operator manages Chrome. This script reports its status.
 
 set -euo pipefail
 
 # shellcheck source-path=SCRIPTDIR source=../shared/repo-root.sh disable=SC1091
 source "$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/shared/repo-root.sh"
 
-# Daemon selected by --daemon-only. Keep this list in sync with DAEMON_LABEL in bin/launch-squad.sh.
-REQUIRED_AGENTS=("com.vibesquad.daemon")
-# Installed by default for parity with previous behavior, but not required to launch.
-OPTIONAL_AGENTS=("com.claudevibesquad.nightly" "com.vibesquad.dream" "com.chrono.squad-monitor")
+# Only these routines are managed, even if other templates exist in launchd/.
+OPTIONAL_AGENTS=("com.claudevibesquad.nightly" "com.chrono.squad-monitor" "com.vibesquad.memory-tripwire")
 # Canonical reporting-only set. Keep it separate from every lifecycle selection,
 # including the test override below: Chrome holds the operator's authenticated
 # sessions (bin/squad-stop.sh's persistent-CDP-Chrome protection).
@@ -38,7 +33,6 @@ NO_BOOTSTRAP="${SQUAD_INSTALL_NO_BOOTSTRAP:-0}"
 DRY_RUN=0
 STATUS_ONLY=0
 FORCE=0
-DAEMON_ONLY=0
 UNINSTALL=0
 
 for arg in "$@"; do
@@ -46,9 +40,8 @@ for arg in "$@"; do
         --dry-run)     DRY_RUN=1 ;;
         --status)      STATUS_ONLY=1 ;;
         --force)       FORCE=1 ;;
-        --daemon-only) DAEMON_ONLY=1 ;;
         --uninstall)   UNINSTALL=1 ;;
-        --help|-h)     sed -n '2,17p' "$0"; exit 0 ;;
+        --help|-h)     sed -n '2,/^$/p' "$0"; exit 0 ;;
         *)
             echo "ERROR: unknown option: ${arg}" >&2
             echo "Run 'bash bin/install-routines.sh --help' for usage." >&2
@@ -62,18 +55,10 @@ if [[ ${STATUS_ONLY} -eq 1 && ${UNINSTALL} -eq 1 ]]; then
     exit 2
 fi
 
-AGENTS=("${REQUIRED_AGENTS[@]}")
-if [[ ${DAEMON_ONLY} -eq 0 ]]; then
-    AGENTS+=("${OPTIONAL_AGENTS[@]}")
-fi
-
-# Test seam: install an explicit label list instead of the built-in sets, so the
-# render/install/bootstrap/verify path can be exercised end to end against a
-# throwaway label rather than against the live com.vibesquad.daemon.
+# Tests can select a subset of the managed routines in a disposable directory.
+AGENTS=("${OPTIONAL_AGENTS[@]}")
 if [[ -n "${SQUAD_INSTALL_AGENTS:-}" ]]; then
     read -r -a AGENTS <<<"${SQUAD_INSTALL_AGENTS}"
-    REQUIRED_AGENTS=("${AGENTS[@]}")
-    OPTIONAL_AGENTS=()
 fi
 
 # Validate the entire selection BEFORE any install/uninstall side effect. The
@@ -90,6 +75,10 @@ for label in "${AGENTS[@]}"; do
             exit 2
         fi
     done
+    if [[ " ${OPTIONAL_AGENTS[*]} " != *" ${label} "* ]]; then
+        echo "ERROR: ${label} is outside the managed routines" >&2
+        exit 2
+    fi
 done
 
 LAUNCHD_DOMAIN="gui/$(id -u)"
@@ -100,11 +89,7 @@ DEGRADED=0
 
 # Render one template to a destination path, then prove the result is installable.
 #
-# Both __VAULT_ROOT__ and __HOME__ must be substituted even when a template only
-# *documents* one of them: the daemon template's own instruction comment contains
-# the literal string __HOME__, and bin/launch-squad.sh:136 rejects any installed
-# plist matching __[A-Z][A-Z0-9_]*__ anywhere in the file, comments included.
-# Substituting only __VAULT_ROOT__ therefore produces a plist the launcher refuses.
+# Replace both tokens throughout the template, including instruction comments.
 render_plist() {
     local src="$1" dest="$2"
 
@@ -116,7 +101,6 @@ render_plist() {
     if residual=$(LC_ALL=C grep -oE '__[A-Z][A-Z0-9_]*__' "${dest}" | sort -u | tr '\n' ' ') \
        && [[ -n "${residual}" ]]; then
         echo "  ✗ unresolved template token(s) after rendering: ${residual}" >&2
-        echo "    bin/launch-squad.sh would refuse to bootstrap this plist." >&2
         return 1
     fi
 
@@ -396,12 +380,7 @@ if [[ ${STATUS_ONLY} -eq 1 ]]; then
     echo "launchd domain:   ${LAUNCHD_DOMAIN}"
     echo ""
     printf '  %-38s %-10s %-10s %-16s %s\n' "LABEL" "PLIST" "LAUNCHD" "OWNER" "ROLE"
-    report_status "repo-managed" "optional daemon" "${REQUIRED_AGENTS[@]}"
-    # Guard the expansion: macOS ships bash 3.2, where "${empty[@]}" under
-    # `set -u` is an unbound-variable error rather than zero arguments.
-    if [[ ${#OPTIONAL_AGENTS[@]} -gt 0 ]]; then
-        report_status "repo-managed" "optional" "${OPTIONAL_AGENTS[@]}"
-    fi
+    report_status "repo-managed" "optional" "${AGENTS[@]}"
     report_status "operator-managed" "reporting only; lifecycle reserved to operator" "${OPERATOR_AGENTS[@]}"
     if [[ ${#FOREIGN_NOTES[@]} -gt 0 ]]; then
         echo ""
@@ -432,16 +411,6 @@ echo "  vault root:       ${VAULT_ROOT}"
 echo "  LaunchAgents dir: ${LAUNCHAGENTS_DIR}"
 echo "  launchd domain:   ${LAUNCHD_DOMAIN}"
 [[ ${DRY_RUN} -eq 1 ]] && echo "  mode:             dry run (nothing will be changed)"
-
-if [[ ${DRY_RUN} -eq 0 ]]; then
-    # These files are tracked as non-executable, so this leaves the working tree
-    # dirty with mode-only changes (measured: 34 files, zero content changes).
-    # Say so rather than letting a later `git status` look like unexplained drift.
-    echo "  note:             making bin/ and scripts/ executable (mode-only git changes)"
-    chmod +x "${VAULT_ROOT}/bin/"*.sh 2>/dev/null || true
-    chmod +x "${VAULT_ROOT}/scripts/python/"*.py 2>/dev/null || true
-    chmod +x "${VAULT_ROOT}/scripts/"*.sh 2>/dev/null || true
-fi
 
 # Pre-warm the uv ephemeral env cache for vibecoding-check.
 # Without this, the first run from a sandboxed CLI (Codex's workspace-write,

@@ -56,6 +56,7 @@ class PublicExportLinkTests(unittest.TestCase):
         """Link targets under this repo whose every tracked file is denied."""
         dead: list[tuple[str, str]] = []
         text = (ROOT / document).read_text(encoding="utf-8", errors="replace")
+        text = self.policy.public_markdown(document, text)
         for raw in sorted(set(LINK.findall(text))):
             target = raw.split("#", 1)[0].rstrip("/")
             if not target or target.startswith(("http://", "https://", "mailto:")):
@@ -95,6 +96,14 @@ class PublicExportLinkTests(unittest.TestCase):
             "the export policy no longer denies the private design document; if that is "
             "deliberate, this control needs a different denied path",
         )
+
+    def test_other_links_to_withheld_art_are_still_checked(self) -> None:
+        target = "assets/hero/vibe-squad-hero.svg"
+        prose = f"See [this diagram]({target}).\n"
+        self.assertEqual(self.policy.public_markdown("README.md", prose), prose)
+        image = f"![diagram]({target})\n"
+        self.assertEqual(self.policy.public_markdown("docs/README.md", image), image)
+        self.assertEqual(self.policy.public_markdown("README.md", image + prose), prose)
 
     def test_no_published_document_links_to_a_stripped_path(self) -> None:
         failures = {

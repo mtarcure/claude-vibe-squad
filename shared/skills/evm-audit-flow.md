@@ -31,7 +31,7 @@ Start from `pre-audit-threat-model` if an x-ray does not already exist.
    with no realized impact is a lead, not a finding. Local rule files need no login.
 
    **A zero is not a clean scan until the same rule has fired on a known positive.** Two
-   measured ways to get an empty result (2026-10-27, semgrep 1.157.0): a rule file that fails
+   measured ways to get an empty result (semgrep 1.157.0): a rule file that fails
    YAML parsing exits 7 and reports the error only in the JSON `errors` array with an empty
    `results` list (an unquoted pattern containing `{` or `:` is the usual cause — quote it:
    `pattern: "$X.call{value: $V}($A)"` fires, the unquoted form does not parse); and a
@@ -52,7 +52,7 @@ Start from `pre-audit-threat-model` if an x-ray does not already exist.
    `defi-invariant-check`. Minimum meaningful campaign: 30 minutes.
 
 5. **Formal verification (critical paths only).** Run `halmos --function <prop> --loop <N>` on
-   high-value properties Echidna found hard to falsify in bounded time. Halmos gives unbounded
+   high-value properties Echidna found hard to falsify in bounded time. Halmos gives bounded
    symbolic verification for simpler properties; do not throw the whole suite at it (it times
    out on complex state machines or unbounded loops).
 
@@ -78,13 +78,13 @@ Start from `pre-audit-threat-model` if an x-ray does not already exist.
   sequence or `myth` evidence.
 - Do NOT run Echidna/Medusa without invariant tests — property-less fuzzing yields nothing.
 - Do NOT run `myth` on a proxy without resolving the implementation first.
-- Do NOT skip Slither for "simple" contracts — over half of historical EVM findings are in
-  contracts under 200 lines.
+- Do NOT skip Slither for "simple" contracts — short contracts hold
+  serious bugs too.
 - Do NOT invoke any dead `tool_wrappers/*` name (`slither_scan`, `mythril_analyze`,
   `echidna_fuzz`, `halmos_check`, `forge_test`); those wrap a container library that no longer
   exists — use the native CLIs above.
 - Do NOT route through the retired `guarded-slither` / `guarded-semgrep` MCPs (Trail of Bits
-  mcp-context-protector wrappers, removed from both lanes on 2026-10-27, commit `02442bdc`);
+  mcp-context-protector wrappers);
   their tool names (`run_detectors`, `semgrep_scan_with_custom_rule`) no longer resolve — run
   the CLIs above.
 
@@ -109,8 +109,7 @@ forge test
 
 ## Recording (chrono-vault)
 
-The task packet's injected memory contract owns the exact call shape, sequence, and fields - see
-`wirework-reflect`. Do not copy a `record(...)` example or add fields (including `source_task`) from
+The task packet's injected memory contract owns the exact call shape, sequence, and fields. Do not copy a `record(...)` example or add fields (including `source_task`) from
 memory; the server binds them, and a baked example violates the run's authenticated schema. Memory is
 best-effort telemetry and never gates the work. What is worth recording here is the task-specific
 outcome: finding counts by severity, invariant violations, tools run.

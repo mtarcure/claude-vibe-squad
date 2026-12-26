@@ -1,16 +1,6 @@
 #!/usr/bin/env bash
-# bin/validate-specialists.sh — Validate specialist schema and routing references.
-# - Required sections present
-# - Cited MCPs are in api-catalog verified-yes entries
-# - Model-lane native agent adapters exist for every runtime-map specialist
-# - Cited skills exist in local catalog
-# - Peer-specialist refs resolve
-
-# The maintained schema engine is a single cached Python parse; the capability-
-# home semantic gate runs immediately after it. A 460-line historical shell
-# implementation used to sit below the exit at the foot of this file, where it
-# could never execute; it was removed 2026-08-06.
-#
+# Validate the four shared work types, all sixteen adapters, and their capability
+# declarations. The maintained Python engines also serve the installed hook.
 # No `set -e`: each python call's $? is captured to decide the exit code, and
 # -e would abort before the capture.
 set -uo pipefail
@@ -30,19 +20,14 @@ python3 "${REPO_ROOT}/scripts/python/validate_specialists.py" \
 specialist_status=$?
 
 capability_args=()
-if [[ "${SQUAD_CI_HOST_INDEPENDENT:-0}" == "1" ]]; then
+if [[ ! -f "${VALIDATION_ROOT}/shared/registries/skill-tool-registry.tsv" ]]; then
+    # Public CI and local clones use the same checks, with no private history.
+    # The engines distinguish an unpublished registry from a missing tracked file.
+    capability_args=(--only boundary,index,source,required,existence)
+    echo "INFO: private registry absent — checking public work types, adapters and index." >&2
+elif [[ "${SQUAD_CI_HOST_INDEPENDENT:-0}" == "1" ]]; then
     capability_args=(--only boundary,parity,index,source,required)
     echo "INFO: capability-home gate is using the host-independent CI subset; live existence remains enforced by the local pre-commit hook." >&2
-elif [[ ! -f "${VALIDATION_ROOT}/shared/registries/skill-tool-registry.tsv" ]]; then
-    # Published candidate: the private registry is deliberately withheld, and so
-    # is the pre-strip baseline commit that `boundary` and `parity` read. Those
-    # two checks cannot establish anything here, and `require_baseline_commit`
-    # is configuration-fatal by design -- correctly, because on the maintainer
-    # tree an absent baseline means real corruption. Select them out rather than
-    # weakening that refusal, so a contributor in a public clone can still
-    # commit. Everything else, including the leak guard, still runs.
-    capability_args=(--only index,source,required,existence)
-    echo "INFO: private registry not published in this tree — running the public subset of the capability-home gate (boundary/parity need the withheld baseline commit)." >&2
 fi
 
 # `"${capability_args[@]}"` on an EMPTY array is an unbound-variable error under

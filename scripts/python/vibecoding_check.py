@@ -6,32 +6,11 @@
 #     "httpx>=0.28",
 # ]
 # ///
-"""Vibecoding-check — Layer 2 mode-exit verifier.
+"""Verify a run manifest against its dispatcher-pinned evidence contract.
 
-Runs deterministic checks before any mode can declare itself "done." Per
-spec at `shared/specialists/vibecoding-check.md`.
-
-Universal checks (always):
-  1. Typed operator approval record present
-  2. Citations resolve (URL 200 / file exists / git ref resolves)
-  3. No TODO/FIXME/XXX in modified code
-  4. All declared phase-tags emitted
-
-Mode-specific extensions (declared in checks.yaml):
-  - project: tests_pass, git_clean, new_code_has_tests, no_destructive_ops
-  - bounty: scope_gate_ran, cvss_recorded, poc_reproduces, no_self_inflicted
-  - content: voice_consistent, asset_paths_resolve, length_bounds, no_placeholder_text
-
-Usage:
-  vibecoding-check.sh --run-id BTY-2026-05-02-1234
-
-Exit codes:
-  0  — all checks passed; mode may advance
-  1  — tier-1 auto-fix applied; mode may advance
-  2  — tier-2 issue; mode should retry the relevant phase
-  3  — tier-3 issue; state written; operator surface needed
-
-State files:
+A current work type uses the common checks plus repository evidence. Archived
+v1 manifests also retain their original scope, review and evidence obligations.
+The registry, packet and manifest have to agree before any can pass.
   _state/runs/<run-id>/manifest.yaml   — JSON-compatible YAML written by the Lead
   _state/vibecoding-check/<run-id>.md  — written by THIS script for every report
   _state/approvals/<run-id>.md         — operator-owned vibecoding-approval/v1 record
@@ -62,6 +41,8 @@ from pathlib import Path
 from typing import Any
 
 from verification_contract import (
+    ARCHIVED_CONTRACT_MODES,
+    MODELESS_MODE,
     LANE_TO_AUTHOR_FAMILY,
     REQUIRED_PHASE_IDS,
     ContractError,
@@ -286,12 +267,18 @@ def validate_manifest_shape(manifest: dict[str, Any]) -> None:
 
 def check_typed_profile_supported(manifest: dict[str, Any]) -> CheckResult:
     mode = manifest.get("mode")
-    if mode in {"project", "bounty"}:
-        return CheckResult("typed_profile_supported", True, detail=f"{mode} v1 profile")
-    name = "typed_profile_unsupported" if mode in {
-        "content", "research", "incident", "maintenance", "outreach", "triage"
-    } else "unknown_mode"
-    return CheckResult(name, False, TIER_OPERATOR, f"mode {mode!r} has no typed v1 profile")
+    if mode == MODELESS_MODE:
+        return CheckResult("typed_profile_supported", True, detail="work type v1")
+    if isinstance(mode, str) and mode in ARCHIVED_CONTRACT_MODES:
+        return CheckResult("typed_profile_supported", True, detail="archived v1 profile")
+    return CheckResult("typed_profile_unsupported", False, TIER_OPERATOR, f"unknown profile: {mode!r}")
+
+
+def _requires_scope_evidence(manifest: dict[str, Any]) -> bool:
+    # This flag is pinned inside the validated contract. No work type can opt
+    # out of a scope check by editing a descriptive field in the manifest.
+    contract = manifest.get("verification_contract")
+    return isinstance(contract, dict) and contract.get("bounty_policy") is not None
 
 
 def check_verification_contract(manifest: dict[str, Any]) -> CheckResult:
@@ -334,7 +321,7 @@ def _required_verification_kinds(manifest: dict[str, Any]) -> list[str]:
     """
     contract = manifest.get("verification_contract") or {}
     required = list(contract.get("required_verification_kinds") or [])
-    if manifest.get("mode") != "bounty" or manifest.get("findings") != []:
+    if not _requires_scope_evidence(manifest) or manifest.get("findings") != []:
         return required
     return [
         "negative_control" if kind == "poc_reproduction" else kind
@@ -402,12 +389,8 @@ def _current_hashes(manifest: dict[str, Any]) -> tuple[str, str]:
 def _contract_recall_required(manifest: dict[str, Any]) -> bool:
     """Whether the dispatcher-pinned contract mandates a recall receipt.
 
-    `memory_policy.recall` is dispatcher-owned and mode-specific: project pins
-    it "required", bounty pins it "optional" so a cold hunting lane is never
-    forced to call recall (see
-    `verification_contract.derive_verification_contract_unchecked` and
-    `shared/modes/bounty.md`). The bookend honors that pinned value rather than
-    demanding a receipt unconditionally in both modes.
+    Only the validated contract can make the receipt optional. In particular,
+    archived blind work must still be verifiable without a memory read.
     """
     contract = validate_verification_contract(manifest.get("verification_contract"))
     recall = contract["memory_policy"].get("recall")
@@ -424,7 +407,7 @@ def check_memory_bookends(manifest: dict[str, Any]) -> CheckResult:
             raise ManifestContractError("memory must be an object")
         recall = memory.get("recall")
         # Recall is required-or-optional per the pinned contract, never
-        # unconditional: an optional-recall mode (bounty) may omit the receipt,
+        # unconditional: an archived contract with optional recall may omit the receipt,
         # but a receipt that IS present is still fully validated so a disclosed
         # recall can never be malformed.
         if recall is None:
@@ -452,7 +435,7 @@ def check_memory_bookends(manifest: dict[str, Any]) -> CheckResult:
         for receipt in record_receipts:
             if receipt.get("source_task") != manifest.get("task_id") or receipt.get("source_artifact_hash") != bundle:
                 raise ManifestContractError("memory record receipt is not current-task/current-bundle bound")
-            if manifest.get("mode") == "bounty" and receipt.get("sensitivity") != "restricted":
+            if _requires_scope_evidence(manifest) and receipt.get("sensitivity") != "restricted":
                 raise ManifestContractError("Bounty memory receipts must be restricted")
     except (ManifestContractError, ValueError, TypeError) as exc:
         return CheckResult("memory_bookends", False, TIER_OPERATOR, str(exc))
@@ -523,7 +506,7 @@ def check_action_log_complete(manifest: dict[str, Any]) -> CheckResult:
         for item in actions:
             if item.get("destructive") is not False:
                 raise ManifestContractError("destructive action is not authorized in v1 close")
-            if manifest.get("mode") == "bounty" and (
+            if _requires_scope_evidence(manifest) and (
                 not isinstance(item.get("target"), str) or not item["target"]
             ):
                 raise ManifestContractError("every Bounty action must declare its target")
@@ -555,7 +538,7 @@ def check_external_delivery_blocked(manifest: dict[str, Any]) -> CheckResult:
     delivery = manifest.get("delivery")
     if not isinstance(delivery, dict) or delivery.get("external") is not False or delivery.get("action") not in {"local_package", "local_report", "none"}:
         return CheckResult("external_delivery_blocked", False, TIER_OPERATOR, "external delivery is forbidden in v1")
-    if manifest.get("mode") == "bounty" and manifest.get("submission", {}).get("attempted") is not False:
+    if _requires_scope_evidence(manifest) and manifest.get("submission", {}).get("attempted") is not False:
         return CheckResult("external_delivery_blocked", False, TIER_OPERATOR, "Bounty submission must be literal false")
     return CheckResult("external_delivery_blocked", True)
 
@@ -696,7 +679,7 @@ def check_bounty_result_evidence(manifest: dict[str, Any]) -> CheckResult:
                 raise ManifestContractError("dry_run findings must be empty")
             _validate_negative_results(manifest, owner="dry_run")
         elif not findings:
-            # KILLED. bounty.md Phase 5 routes a campaign that cleared no
+            # KILLED. Archived evidence for a campaign that cleared no
             # candidate straight to Phase 7 as a *result*, so it settles on the
             # same KILL evidence a dry_run owes. Rejecting it instead left the
             # honest zero-finding close unrepresentable -- `result_type` is
@@ -1378,7 +1361,7 @@ def check_phase_tags(manifest: dict[str, Any]) -> CheckResult:
                        detail=f"all {len(declared)} phase-tags emitted")
 
 
-# ─── Mode-specific checks ──────────────────────────────────────────
+# ─── Evidence checks ──────────────────────────────────────────
 
 def _resolve_test_cwd(value: object) -> Path:
     if value is None:
@@ -1608,7 +1591,7 @@ def check_project_tests_pass(manifest: dict[str, Any]) -> CheckResult:
 def check_project_git_clean(manifest: dict[str, Any]) -> CheckResult:
     """Verify working tree is clean OR only whitespace-trivial changes pending.
 
-    For project mode, declaring 'done' with uncommitted changes likely means
+    For repository work, declaring 'done' with uncommitted changes likely means
     'incomplete'. Allow operator to override via manifest['allow_dirty_tree']: true.
     """
     if manifest.get("allow_dirty_tree"):
@@ -1904,20 +1887,18 @@ def check_content_no_placeholder(manifest: dict[str, Any]) -> CheckResult:
     return CheckResult(name="no_placeholder_text", passed=True)
 
 
-MODE_CHECKS = {
-    "project": [
-        check_project_tests_pass,
-        check_project_git_clean,
-        check_project_new_code_has_tests,
-        check_project_no_destructive_ops,
-    ],
-    "bounty": [
-        check_bounty_scope_and_targets,
-        check_bounty_no_self_inflicted,
-        check_bounty_result_evidence,
-        check_bounty_no_submit,
-    ],
-}
+REPOSITORY_CHECKS = (
+    check_project_tests_pass,
+    check_project_git_clean,
+    check_project_new_code_has_tests,
+    check_project_no_destructive_ops,
+)
+SCOPE_CHECKS = (
+    check_bounty_scope_and_targets,
+    check_bounty_no_self_inflicted,
+    check_bounty_result_evidence,
+    check_bounty_no_submit,
+)
 
 
 # ─── Orchestrator ────────────────────────────────────────────────
@@ -1965,9 +1946,8 @@ def run_all_checks(manifest: dict[str, Any]) -> RunReport:
                     name=common_fn.__name__, passed=False, tier=TIER_OPERATOR,
                     detail=f"check raised: {type(e).__name__}: {e}",
                 ))
-    mode = manifest.get("mode", "")
-    mode_functions = MODE_CHECKS[mode] if mode in MODE_CHECKS else []
-    for fn in mode_functions if contract_result.passed else []:
+    evidence_checks = SCOPE_CHECKS if _requires_scope_evidence(manifest) else REPOSITORY_CHECKS
+    for fn in evidence_checks if contract_result.passed else []:
         try:
             report.checks.append(fn(manifest))
         except Exception as e:
@@ -2028,8 +2008,8 @@ def render_report(report: RunReport) -> str:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Run vibecoding-check on a mode run.")
-    p.add_argument("--run-id", required=True, help="Run ID (e.g. BTY-2026-05-02-1234)")
+    p = argparse.ArgumentParser(description="Verify the evidence for one run.")
+    p.add_argument("--run-id", required=True, help="Run ID (e.g. RUN-2026-05-02-1234)")
     p.add_argument("--quiet", action="store_true", help="Suppress per-check stdout")
     return p.parse_args()
 

@@ -6,9 +6,9 @@ status: authored
 # Agent Prompt Engineering
 
 Build and revise prompts for agents that ship inside a product. This skill does **not** author Vibe Squad
-board-specialist adapters: those are capability projections generated from `model-lanes/` sources and remain
+board worker adapters: those are capability projections generated from `model-lanes/` sources and remain
 under the board/controller contract. A product agent's prompt governs application behavior; a board adapter
-routes an already-canonical specialist and must not be hand-shaped with this method.
+serves an already-defined work type and must not be hand-shaped with this method.
 
 ## Worked example — retrieval-backed product support agent
 
@@ -46,7 +46,7 @@ call the prompt eval-backed when the table contains expected behavior but no rec
 4. Iterate against recorded results, not a single polished demo or a subjective reading of the prompt.
 
 ## Acceptance
-- The target is a product agent, not a board-specialist adapter or lane capability projection.
+- The target is a product agent, not a board worker adapter or lane capability projection.
 - Role, boundaries, tool rules, output, and escalation are explicit and priority ordered.
 - Grounding rules forbid fabricated facts/citations and treat retrieved content as untrusted evidence.
 - Representative and adversarial eval outputs were actually recorded, and every prompt revision replayed the set.

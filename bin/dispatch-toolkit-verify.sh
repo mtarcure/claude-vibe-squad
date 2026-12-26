@@ -307,11 +307,8 @@ if cli == "codex":
             raise ValueError("Codex MCP inventory has the wrong schema")
         names.append(canonical(item["name"]))
 elif cli == "claude":
-    # Claude's native inventory includes three reviewed first-party connector
-    # names with spaces and dots. Reuse the launch rail's canonical parser so
-    # this verifier accepts exactly those names, maps them onto shell-safe
-    # adapter IDs, and retains its rejection of unknown/lookalike/metacharacter
-    # names. A second free-form allowlist here would become another authority.
+    # Account connectors have free-text names. Reuse the launch rail's parser, so
+    # this verifier accepts and refuses the same rows and gets shell-safe IDs.
     sys.path.insert(0, str(Path(repo_root) / "scripts" / "python"))
     from lane_capability_enforcement import (  # noqa: E402
         CapabilityDenied,

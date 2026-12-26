@@ -49,7 +49,8 @@ from chrono_state import resume
 mode = sys.argv[1]
 
 if mode == "stdout":
-    sys.stdout.write(resume.render_capsule("current") + "\n")
+    # The hook path is capped at 10,000 characters by Claude Code; see resume.HOOK_MAX_TOKENS.
+    sys.stdout.write(resume.render_capsule("current", max_tokens=resume.HOOK_MAX_TOKENS) + "\n")
 else:
     dest = resume.write_capsule("current")
     print(f"resume capsule regenerated: {dest}")

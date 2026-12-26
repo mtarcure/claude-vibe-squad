@@ -4,10 +4,9 @@
 # Usage:
 #   REVIEW_TRIGGERS='[blast_radius]' bash scripts/send-task.sh \
 #       <source-namespace> <body-file> <specialist> [to-model] \
-#       --mode <project|bounty|modeless> [--dry-run]
+#       [--dry-run]
 #
-#   --mode is required. The wrapper writes that exact operator-approved value
-#     into packet frontmatter and never supplies a default.
+#   Choose light, build, media or security. The packet carries the work type.
 #
 #   WRITE_SCOPE="path/a, path/b"  — extra writable paths, appended to the response
 #     artifact. Without this the wrapper could only ever author read-only packets,
@@ -23,10 +22,36 @@
 #     invalid. The tier must name a row whose
 #     *_lane is the lane the packet actually dispatches to.
 #
+#   ROUTE_PROFILE=<profile_id> — select a registered profile for this dispatch.
+#     Its lane must equal to-model. Unset preserves mapped profile selection;
+#     a different profile requires an explanatory MODEL_OVERRIDE_REASON.
+#
+#   SPEED=quick|normal|thorough — how fast this job should be. Moves the chosen model to its
+#     medium / high / highest-that-fits effort row, or the nearest one it has. Security never
+#     goes below high. Unset emits no field. Cannot be combined with ROUTE_PROFILE.
+#
+#   MODEL=<name> — the model in plain words, on the lane this job goes to: astra, sol or terra
+#     (codex); opus, sonnet, haiku, fable or mythos (claude); neon, helium or carbon (gemini);
+#     grok. SPEED picks its effort (unset: high). A model other than the type's own needs
+#     MODEL_OVERRIDE_REASON. Unset emits no field. Cannot be combined with ROUTE_PROFILE.
+#     MODEL=ultra (codex) is for a big job that splits: Codex starts sub-agents by itself. It is
+#     slower, so not for small fixes; SPEED does not change it.
+#
+#   RISK='[money, live_system]' — what this job touches. Money and a live system need a second
+#     opinion at every speed, as does Security. RISK='[]' says it touches neither. A `build` job
+#     must say one of the three; without RISK it is refused.
+#     A write area such as payments.ts or deploy.sh counts as that risk whatever RISK says.
+#
+#   MEMORY_APERTURE=default opts in to memory for work that needs it, such as a
+#     light job organizing notes. Unset emits no field. Memory is off by default.
+#     A job that must work blind never gets to read it from here.
+#
 #   REVIEW_MODEL=codex|gpt-codex|claude|gemini|grok — alternate reviewer for
-#     non-empty REVIEW_TRIGGERS. Defaults to the mapped reviewer; if that reviewer
+#     non-empty REVIEW_TRIGGERS. Defaults to the mapped reviewer (to Codex when a
+#     work type runs on Claude); if that reviewer
 #     shares the author's family or is absent, explicitly choose an independent
-#     reviewer. The wrapper refuses before staging when no valid choice is given.
+#     reviewer. The wrapper refuses before staging when no valid choice is given, and
+#     when a work type that must have a second opinion leaves it unset.
 #
 #   MODEL_OVERRIDE_REASON="Primary lane is unavailable." — required off-primary.
 #     The default 'none' remains explicit for primary-lane packets; both override
@@ -45,6 +70,15 @@
 #     close reason is "superseded by <new id>". Settlement becomes a side effect
 #     of the follow-up dispatch instead of a separate ceremony that gets skipped.
 #
+#   --record-thread THREAD  (env: RECORD_THREAD=THREAD) — after the dispatch is
+#     admitted, append one FOLD receipt to that thread charter: `sent TASK-ID —
+#     why: dispatched to <lane>; resume: <the charter's current next
+#     step, repeated>`. THREAD is a thread id under
+#     _state/chrono/thread-charters/active/, or `active` for the one active
+#     charter. Skipped on --dry-run. Best-effort like --supersedes: a charter that
+#     cannot take the line prints RECORD NOT WRITTEN and the exact command, and
+#     the dispatch result is unchanged.
+#
 # This wrapper generates standard TASK frontmatter, then routes the packet
 # through bin/send-task.sh so normal Chrono dispatches get the same safety path
 # as prepared task files: write-scope checks, toolkit injection,
@@ -60,11 +94,10 @@ RUNTIME_MAP="${VAULT_ROOT}/shared/specialist-runtime-map.tsv"
 source "${VAULT_ROOT}/shared/lead-windows.sh"
 
 if [[ $# -lt 3 ]]; then
-    echo "usage: $0 <source-namespace> <body-file> <specialist> [to-model] --mode <project|bounty|modeless> [--dry-run] [--supersedes TASK-ID]"
+    echo "usage: $0 <source-namespace> <body-file> <specialist> [to-model] [--dry-run] [--supersedes TASK-ID] [--record-thread THREAD]"
     echo "  source-namespace: ${COMPATIBILITY_NAMESPACES[*]}"
     echo "  body-file: path to markdown file containing task body"
-    echo "  specialist: canonical specialist name, or none only when direct_lane_work_allowed is intentionally true"
-    echo "  --mode: required operator-approved packet mode; no default is supplied"
+    echo "  specialist: light, build, media or security"
     exit 1
 fi
 
@@ -81,18 +114,23 @@ DRY_RUN="false"
 # form exists for the wrapper callers that cannot add a CLI flag; an explicit
 # --supersedes flag overrides it (parsed below).
 SUPERSEDES_ID="${SUPERSEDES:-}"
+RECORD_THREAD="${RECORD_THREAD:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --mode)
             [[ $# -ge 2 ]] || {
-                echo "ERROR: --mode requires project, bounty, or modeless"
+                echo "ERROR: Use specialist: light, build, media or security and omit mode."
                 exit 1
             }
             [[ -z "${MODE}" ]] || {
                 echo "ERROR: --mode may be specified only once"
                 exit 1
             }
+            if [[ "$2" != "modeless" ]]; then
+                echo "ERROR: Use specialist: light, build, media or security and omit mode." >&2
+                exit 1
+            fi
             MODE="$2"
             shift 2
             ;;
@@ -106,6 +144,14 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             }
             SUPERSEDES_ID="$2"
+            shift 2
+            ;;
+        --record-thread)
+            [[ $# -ge 2 ]] || {
+                echo "ERROR: --record-thread requires a thread id or 'active'"
+                exit 1
+            }
+            RECORD_THREAD="$2"
             shift 2
             ;;
         --*)
@@ -123,18 +169,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "${MODE}" ]]; then
-    echo "ERROR: missing required --mode <project|bounty|modeless>; the wrapper will not invent packet field 'mode'"
-    exit 1
-fi
-case "${MODE}" in
-    project|bounty|modeless) ;;
-    *)
-        echo "ERROR: invalid --mode '${MODE}'; expected project, bounty, or modeless"
-        exit 1
-        ;;
-esac
-
+MODE="${MODE:-modeless}"
 # An optional per-dispatch effort tier. Validate against ROUTE_TIERS in the
 # context builder rather than restating the vocabulary here: a second copy would
 # age independently and admit a tier the dispatcher then rejects after staging.
@@ -187,6 +222,10 @@ fi
 # A --supersedes/SUPERSEDES id is interpolated into the reconciler close reason
 # and command after admission; reject a malformed id before any dispatch so a
 # typo cannot slip through and the close names a real canonical task.
+if [[ -n "${RECORD_THREAD}" && ! "${RECORD_THREAD}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "ERROR: invalid --record-thread/RECORD_THREAD '${RECORD_THREAD}'; expected a thread id or 'active'"
+    exit 1
+fi
 if [[ -n "${SUPERSEDES_ID}" && ! "${SUPERSEDES_ID}" =~ ^TASK-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}-[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
     echo "ERROR: invalid --supersedes/SUPERSEDES id '${SUPERSEDES_ID}'; expected a canonical TASK-YYYY-MM-DD-HHMM-<suffix> id"
     exit 1
@@ -224,6 +263,8 @@ if ! python3 -X utf8 - \
     MODEL_OVERRIDE_REASON "${MODEL_OVERRIDE_REASON-}" \
     WRITE_SCOPE "${WRITE_SCOPE-}" \
     WORK_REPO "${WORK_REPO-}" \
+    ROUTE_PROFILE "${ROUTE_PROFILE-}" \
+    MODEL "${MODEL-}" \
     AUTHORIZED_DELETE_PATHS "${AUTHORIZED_DELETE_PATHS-}" \
     REVIEW_TRIGGERS "${REVIEW_TRIGGERS-}" <<'PYEOF'
 import sys
@@ -254,43 +295,33 @@ map_field() {
     awk -F '\t' -v s="$specialist" -v idx="$field_index" '$1 == s {print $idx; exit}' "${RUNTIME_MAP}"
 }
 
-if [[ -z "${TO_MODEL}" ]]; then
-    # A source namespace locates specialist markdown, never a model. The only valid
-    # omitted-model fallback is the specialist's primary lane in the runtime map.
-    if [[ "${SPECIALIST}" == "none" ]]; then
-        echo "ERROR: omitted to-model requires a canonical specialist"
+case "${SPECIALIST}" in
+    light|build|media|security) ;;
+    *)
+        echo "ERROR: Use specialist: light, build, media or security and omit mode." >&2
         exit 1
-    fi
-    if [[ ! -r "${RUNTIME_MAP}" ]]; then
-        echo "ERROR: specialist runtime map is unavailable: ${RUNTIME_MAP}"
-        exit 1
-    fi
-    TO_MODEL="$(map_field "${SPECIALIST}" 7)"
-    if [[ -z "${TO_MODEL}" ]]; then
-        echo "ERROR: specialist is absent from runtime map: ${SPECIALIST}"
-        exit 1
-    fi
+        ;;
+esac
+if [[ ! -r "${RUNTIME_MAP}" ]]; then
+    echo "ERROR: specialist runtime map is unavailable: ${RUNTIME_MAP}" >&2
+    exit 1
 fi
+mapped_model="$(map_field "${SPECIALIST}" 7)"
+SOURCE_NAMESPACE="$(map_field "${SPECIALIST}" 2)"
+if [[ -z "${mapped_model}" || "${SOURCE_NAMESPACE}" != shared ]]; then
+    echo "ERROR: missing or invalid work type in runtime map: ${SPECIALIST} (SOURCE_NAMESPACE '${SOURCE_NAMESPACE}')" >&2
+    exit 1
+fi
+TO_MODEL="${EXPLICIT_MODEL:-${mapped_model}}"
 [[ "${TO_MODEL}" == "codex" ]] && TO_MODEL="gpt-codex"
 
 REVIEW_MODEL="${REVIEW_MODEL-}"
-MAPPED_REVIEW_MODEL="none"
+MAPPED_REVIEW_MODEL="$(map_field "${SPECIALIST}" 14)"
+[[ "${MAPPED_REVIEW_MODEL}" == "codex" ]] && MAPPED_REVIEW_MODEL="gpt-codex"
+# When Claude writes the result, use a reviewer from a different family.
+[[ "${TO_MODEL}" == "claude" ]] && MAPPED_REVIEW_MODEL="gpt-codex"
 REVIEW_TRIGGERS="${REVIEW_TRIGGERS:-[]}"
 MANDATORY_REVIEW="false"
-if [[ "${SPECIALIST}" != "none" && -f "${RUNTIME_MAP}" ]]; then
-    # Canonical map fields used here: source_namespace=2 primary_lane=7 review_lane=14.
-    # safety_level is a specialist quality floor, not a property of this change.
-    mapped_model="$(map_field "${SPECIALIST}" 7)"
-    mapped_review="$(map_field "${SPECIALIST}" 14)"
-    mapped_namespace="$(map_field "${SPECIALIST}" 2)"
-    [[ "${mapped_model}" == "codex" ]] && mapped_model="gpt-codex"
-    [[ "${mapped_review}" == "codex" ]] && mapped_review="gpt-codex"
-    if [[ -n "${mapped_model}" ]]; then
-        [[ -z "${EXPLICIT_MODEL}" ]] && TO_MODEL="${mapped_model}"
-        MAPPED_REVIEW_MODEL="${mapped_review:-none}"
-        SOURCE_NAMESPACE="${mapped_namespace:-${SOURCE_NAMESPACE}}"
-    fi
-fi
 
 # The lookup can replace both values. Check the resolved identifiers against
 # the shared inventories; shared is a role source, not a compatibility mailbox.
@@ -317,6 +348,147 @@ done
 if [[ "${valid_model}" != "true" ]]; then
     echo "ERROR: invalid TO_MODEL '${TO_MODEL}'; expected ${MODEL_LANES[*]}"
     exit 1
+fi
+
+ROUTE_PROFILE_LINE=""
+if [[ -n "${ROUTE_PROFILE+x}" ]]; then
+    if ! python3 -X utf8 - \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/python" && pwd -P)" \
+        "${VAULT_ROOT}" "${TO_MODEL}" "${ROUTE_PROFILE}" <<'PYEOF'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from dispatch_context_builder import DispatchContextError, MODEL_TO_LANE, packet_route_profile, _profile_row
+
+try:
+    profile = packet_route_profile({"route_profile": sys.argv[4]})
+    _profile_row(Path(sys.argv[2]), lane=MODEL_TO_LANE[sys.argv[3]], profile_id=profile)
+except DispatchContextError as exc:
+    print(f"ERROR: invalid ROUTE_PROFILE: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+    then
+        exit 1
+    fi
+    ROUTE_PROFILE_LINE="route_profile: ${ROUTE_PROFILE}"$'\n'
+fi
+
+SPEED_LINE=""
+RISK_LINE=""
+if [[ -n "${SPEED+x}" || -n "${RISK+x}" ]]; then
+    if ! python3 -X utf8 - \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/python" && pwd -P)" \
+        "${SPEED+set}" "${SPEED-}" "${RISK+set}" "${RISK-}" <<'PYEOF'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from dispatch_context_builder import DispatchContextError, packet_risk, packet_speed
+
+try:
+    if sys.argv[2] == "set":
+        packet_speed({"speed": sys.argv[3]})
+    if sys.argv[4] == "set":
+        packet_risk({"risk": sys.argv[5]})
+except DispatchContextError as exc:
+    print(f"ERROR: invalid SPEED or RISK: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+    then
+        exit 1
+    fi
+    [[ -n "${SPEED+x}" ]] && SPEED_LINE="speed: ${SPEED}"$'\n'
+    [[ -n "${RISK+x}" ]] && RISK_LINE="risk: ${RISK}"$'\n'
+fi
+
+MODEL_NAME_LINE=""
+if [[ -n "${MODEL+x}" ]]; then
+    if ! python3 -X utf8 - \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/python" && pwd -P)" \
+        "${VAULT_ROOT}" "${TO_MODEL}" "${MODEL}" <<'PYEOF'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from dispatch_context_builder import DispatchContextError, MODEL_TO_LANE, packet_model_name, resolve_model
+
+try:
+    name = packet_model_name({"model_name": sys.argv[4]})
+    resolve_model(MODEL_TO_LANE[sys.argv[3]], name, None, Path(sys.argv[2]))
+except DispatchContextError as exc:
+    print(f"ERROR: invalid MODEL: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+    then
+        exit 1
+    fi
+    MODEL_NAME_LINE="model_name: ${MODEL}"$'\n'
+fi
+
+MEMORY_APERTURE_LINE=""
+if [[ -n "${MEMORY_APERTURE+x}" ]]; then
+    memory_rc=0
+    python3 -X utf8 - \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/python" && pwd -P)" \
+        "${VAULT_ROOT}" "${SPECIALIST}" "${MEMORY_APERTURE}" <<'PYEOF' || memory_rc=$?
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from dispatch_context_builder import (
+    MEMORY_APERTURES, READ_PERMITTING_APERTURES, DispatchContextError,
+    packet_memory_contract, role_requires_blind_discovery,
+)
+
+root, specialist, aperture = sys.argv[2:]
+try:
+    if aperture not in MEMORY_APERTURES:
+        raise DispatchContextError(f"expected one of {', '.join(sorted(MEMORY_APERTURES))}")
+    packet_memory_contract({"memory_aperture": aperture})
+except DispatchContextError as exc:
+    print(f"ERROR: invalid MEMORY_APERTURE: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+# The engine cuts a blind role by the target the job names, and this wrapper names none.
+if aperture in READ_PERMITTING_APERTURES and role_requires_blind_discovery(specialist, root):
+    raise SystemExit(3)
+PYEOF
+    case "${memory_rc}" in
+        0) MEMORY_APERTURE_LINE="memory_aperture: ${MEMORY_APERTURE}"$'\n' ;;
+        3) echo "  Memory stays off: ${SPECIALIST} must find things without earlier notes" ;;
+        *) exit 1 ;;
+    esac
+fi
+
+# A job that must have a second opinion says who gives it: the table's reviewer is only a
+# default for a review nobody had to ask for. The builder owns the rule; ask it, do not copy it.
+if [[ -z "${REVIEW_MODEL}" && "$(map_field "${SPECIALIST}" 27)" == *work-type* ]]; then
+    if ! python3 -X utf8 - \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/python" && pwd -P)" \
+        "${VAULT_ROOT}" "${SPECIALIST}" "${REVIEWS}" "[${WRITE_SCOPE-}]" "${SPEED-}" "${RISK-}" <<'PYEOF'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from dispatch_context_builder import DispatchContextError, _runtime_row, second_opinion_reasons
+
+root, specialist, reviews, scope, speed, risk = sys.argv[2:]
+fields = {"reviews": reviews, "write_scope": scope}
+fields.update({name: value for name, value in (("speed", speed), ("risk", risk)) if value})
+try:
+    reasons = second_opinion_reasons(_runtime_row(Path(root), specialist), fields)
+except DispatchContextError as exc:
+    print(f"ERROR: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+if reasons:
+    print(
+        f"ERROR: a second opinion is required for {', '.join(reasons)}: set REVIEW_TRIGGERS, "
+        "and REVIEW_MODEL to another model family",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+PYEOF
+    then
+        exit 1
+    fi
 fi
 
 # Review is a property of this packet. The hardened dispatcher validates the
@@ -389,7 +561,7 @@ return_artifact: departments/coding/outbox/${TASK_ID}-response.md
 compatibility_namespace: coding
 specialist: ${SPECIALIST}
 to_model: ${TO_MODEL}
-${ROUTE_TIER_LINE}model_override_reason: ${MODEL_OVERRIDE_REASON:-none}
+${ROUTE_TIER_LINE}${ROUTE_PROFILE_LINE}${SPEED_LINE}${MODEL_NAME_LINE}${RISK_LINE}${MEMORY_APERTURE_LINE}model_override_reason: ${MODEL_OVERRIDE_REASON:-none}
 source_namespace: ${SOURCE_NAMESPACE}
 review_model: ${REVIEW_MODEL}
 mandatory_review: ${MANDATORY_REVIEW}
@@ -420,7 +592,7 @@ if [[ "${DRY_RUN}" == "true" && -f "${AUTHORING_PREFLIGHT}" ]]; then
         --authoring-warnings-only >/dev/null || true
 fi
 
-echo "  Packet mode: ${MODE}"
+echo "  Work type: ${SPECIALIST}"
 DISPATCH_ARGS=("${TASK_FILE}")
 if [[ "${DRY_RUN}" == "true" ]]; then
     DISPATCH_ARGS+=(--dry-run)
@@ -448,6 +620,28 @@ if [[ -n "${SUPERSEDES_ID}" && "${DRY_RUN}" != "true" ]]; then
     fi
 fi
 
+# One FOLD receipt for this dispatch, written by the script so Chrono does not
+# spend a step on a charter-append command. Same ordering rule as --supersedes:
+# only after admission, never on a dry run, and a failure never fails the dispatch.
+if [[ -n "${RECORD_THREAD}" && "${DRY_RUN}" != "true" ]]; then
+    if PYTHONDONTWRITEBYTECODE=1 \
+        PYTHONPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/python" && pwd -P)${PYTHONPATH:+:${PYTHONPATH}}" \
+        python3 -m chrono_state.thread_charters record --root "${VAULT_ROOT}" \
+        "${RECORD_THREAD}" sent "${TASK_ID}" \
+        --why "dispatched to ${TO_MODEL:-the mapped} lane" \
+        --resume "read ${TASK_ID}'s reply when its notice arrives" >/dev/null; then
+        echo "  Recorded: sent ${TASK_ID} on thread ${RECORD_THREAD}"
+    else
+        echo "WARNING: RECORD NOT WRITTEN: ${TASK_ID} was admitted, but the charter line for thread ${RECORD_THREAD} failed." >&2
+        echo "         Write it by hand: bin/charter-append.sh ${RECORD_THREAD} FOLD 'sent ${TASK_ID} — why: dispatched; resume: <your next step>'" >&2
+    fi
+fi
+
 echo "  File: ${VAULT_ROOT}/departments/coding/inbox/${TASK_ID}.md"
 echo "  Reply expected at: ${VAULT_ROOT}/departments/coding/outbox/${TASK_ID}-response.md"
 echo "  Model lane: ${TO_MODEL}"
+
+# Last on purpose: Chrono keeps only the last lines of a send. It shows the room and may fail silently.
+if [[ "${DRY_RUN}" != "true" ]]; then
+    python3 "${VAULT_ROOT}/scripts/python/host_admission.py" --repo-root "${VAULT_ROOT}" --room 2>/dev/null || true
+fi

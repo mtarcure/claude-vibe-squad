@@ -13,7 +13,7 @@ Turn a game-design contract into playable level structure: layout, pacing, gatin
 3. Map the difficulty curve against explicit player-skill assumptions (teach → test → twist).
 4. Annotate each beat with the intended feeling and the mechanic that produces it.
 5. Mark playtest assertions per level (completable, no soft-locks, curve holds).
-6. Return any unimplementable runtime trigger to `game-engineer` as an unresolved requirement.
+6. Return any unimplementable runtime trigger to the `build` work as an unresolved requirement.
 
 ## Acceptance
 - Every referenced mechanic exists in the upstream game-design contract.

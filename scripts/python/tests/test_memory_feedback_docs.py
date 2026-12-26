@@ -31,7 +31,10 @@ from dispatch_context_builder import assemble_trusted_launch_prompt  # noqa: E40
 PROTOCOL = ROOT / "shared" / "protocol.md"
 CONTROLLER = ROOT / "chrono" / "CLAUDE.md"
 PLUGIN_README = ROOT / "plugins" / "chrono-vault" / "README.md"
-COPIES = (CONTROLLER, PLUGIN_README)
+# The v3 Chrono prompt no longer mentions usage feedback (workers run with memory
+# aperture `none` and nobody is asked to report usage), so it is no longer a copy of
+# this rule. It is still scanned below for the old "opt-in" wording.
+COPIES = (PLUGIN_README,)
 
 
 class MemoryApplyFeedbackDocsTests(unittest.TestCase):
@@ -54,7 +57,7 @@ class MemoryApplyFeedbackDocsTests(unittest.TestCase):
         note recording what went wrong, and a document must be able to say what
         it used to say without that reading as a live claim.
         """
-        for path in (PROTOCOL, *COPIES):
+        for path in (PROTOCOL, CONTROLLER, *COPIES):
             with self.subTest(path=path.name):
                 text = path.read_text(encoding="utf-8")
                 for line in text.splitlines():
@@ -90,7 +93,7 @@ class MemoryApplyFeedbackDocsTests(unittest.TestCase):
         """Expected is not gating, and that distinction is why the emergency
         prohibition landed in the first place: a memory call that could block a
         task took the whole task down with it."""
-        for path in (PROTOCOL, CONTROLLER):
+        for path in (PROTOCOL,):
             with self.subTest(path=path.name):
                 text = path.read_text(encoding="utf-8").lower()
                 self.assertTrue(

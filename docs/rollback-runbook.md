@@ -1,94 +1,79 @@
-# Rollback runbook (P11.7)
+# Rollback runbook
 
 Rollback covers four independent surfaces: Git refs, launchd/runtime,
 repository-local state, and the private memory vault. Restore one surface at a
-time and verify it before proceeding to the next. Every live mutation still
-requires the applicable operator gate.
+time and verify it before moving to the next. Every live mutation still requires
+the applicable operator gate.
 
 ---
 
 ## 1. Git rollback
 
-These commands are destructive to the selected checkout. Confirm the checkout,
-dirty state, desired anchor, and operator gate before running either one.
-
-Private rollback anchor:
+To roll back a checkout from v3 to v2.0.0, stop the squad first. Verify that the
+tag resolves to the commit you expect before switching:
 
 ```bash
-git -C ~/Obsidian-Claude-Vibe-Squad reset --hard v4-baseline-2026-08-07
+git ls-remote --tags origin refs/tags/v2.0.0 'refs/tags/v2.0.0^{}'
 ```
 
-The public checkout rolls back to the `v1.1.1` tag, but only after a live remote
-preflight resolves that tag to the commit you expect. A rollback must never
-trust a copied commit id: a remote ref can move, and a stale local snapshot can
-disagree with the live remote. Run this fail-closed preflight from a
-network-capable operator shell first:
+If the command fails, returns no tag, or resolves to an unexpected commit, stop.
+Otherwise create a local branch at the `v2.0.0` tag, sync Python dependencies,
+and reinstall the pre-commit hook:
 
 ```bash
-git ls-remote --tags public refs/tags/v1.1.1 'refs/tags/v1.1.1^{}'
+bin/squad stop
+git switch -c v2 v2.0.0
+uv sync
+bash docs/install/install-pre-commit-hook.sh
 ```
 
-If the command fails, returns no tag, or resolves the peeled tag to a commit you
-do not expect, stop. That is an unresolved remote-state discrepancy, not
-permission to create or move a public tag. Only once the preflight resolves
-`v1.1.1` to the expected commit:
+Do not use `git checkout v2.0.0`. Checking out a tag directly leaves Git on a
+detached HEAD, and v2.0.0's `bin/send-task.sh` refuses every job with
+`SQUAD_BASE_BRANCH is unset and could not be derived from the checkout (detached HEAD or non-repo); refusing to guess a base branch.`
+
+Return to v3 with:
 
 ```bash
-git -C <public-checkout> reset --hard v1.1.1
+git switch main
+uv sync
+bash docs/install/install-pre-commit-hook.sh
 ```
 
-Neither command pushes, moves, or creates a remote ref. Mutating the real public
-remote is a separate public-release operation and is outside this runbook step.
+On macOS 27.2, v2.0.0 cannot start any job, so stay on v3. Neither command
+pushes, moves, or creates a remote ref.
 
 ## 2. Runtime config and processes
 
-### Stop the complete squad runtime
+### Stop the squad runtime
 
-Use the lifecycle command, not `kill` and not a raw tmux command:
-
-```bash
-bin/squad down
-```
-
-`down` now targets `gui/$(id -u)/com.vibesquad.daemon` with
-`launchctl bootout`, polls `launchctl print` until the service is absent, and
-only then proceeds with the existing state-summary and tmux shutdown. It fails
-closed if launchd cannot confirm absence. `tmux kill-session -t squad` closes
-only tmux; it does not stop the KeepAlive daemon.
-
-Expected daemon confirmation:
-
-```text
-✓ Daemon stopped and verified absent from launchd: gui/<uid>/com.vibesquad.daemon
-```
-
-Independent postcondition (unpiped):
+Use the lifecycle command rather than a raw tmux kill:
 
 ```bash
-launchctl print gui/$(id -u)/com.vibesquad.daemon
+bin/squad stop
 ```
 
-Expected result: exit 113 and “Could not find service”. Do not declare shutdown
-if this command still exits 0.
+`bin/squad stop` writes a handoff and stops Chrono and the tmux session.
+Detached board workers already running keep running until they finish; cancel an
+individual running worker with `bin/vs-cancel-spawn.sh`.
 
 ### Restore a tracked plist safely
 
 Repository plists are install templates. List them with
-`git ls-files 'launchd/*.plist'`; most carry literal `__VAULT_ROOT__` and/or
-`__HOME__` tokens — check with `grep -lE '__[A-Z][A-Z0-9_]*__' launchd/*.plist` —
+`git ls-files 'launchd/*.plist'`. Most carry literal `__VAULT_ROOT__` and
+`__HOME__` tokens (check with `grep -lE '__[A-Z][A-Z0-9_]*__' launchd/*.plist`),
 and the render step below fails closed on any token that survives. Never copy a
-repository plist directly into `~/Library/LaunchAgents`; render it, reject every
+repository plist directly into `~/Library/LaunchAgents`. Render it, reject every
 remaining token, lint it, install it atomically, then bootstrap it.
 
-Set `AGENT` to one tracked filename such as `com.vibesquad.daemon.plist`. This
-procedure refuses to overwrite an existing installed plist; preserve and review
-the old file first if the destination already exists.
+Set `AGENT` to one tracked filename such as `com.claudevibesquad.nightly.plist`.
+This procedure refuses to overwrite an existing installed plist; preserve and
+review the old file first if the destination already exists.
 
 <!-- plist-restore-script: begin -->
 ```bash
 set -euo pipefail
 
-REPO_ROOT="${REPO_ROOT:-${HOME}/Obsidian-Claude-Vibe-Squad}"
+REPO_ROOT="${REPO_ROOT:-$(pwd)}"
 AGENT="${AGENT:?set AGENT to one tracked .plist filename}"
 LAUNCH_AGENTS_DIR="${LAUNCH_AGENTS_DIR:-${HOME}/Library/LaunchAgents}"
 
@@ -154,11 +139,6 @@ without a loaded agent is not a successful runtime restore.
 bin/squad up
 ```
 
-`up` checks the installed daemon plist for unresolved template tokens, validates
-it with `plutil`, bootstraps it when absent, and confirms it with
-`launchctl print` before running the ordinary health gate and creating tmux.
-The repository template is never used as the bootstrap source.
-
 ## 3. Schemas and repository-local state
 
 Literal command (unpiped):
@@ -167,13 +147,13 @@ Literal command (unpiped):
 git ls-files _state
 ```
 
-Result in a public clone: exit 0 with no output. Nothing under `_state/` is
-tracked; the whole directory is runtime state that publication excludes.
+Result in a public clone: exit 0 with only `_state/.gitkeep` tracked. Runtime
+state under `_state/` is ignored and withheld from publication.
 
 Git rollback therefore does not restore the untracked runtime registry,
-receipts, campaign evidence, or other local state under `_state/`. Do not include
-that directory in a Git cleanup or reset procedure. Any cleanup remains a
-separate operator-gated action with its own backup and recovery evidence.
+receipts, or other local state under `_state/`. Do not include that directory in
+a Git cleanup or reset procedure. Any cleanup remains a separate operator-gated
+action with its own backup and recovery evidence.
 
 ## 4. Private memory vault
 
@@ -183,9 +163,9 @@ Create a new verified snapshot on demand with:
 bin/vault-snapshot.sh
 ```
 
-The loaded nightly agent also invokes this command daily at 03:00. Confirm a
-usable archive exists before rollback; the schedule alone is not recovery
-evidence.
+The optional nightly agent also invokes this command daily at 03:00 when
+installed. Confirm a usable archive exists before rollback; the schedule alone
+is not recovery evidence.
 
 For a restore to a different path, extract the archive and rebuild the FTS index
 because the index contains absolute note paths:
@@ -203,12 +183,11 @@ RPO and RTO against a scratch destination.
 
 ## Current status
 
-| surface | rollback status |
+| Surface | Rollback status |
 |---|---|
-| private Git refs | rollback anchors `v3-final` and `v4-baseline-2026-08-07` exist |
-| public Git ref | roll back to `v1.1.1`; a live remote preflight that resolves the tag to the commit you expect is mandatory before touching a public checkout |
-| runtime config | every tracked agent renders to an install path via §2; install state is host-specific, not a repository fact |
-| daemon shutdown | `bin/squad down` bootouts and verifies absence; raw tmux kill is explicitly tmux-only |
-| plist restore | template rendering, unresolved-token rejection, lint, atomic install, bootstrap, and load verification are required |
-| repository-local `_state/` | not restored by Git; a public clone tracks nothing under it |
-| memory vault | snapshot scheduled daily at 03:00; scratch restore/RTO/RPO validation remains separate |
+| Git ref | Switch to a local branch at `v2.0.0` (`git switch -c v2 v2.0.0`), run `uv sync` and the hook installer, and return with `git switch main`. Not usable on macOS 27.2. |
+| Runtime config | Every tracked launchd agent renders to an install path via section 2; install state is host-specific, not a repository fact. |
+| Squad shutdown | `bin/squad stop` stops Chrono and tmux; cancel detached board workers with `bin/vs-cancel-spawn.sh`. |
+| Plist restore | Template rendering, unresolved-token rejection, lint, atomic install, bootstrap, and load verification are required. |
+| Repository-local `_state/` | Not restored by Git; runtime state is untracked. |
+| Memory vault | On-demand snapshots via `bin/vault-snapshot.sh` (or daily at 03:00 if the optional nightly routine is installed); scratch restore validation remains separate. |

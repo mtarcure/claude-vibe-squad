@@ -32,9 +32,14 @@ class RecallTests(unittest.TestCase):
         )
         self.env = mock.patch.dict(
             os.environ,
-            {"CHRONO_VAULT_ROOT": str(self.vault_root)},
+            {
+                "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
+            },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
         # Clearance must be absent unless a test grants it. patch.dict does not
         # clear, so an operator with CHRONO_VAULT_CLEARANCE exported would run
@@ -71,13 +76,13 @@ class RecallTests(unittest.TestCase):
 
     def test_exact_identifier_ranks_first_with_scores_and_fresh_recall_id(self) -> None:
         expected = self._record(
-            "MsgExecutePayload forged inbound",
+            "MsgExampleCall forged inbound",
             "The message type reaches the privileged executor.",
             attack_class="forged-inbound",
         )
         self._record(
             "Generic payload validation",
-            "MsgExecutePayload is mentioned only in supporting detail.",
+            "MsgExampleCall is mentioned only in supporting detail.",
             attack_class="validation",
         )
         self._record(
@@ -86,8 +91,8 @@ class RecallTests(unittest.TestCase):
             attack_class="availability",
         )
 
-        first = vault_recall.recall("MsgExecutePayload")
-        second = vault_recall.recall("MsgExecutePayload")
+        first = vault_recall.recall("MsgExampleCall")
+        second = vault_recall.recall("MsgExampleCall")
 
         uuid.UUID(first["recall_id"])
         uuid.UUID(second["recall_id"])
@@ -291,9 +296,14 @@ class WrittenBeforeCutoffTests(unittest.TestCase):
         )
         self.env = mock.patch.dict(
             os.environ,
-            {"CHRONO_VAULT_ROOT": str(self.vault_root)},
+            {
+                "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
+            },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
 
     def test_past_cutoff_excludes_everything(self) -> None:

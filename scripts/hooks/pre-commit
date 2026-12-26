@@ -31,6 +31,16 @@ RESTRICTED_FIELD = re.compile(
     re.IGNORECASE,
 )
 
+# Product renders belong in a separate archive. The commit-time
+# gate refuses any staged render-type blob above the ceiling; exactly the ceiling
+# passes. This is the ONE home for both values: scripts/python/tests/
+# test_no_tracked_renders.py imports them from here, so the repository-state test
+# and this gate cannot disagree.
+RENDER_EXTENSIONS = frozenset(
+    {".mp4", ".mov", ".wav", ".mp3", ".m4a", ".png", ".jpg", ".jpeg", ".webp"}
+)
+MAX_RENDER_BYTES = 5_000_000
+
 # Authored validators remain the source of truth. The installer copies this
 # explicit execution closure; the hook never imports validators from a checkout.
 SNAPSHOT_INPUTS = (
@@ -260,7 +270,7 @@ def _repository_guards() -> int:
             if _run_validator(snapshot, "bin/validate-capabilities.sh", ["--root", str(root), *arguments], environment):
                 print(f"[pre-commit] BLOCKED: {label} failed.")
                 return 1
-    print("[pre-commit] Running full specialist and live capability-home validation", flush=True)
+    print("[pre-commit] Checking four work types, all lane adapters and capability evidence", flush=True)
     if _run_validator(snapshot, "bin/validate-specialists.sh", ["--quiet"], environment):
         print("[pre-commit] BLOCKED: specialist or live capability validation failed.")
         return 1
@@ -332,6 +342,17 @@ def _path_reasons(path: str) -> list[str]:
         reasons.append("database sidecar artifact")
 
     return reasons
+
+
+def _render_size_reason(path: str, size: int) -> str | None:
+    """Refuse a staged render above the ceiling, judged by the staged blob size."""
+    suffix = Path(path.replace("\\", "/")).suffix.casefold()
+    if suffix in RENDER_EXTENSIONS and size > MAX_RENDER_BYTES:
+        return (
+            f"render over {MAX_RENDER_BYTES:,} bytes ({size:,}); keep finals in "
+            "a separate media archive or the product repository"
+        )
+    return None
 
 
 def _staged_paths() -> list[str] | None:
@@ -406,6 +427,9 @@ def main() -> int:
             return 1
         if _restricted_frontmatter(blob.stdout):
             violations.append((path, "restricted sensitivity frontmatter"))
+        render_reason = _render_size_reason(path, len(blob.stdout))
+        if render_reason:
+            violations.append((path, render_reason))
 
     if violations:
         print("pre-commit leak guard: COMMIT BLOCKED", file=sys.stderr)

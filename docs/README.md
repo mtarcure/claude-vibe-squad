@@ -1,44 +1,29 @@
 # Vibe Squad documentation
 
-New here? Start with [Getting started](getting-started.md). It covers the private
-memory boundary, native model CLI authentication, the health check, and the first
-launch.
+New here? Start with the [front page](../README.md) or [Getting started](getting-started.md).
 
-- [Install](install/README.md) — the supported install path in order, with a
-  **check** after every step. The guide itself marks which steps are required and
-  which are optional.
+- [Install](install/README.md): the five required install steps in order, with checks along the way, plus optional extras.
+- [Provider CLIs](install/provider-clis.md): install commands, `PATH` setup, and sign-in checks for `claude`, `codex`, `agy`, and `grok`.
 
 ## Understand the system
 
-- [Architecture](architecture.md) — the coordinator, isolated workers, review,
-  and settlement flow.
-- [Model runtime map](model-runtime-map.md) — how a specialist is routed to
-  Codex, Claude, Gemini, or Grok.
-- [Project](../shared/modes/project.md) — the build and delivery workflow.
-- [Bounty](../shared/modes/bounty.md) — the authorized security workflow.
-
-Ordinary in-house work defaults to the `modeless` engagement state, with no mode
-file or capability card. Project and Bounty are the two typed modes, chosen
-deliberately with operator consent. Content and media workflows live under
-Project; see the [engagement-state guide](../README.md#three-engagement-states-one-conversation).
+- [Architecture](architecture.md): Chrono, the four work types, per-attempt git worktrees (not a sandbox), review, and settlement.
+- [Chrono instructions](../chrono/CLAUDE.md): how Chrono writes briefs, picks models, and checks results.
+- [Craft guides](../guides/): short guides Chrono reads before writing a brief.
+- [Work types](../shared/specialists/): the four job kinds (`light`, `build`, `media`, `security`).
+- [Runtime map](../shared/specialist-runtime-map.tsv): the usual model and reviewer for each work type.
+- [Protocol](../shared/protocol.md): task packet fields, delivery, and completion rules.
 
 ## Operate and extend
 
-- [Private configuration](private-config.md) — what must stay off Git.
-- [Production readiness](production-readiness.md) — release checks and known
-  limits.
-- [Git hooks](git-hooks.md) — local leak and consistency checks.
-- [Add a specialist](adding-a-specialist.md) — extend the Markdown roster.
-- [Security tooling](tooling/security-arsenal-guide.md) — optional security
-  CLIs and pilots, with starting commands.
+- [Private configuration](private-config.md): what stays out of Git.
+- [Production readiness](production-readiness.md): release checks, public CI limits, and known boundaries.
+- [Git hooks](git-hooks.md): local leak guard and validator snapshots.
+- [Board MCP surface](board-mcp-surface.md): how to verify a worker's live tool manifest.
+- [Security tooling](tooling/security-arsenal-guide.md): optional security CLIs and starting commands.
 
 ## Where the truth lives
 
-Vibe Squad is Markdown-first. Human-readable mode, capability, specialist, and
-policy files define intent and judgment. Small scripts enforce the boundaries
-that should not depend on judgment: process isolation, declared write scope,
-independent review, private-data separation, and atomic settlement.
+Vibe Squad is Markdown-first. Human-readable instructions, craft guides, work-type briefs, and policy files hold judgment. Small scripts handle the mechanical checks: separate git worktrees, declared write scope checked at merge, cross-family review rules at dispatch and settlement, keeping private data out of Git, and atomic settlement. None of this is a sandbox, and workers still run with your user access.
 
-This index lists maintained public documentation. Working notes, private
-operator data, migration records, and release evidence are intentionally not
-part of the public export.
+This index lists maintained public documentation. Working notes, private operator data, and runtime state are not part of the public export.

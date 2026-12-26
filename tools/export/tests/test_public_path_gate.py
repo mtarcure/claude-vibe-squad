@@ -14,7 +14,6 @@ from path_policy import load_policy  # noqa: E402
 POLICY_PATH = EXPORT_DIR / "policy" / "path-policy.json"
 EXPECTED_PUBLIC_EXCEPTIONS = (
     "_state/.gitkeep",
-    "assets/hero/vibe-squad-hero.svg",
     "bench/known-bugs/.gitignore",
     "bench/known-bugs/README.md",
     "bench/known-bugs/foundry.toml",
@@ -30,7 +29,6 @@ EXPECTED_PUBLIC_EXCEPTIONS = (
     "departments/*/inbox/.gitkeep",
     "departments/*/outbox/.gitkeep",
     "docs/README.md",
-    "docs/adding-a-specialist.md",
     "docs/architecture.md",
     "docs/board-mcp-surface.md",
     "docs/getting-started.md",
@@ -40,11 +38,20 @@ EXPECTED_PUBLIC_EXCEPTIONS = (
     "docs/production-readiness.md",
     "docs/publish-provenance.md",
     "docs/rollback-runbook.md",
-    "docs/runbooks/notification-hooks-canary.md",
     "docs/standards/instruction-layer-standard-and-rubric.md",
     "docs/standards/settlement-guard-coverage.md",
     "docs/standards/tool-trigger-map.md",
     "docs/tooling/security-arsenal-guide.md",
+    "shared/cards/STYLE.md",
+    "shared/cards/chrono.card",
+    "shared/cards/claude.card",
+    "shared/cards/codex.card",
+    "shared/cards/gemini.card",
+    "shared/cards/grok.card",
+    "shared/specialists/build.md",
+    "shared/specialists/light.md",
+    "shared/specialists/media.md",
+    "shared/specialists/security.md",
     "tools/coverage-ledger/fixtures/bad-decline/gaps.md",
     "tools/coverage-ledger/fixtures/declined/gaps.md",
     "tools/coverage-ledger/fixtures/declines/bad-decline.tsv",
@@ -84,6 +91,33 @@ class PublicPathGateTests(unittest.TestCase):
             tuple(sorted(self.policy.public_exceptions)),
             EXPECTED_PUBLIC_EXCEPTIONS,
         )
+
+    def test_only_the_four_work_types_and_public_card_destinations_ship(self) -> None:
+        for path in (
+            "assets/demo/phase3-swarm.gif",
+            "assets/hero/vibe-squad-hero.svg",
+            "departments/coding/specialists/example.md",
+            "shared/specialists/example.md",
+            "shared/modes/example.md",
+            "shared/mode-profiles/example/check.md",
+            "shared/capabilities/public/example/check.md",
+            "shared/cards/example.card",
+            "shared/registries/skill-tool-registry.tsv",
+            "tools/export/public-cards/claude.card",
+            "tools/export/release-v3-hooks.patch",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.policy.classify(path), "private")
+        for path in (
+            "assets/vibe-squad.svg",
+            "assets/how-one-job-runs.svg",
+            "assets/side-by-side.svg",
+            "shared/cards/STYLE.md",
+            *(f"shared/cards/{name}.card" for name in ("claude", "codex", "gemini", "grok", "chrono")),
+            *(f"shared/specialists/{kind}.md" for kind in ("build", "light", "media", "security")),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.policy.classify(path), "public")
 
     def test_synthetic_run_output_is_denied_at_depth_in_file_form(self) -> None:
         self.assertEqual(

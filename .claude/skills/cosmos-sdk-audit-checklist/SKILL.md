@@ -16,22 +16,22 @@ Any code reached in consensus (`DeliverTx`, `BeginBlock`, `EndBlock`, msg handle
 - Iterating a `sdk.Context` store and mutating during iteration.
 
 ## Begin/EndBlocker panics → chain halt
-`Begin/EndBlock` panics are NOT recovered (unlike `DeliverTx`). Any panic reachable from permissionless state (a delegation, a zero-power validator, a division, a `LegacyNewDecFromStr` on attacker-influenced input, an out-of-range slice) = a chain halt. Audit every division/decimal/slice/`MustXxx` in ABCI paths for a reachable panic. (Historical: x/group EndBlock zero-tally error — GHSA-47ww.)
+`Begin/EndBlock` panics are NOT recovered (unlike `DeliverTx`). Any panic reachable from permissionless state (a user message, a division by zero, a `LegacyNewDecFromStr` on attacker-influenced input, an out-of-range slice) = a chain halt. Audit every division/decimal/slice/`MustXxx` in ABCI paths for a reachable panic. (Historical: x/group EndBlocker division by zero — GHSA-x5vx-95h7-rv4p.)
 
 ## Unmetered / unbounded functions → DoS
-EndBlocker or msg handlers that do work proportional to unbounded state (a list an attacker can grow cheaply: pending items, ballots, groups, gasless accounts) → sustained griefing / slowdown / halt. Check every loop over a growable collection for gas metering + a bound.
+EndBlocker or msg handlers that do work proportional to unbounded state (a list an attacker can grow cheaply, such as pending items, proposals or accounts) → sustained griefing / slowdown / halt. Check every loop over a growable collection for gas metering + a bound.
 
 ## AnteHandler bypass
 - Nested/inner messages (authz `MsgExec`, group proposals, ICA) that skip the ante checks applied to top-level msgs — recursion must re-classify (fee, sig, gas) on inner msgs.
-- Gasless / fee-abstraction whitelists: does a "free" path let an attacker execute value-moving msgs or grow state for free? Does account-init verify the signer's sig before bypassing later sig decorators?
+- Fee exemptions and custom decorators: check that no path skips the fee, signature or gas checks.
 - Sequence/nonce ordering and replay across the ante.
 
 ## authz / module authorization
-- Historical authz bypasses (Elderflower/Jackfruit) enabling inflation/theft — confirm every `Msg*` handler enforces the correct signer/authority (gov module account, admin param). Registry/config mutations especially.
+- A historical authorization bypass (Elderflower) — confirm every `Msg*` handler enforces the correct signer/authority (gov module account, admin param). Config mutations especially.
 - `x/group`, `x/gov`, ICA, IBC packet-forward / rate-limit / wasm composition — audit the interaction, not just each module alone.
 
 ## Fund/decimal precision
-Token conversion, reward division (F1 distribution), fee/refund math — check extrema, rounding direction, and over/underflow (`G115`-style uint conversions in HAND-WRITTEN code; generated `*.pulsar.go` conversions are false positives).
+Token conversion, reward division (F1 distribution), fee/refund math — check extrema, rounding direction, and over/underflow (`G115`-style uint conversions in HAND-WRITTEN code; hits in generated code are usually false positives).
 
 ## Dependencies (always)
 Run `osv-scanner --lockfile go.mod` + check cometbft/cosmos-sdk/ibc versions against published GHSAs/ASAs — a shipped-vulnerable consensus dep with a reachable in-scope impact is a real finding (though often dedup-dead / "known"; see [[known-advisory-backport-check]]). Note: `govulncheck` needs a buildable module.

@@ -21,24 +21,24 @@ class RoleContextCompilerTests(unittest.TestCase):
     def test_role_context_is_deterministic_and_hash_bound(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            role = root / "systems-engineer.md"
+            role = root / "build.md"
             overlay = root / "codex.md"
-            role.write_text("# Systems Engineer\r\n\r\nBuild carefully.\r\n", encoding="utf-8")
+            role.write_text("# Build\r\n\r\nBuild carefully.\r\n", encoding="utf-8")
             overlay.write_text("# Codex overlay\n\nUse the native lane.\n", encoding="utf-8")
 
             first = compile_role_context(
                 role,
                 overlay,
-                specialist="systems-engineer",
+                specialist="build",
                 lane="gpt-codex",
-                mode_profile="project",
+                mode_profile="modeless",
             )
             second = compile_role_context(
                 role,
                 overlay,
-                specialist="systems-engineer",
+                specialist="build",
                 lane="gpt-codex",
-                mode_profile="project",
+                mode_profile="modeless",
             )
 
             self.assertEqual(first, second)

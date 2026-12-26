@@ -10,16 +10,19 @@ The parser is deliberately small and fail-soft.  The resume capsule can surface 
 malformed charter without crashing, while the skill-wiring validator reports the
 same issue informationally.  OPEN LOOPS is an append-only operator/Chrono
 ledger: ``append_receipt`` is its only writer, it stamps the UTC time itself,
-and no earlier line is ever edited.  This module also owns the one state
-transition a charter has -- ``archive_charter``, active/ to complete/ or parked/.
+and no earlier line is ever edited.  This module also owns a charter's moves:
+``archive_charter`` takes it from active/ to complete/ or parked/, and
+``bin/charter.sh`` starts, parks, resumes, closes and lists charters.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 from pathlib import Path
 import os
@@ -305,6 +308,27 @@ def load_active_charters(path: Path, now: datetime | None = None) -> list[Thread
     return [parse_charter(entry, now=now) for entry in entries]
 
 
+@contextmanager
+def _charters_lock(rail: Path):
+    """One charter writer at a time; ``rail`` is the folder that holds ``active/``.
+
+    A receipt rewrites the whole file, so a second receipt or a move in between
+    would be lost or undone. The lock is on the folder itself, which no move
+    replaces, so there is no lock file. It does not nest: the ``_`` functions
+    below expect their caller to hold it.
+    """
+    descriptor = os.open(rail, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _rail_of(charter: Path) -> Path:
+    return charter.absolute().parent.parent
+
+
 COMPLETE_DIRNAME = "complete"
 PARKED_DIRNAME = "parked"
 
@@ -355,6 +379,11 @@ def archive_charter(
     *completion claim* is refused, so closing stays possible and stops being
     automatic.  An unrecognised destination fails closed.
     """
+    with _charters_lock(_rail_of(Path(path))):
+        return _archive_charter(path, destination, now=now)
+
+
+def _archive_charter(path: Path, destination: Path, now: datetime | None = None) -> Path:
     path = Path(path)
     destination = Path(destination)
     if destination.name not in (COMPLETE_DIRNAME, PARKED_DIRNAME):
@@ -419,11 +448,19 @@ def last_resume_point(charter: ThreadCharter) -> OpenLoop | None:
     The focus anchor reads this instead of a workboard ``next_action`` so the
     resume point has one home: the receipt Chrono wrote when it last touched
     the thread. ``None`` when the charter has no parseable receipt.
+
+    Lines the scripts write themselves (``record_action``) never set a step: one
+    that repeats the step is passed over, so the stamp stays that of the line
+    where the step was set, and one that had none to repeat does not count.
     """
-    for loop in reversed(charter.open_loops):
-        if loop.resume:
-            return loop
-    return None
+    newest: OpenLoop | None = None
+    for loop in charter.open_loops:
+        if not loop.resume or loop.resume.startswith(RECORD_NO_STEP):
+            continue
+        if newest and loop.resume == newest.resume and _RECORD_REQUEST_RE.match(loop.request):
+            continue
+        newest = loop
+    return newest
 
 
 def _utcnow() -> str:
@@ -480,6 +517,11 @@ def append_receipt(charter: Path | str, kind: str, text: str) -> OpenLoop:
     it would add any parse issue (a reused queue id, a resolution of an
     unrecorded id, a malformed body). Returns the parsed receipt.
     """
+    with _charters_lock(_rail_of(Path(charter))):
+        return _append_receipt(charter, kind, text)
+
+
+def _append_receipt(charter: Path | str, kind: str, text: str) -> OpenLoop:
     path = Path(charter)
     if path.is_symlink() or not path.is_file():
         raise CharterAppendRefused(f"charter must be an existing regular file: {path}")
@@ -565,9 +607,201 @@ def resolve_charter(reference: str, root: Path | str | None = None) -> Path:
     return resolved
 
 
+# `--record-thread THREAD` on the send, settle and close scripts writes one
+# receipt through here, so Chrono does not type a charter-append command after
+# each routine step. THREAD is a thread id under thread-charters/active/, or the
+# word `active` for the one active charter (refused unless there is exactly one).
+RECORD_VERBS = ("sent", "settled", "closed")
+RECORD_ACTIVE = "active"
+RECORD_WHY_CLIP = 300
+# Starts the resume text of an automatic line on a charter that has no step yet.
+RECORD_NO_STEP = "(no next step set)"
+_RECORD_REQUEST_RE = re.compile(rf"^(?:{'|'.join(RECORD_VERBS)}) TASK-\S+(?:, TASK-\S+)*$")
+
+
+def _record_text(value: str, limit: int) -> str:
+    """One-line receipt field: no newlines, no `;` (it ends the why clause)."""
+    flat = " ".join(str(value).replace(";", ",").split())
+    return flat if len(flat) <= limit else flat[: limit - 2].rstrip() + " …"
+
+
+def record_action(
+    thread: str,
+    verb: str,
+    task_ids: list[str],
+    *,
+    why: str,
+    resume: str,
+    root: Path | str | None = None,
+) -> OpenLoop:
+    """Append the one FOLD receipt for a job action: ``<verb> <ids> — why: <why>; resume: <step>``.
+
+    The step is the charter's current one, word for word: a routine line must not
+    change what the focus anchor shows as Chrono's next step. Only a charter
+    without any step yet gets ``resume``, marked so the anchor passes over it.
+    """
+    if verb not in RECORD_VERBS:
+        raise CharterAppendRefused(f"record verb must be one of {RECORD_VERBS}; got {verb!r}")
+    ids = [str(task_id).strip() for task_id in task_ids if str(task_id).strip()]
+    if not ids:
+        raise CharterAppendRefused("record needs at least one task id")
+    if thread == RECORD_ACTIVE:
+        base = Path(root) if root is not None else Path(os.environ.get("VAULT_ROOT", "."))
+        names = sorted(
+            entry for entry in (base / CHARTERS_REL).glob("*.md") if entry.is_file()
+        ) if (base / CHARTERS_REL).is_dir() else []
+        if len(names) != 1:
+            raise CharterAppendRefused(
+                f"'active' needs exactly one active charter; found {len(names)}"
+            )
+        path = names[0]
+    else:
+        path = resolve_charter(thread, root)
+    # The step is read under the same lock, or a new step written meanwhile is undone.
+    with _charters_lock(_rail_of(path)):
+        current = last_resume_point(parse_charter(path))
+        step = (
+            current.resume if current
+            else f"{RECORD_NO_STEP} {_record_text(resume, RECORD_WHY_CLIP)}"
+        )
+        text = f"{verb} {', '.join(ids)} — why: {_record_text(why, RECORD_WHY_CLIP)}; resume: {step}"
+        return _append_receipt(path, "FOLD", text)
+
+
+# bin/charter.sh. No dot in a new name: resolve_charter would cut it off as a suffix.
+_NEW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+class CharterCommandRefused(ValueError):
+    """A start, park, resume or close was refused; no file changed."""
+
+
+def _existing(folder: Path, name: str) -> Path:
+    path = folder / f"{name}.md"
+    if Path(name).name != name or not path.is_file():
+        raise CharterCommandRefused(f"no {folder.name} charter named {name!r}")
+    return path
+
+
+def _refuse_used(path: Path) -> None:
+    """A move replaces its target, so a kept charter of the same name blocks it."""
+    if path.exists():
+        raise CharterCommandRefused(f"{path.stem!r} already exists in {path.parent.name}/")
+
+
+def _archive_named(active: Path, name: str, folder: str) -> str:
+    path = _existing(active, name)
+    destination = active.parent / folder
+    _refuse_used(destination / path.name)
+    try:
+        _archive_charter(path, destination)
+    except CharterArchiveRefused as exc:
+        open_items = [
+            line for line in parse_charter(path).done_when
+            if not line.lower().startswith("- [x]")
+        ]
+        raise CharterCommandRefused("\n  ".join((str(exc), *open_items))) from exc
+    return f"{name} is now in {folder}/"
+
+
+def _start(active: Path, name: str, ask: str, done_when: list[str], park_current: bool) -> str:
+    """Check everything first, so a refused start never leaves the current one parked."""
+    if not _NEW_NAME_RE.match(name) or name.lower() == RECORD_ACTIVE:
+        raise CharterCommandRefused(
+            f"a name is letters, digits, '-' and '_', and not {RECORD_ACTIVE!r}; got {name!r}"
+        )
+    path = active / f"{name}.md"
+    for folder in (active, *(active.parent / kept for kept in (PARKED_DIRNAME, COMPLETE_DIRNAME))):
+        _refuse_used(folder / path.name)
+    items = "".join(f"- [ ] {' '.join(item.split())}\n" for item in done_when)
+    text = (
+        f"## THE ASK\n{' '.join(ask.split())}\n\n"
+        f"## OPEN LOOPS\n{EMPTY_LOOPS_PLACEHOLDER}\n\n## DONE-WHEN\n{items}"
+    )
+    issues = _parse_charter_text(path, text).issues
+    if issues:
+        raise CharterCommandRefused("; ".join(issues))
+    current = [charter.thread_id for charter in load_active_charters(active)]
+    parked = ""
+    if current:
+        if not park_current or len(current) > 1:
+            raise CharterCommandRefused(
+                f"already active: {', '.join(current)}. Close or park it first"
+                + ("" if len(current) > 1 else ", or add --park-current")
+            )
+        parked = _archive_named(active, current[0], PARKED_DIRNAME) + "; "
+    active.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(text)
+    return f"{parked}{name} is now active"
+
+
+def _resume_parked(active: Path, name: str) -> str:
+    """The way back; ``archive_charter`` only ever moves a charter out of active/."""
+    path = _existing(active.parent / PARKED_DIRNAME, name)
+    current = [charter.thread_id for charter in load_active_charters(active)]
+    if current:
+        raise CharterCommandRefused(
+            f"already active: {', '.join(current)}. Close or park it first"
+        )
+    active.mkdir(parents=True, exist_ok=True)
+    os.replace(path, active / path.name)
+    return f"{name} is now active"
+
+
+def _list_charters(active: Path) -> str:
+    rows = []
+    for folder in (active, active.parent / PARKED_DIRNAME):
+        for charter in load_active_charters(folder):
+            ticked = sum(line.lower().startswith("- [x]") for line in charter.done_when)
+            rows.append(
+                f"{folder.name}  {charter.thread_id}  done {ticked}/{len(charter.done_when)}  "
+                f"{clip(charter.ask or '(unreadable)', 150)}"
+            )
+    return "\n".join(rows) or "no active or parked charters"
+
+
+def _charter_command(args: argparse.Namespace) -> str:
+    base = args.root if args.root is not None else Path(os.environ.get("VAULT_ROOT", "."))
+    active = base / CHARTERS_REL
+    if args.command == "list":
+        return _list_charters(active)
+    active.parent.mkdir(parents=True, exist_ok=True)
+    with _charters_lock(active.parent):
+        if args.command == "start":
+            return _start(active, args.name, args.ask, args.done_when, args.park_current)
+        if args.command == "resume":
+            return _resume_parked(active, args.name)
+        folder = PARKED_DIRNAME if args.command == "park" else COMPLETE_DIRNAME
+        return _archive_named(active, args.name, folder)
+
+
+def _check_replaces(record_decision: bool, replaces: list[str]) -> None:
+    """Refuse, before any write, a --replaces that names nothing current."""
+    if not record_decision:
+        raise ValueError("--replaces only goes with DECISION")
+    from chrono_state import decisions
+
+    decisions.current(replaces)
+
+
+def _similar_decisions(decision_id: str) -> dict[str, object]:
+    """What may be outdated by the decision just saved. Only a hint: it never fails the save."""
+    from chrono_state import decisions
+
+    try:
+        similar = decisions.similar_current(decision_id)
+    except Exception:  # noqa: BLE001 — the decision is saved, a hint is not worth an error
+        return {}
+    return {
+        "similar_current_decisions": similar,
+        "if_this_replaces_one": f"../bin/charter-append.sh replaces {decision_id} <older DEC-id>",
+    } if similar else {}
+
+
 def _cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Append a stamped receipt to an active thread charter"
+        description="Write to a thread charter, or start, park, resume, close and list them"
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
     append = subcommands.add_parser("append", help="append one OPEN LOOPS receipt")
@@ -579,15 +813,82 @@ def _cli_parser() -> argparse.ArgumentParser:
     )
     append.add_argument("text", help="'<request> — why: <why>; resume: <return point>'")
     append.add_argument("--root", type=Path, default=None, help="vault root for a bare id")
+    append.add_argument(
+        "--replaces", action="append", default=[], metavar="DEC-ID",
+        help="with DECISION: the current decision this one replaces (repeat for several)",
+    )
+    replaces = subcommands.add_parser("replaces", help="mark older decisions as replaced by a saved one")
+    replaces.add_argument("new", metavar="NEW-DEC-ID")
+    replaces.add_argument("old", nargs="+", metavar="OLDER-DEC-ID")
+    record = subcommands.add_parser(
+        "record", help="append the FOLD receipt for a sent, settled or closed job"
+    )
+    record.add_argument("thread", help=f"thread id (active/) or '{RECORD_ACTIVE}'")
+    record.add_argument("verb", choices=RECORD_VERBS)
+    record.add_argument("task_ids", nargs="+", metavar="TASK_ID")
+    record.add_argument("--why", required=True)
+    record.add_argument("--resume", required=True, help="used only when the charter has no step yet")
+    record.add_argument("--root", type=Path, default=None, help="vault root for a bare id")
+    for command, text in (
+        ("start", "write a new active charter"),
+        ("park", "set the active charter aside"),
+        ("resume", "bring a parked charter back"),
+        ("close", "file a finished charter as complete"),
+        ("list", "print the active and parked charters"),
+    ):
+        charter = subcommands.add_parser(command, help=text)
+        charter.add_argument("--root", type=Path, default=None, help="vault root")
+        if command != "list":
+            charter.add_argument("name")
+        if command == "start":
+            charter.add_argument("ask")
+            charter.add_argument("done_when", nargs="+", metavar="DONE_WHEN")
+            charter.add_argument(
+                "--park-current", action="store_true", help="park the active charter first"
+            )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _cli_parser().parse_args(argv)
+    if args.command == "replaces":
+        from chrono_state import decisions
+
+        try:
+            decisions.mark_replaced(args.new, args.old)
+        except (OSError, ValueError) as exc:
+            print(f"charter replaces ERROR: {exc}", file=sys.stderr)
+            return 3
+        print(json.dumps({"action": "replaces", "decision_id": args.new, "replaces": args.old}, sort_keys=True))
+        return 0
+    if args.command == "record":
+        try:
+            receipt = record_action(
+                args.thread, args.verb, args.task_ids,
+                why=args.why, resume=args.resume, root=args.root,
+            )
+        except (CharterAppendRefused, FileNotFoundError, ValueError) as exc:
+            print(f"charter record ERROR: {exc}", file=sys.stderr)
+            return 3
+        print(json.dumps(
+            {"action": "record", "kind": receipt.classification, "stamp": receipt.stamp,
+             "line": receipt.raw},
+            ensure_ascii=False, sort_keys=True,
+        ))
+        return 0
+    if args.command != "append":
+        try:
+            print(_charter_command(args))
+        except (CharterCommandRefused, OSError) as exc:
+            print(f"charter {args.command} ERROR: {exc}", file=sys.stderr)
+            return 3
+        return 0
     try:
         path = resolve_charter(args.charter, args.root)
         kind = " ".join(args.kind.split())
         record_decision = kind == DECISION_KIND
+        if args.replaces:
+            _check_replaces(record_decision, args.replaces)
         receipt = append_receipt(path, "FOLD" if record_decision else kind, args.text)
         report: dict[str, object] = {
             "action": "append",
@@ -611,9 +912,13 @@ def main(argv: list[str] | None = None) -> int:
                 "confirmed",
                 [f"charter:{path.stem}:{receipt.stamp}"],
                 scope=[path.stem],
+                supersedes=args.replaces or None,
                 home="product",
             )
+            if args.replaces:
+                report["replaces"] = args.replaces
             report["decisions_file"] = str(decisions.DECISIONS_FILE)
+            report.update(_similar_decisions(str(report["decision_id"])))
         except Exception as exc:  # noqa: BLE001 — the receipt must still be reported
             print(json.dumps(report, ensure_ascii=False, sort_keys=True))
             print(

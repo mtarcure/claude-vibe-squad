@@ -359,9 +359,9 @@ class SeatbeltProfileCompilerTests(unittest.TestCase):
     def test_only_individually_qualified_builds_pass_the_gate(self) -> None:
         # Admission is an exact enumeration: a neighbouring build must still
         # refuse, so admission is never a range.
-        self.assertEqual(seatbelt.KNOWN_MACOS_BUILDS, frozenset({"25E253", "26A428"}))
+        self.assertEqual(seatbelt.KNOWN_MACOS_BUILDS, frozenset({"25E253", "26A428", "26B123"}))
         passed = mock.Mock(returncode=0, stdout="", stderr="")
-        for build in ("25E253", "26A428"):
+        for build in ("25E253", "26A428", "26B123"):
             with self.subTest(build=build):
                 compatibility = seatbelt.verify_sandbox_compatibility(
                     build_reader=lambda build=build: build,
@@ -383,14 +383,18 @@ class SeatbeltProfileCompilerTests(unittest.TestCase):
     )
     def test_failed_sandbox_canary_raises_typed_error(self) -> None:
         failed = mock.Mock(returncode=1, stdout="", stderr="canary denied")
-        with self.assertRaisesRegex(
-            seatbelt.SandboxCompatibilityError,
-            "compatibility canary failed",
-        ):
-            seatbelt.verify_sandbox_compatibility(
-                build_reader=lambda: "25E253",
-                runner=mock.Mock(return_value=failed),
-            )
+        # The live check holds for the normal mode on a new build too.
+        for build, any_build in (("25E253", False), ("26C91", True)):
+            with self.subTest(build=build), seatbelt.scoped_lane_launch_profile(
+                lane="claude", any_macos_build=any_build
+            ), self.assertRaisesRegex(
+                seatbelt.SandboxCompatibilityError,
+                "compatibility canary failed",
+            ):
+                seatbelt.verify_sandbox_compatibility(
+                    build_reader=lambda: build,
+                    runner=mock.Mock(return_value=failed),
+                )
 
     def test_compatibility_failure_emits_no_profile(self) -> None:
         failure = seatbelt.SandboxCompatibilityError("sandbox unavailable")

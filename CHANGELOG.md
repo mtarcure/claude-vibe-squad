@@ -9,6 +9,83 @@ or " (YYYY-MM-DD)". Other release header text is rejected; a released header
 is required.
 -->
 
+## v3.0.0 - 2026-12-26
+
+v3 drops the fixed roles and the two modes. Chrono now writes a new brief for every job and chooses the model itself.
+
+### What breaks when you update from v2
+
+**Job files and scripts that name an old role are refused.** The error is `unknown specialist '<name>'. Use specialist: light, build, media or security and omit mode.` (or from `scripts/send-task.sh`: `ERROR: Use specialist: light, build, media or security and omit mode.`). In the `specialist` field, replace the role name with one of the four words from this table.
+
+| Your old role did | Now write | Default lane |
+|---|---|---|
+| research, writing, planning, code review | `light` | `gemini` |
+| code, tests, servers | `build` | `codex` |
+| pictures, video, sound | `media` | `gemini` |
+| audits, bug hunting, other security work | `security` | `codex` |
+
+**Choosing a different lane or model now requires a reason.** If you change a v2 job from an old role to one of the four work types while keeping another `to_model` (such as `claude` on a `light` job), dispatch refuses it with `unsafe model override for '<type>': to_model=<lane>, map=<default_lane>. Add a non-placeholder model_override_reason (empty or none is not a reason).` Changing the model inside a lane without a reason fails with `<name> means <chosen>, but this job runs on <mapped>: say why in MODEL_OVERRIDE_REASON`. Set `model_override_reason` in a job file or `MODEL_OVERRIDE_REASON="..."` with `scripts/send-task.sh`.
+
+**Grok workers no longer accept an API key.** In v2, Grok workers could authenticate with `XAI_API_KEY`. v3 strips `XAI_API_KEY` from Grok workers and refuses API-key sign-in. A user with only a key gets `Grok key-mode check failed or reported key authentication. Run \`grok login\` on the host. API-key fallback is disabled.` at launch, or `Grok sign-in needed: run \`grok login\` on the host` at runtime. Sign in on your Mac with `grok login`.
+
+**Workers no longer read your notes by default.** In v2 a job with no memory setting opened notes (`default`). In v3 the default is `none`, with no error. Set `MEMORY_APERTURE=default` to open notes for one job, or paste the facts a worker needs into its brief.
+
+**The media plugin's video and sound tools are gone.** `plugins/chrono-media-studio/mcp_server.py` now provides only `generate_image`. `generate_video`, `generate_audio`, and `openai_auth_diagnostic` were removed, so scripts or jobs calling them fail with a missing tool error. Use the hosted Higgsfield and ElevenLabs MCP connectors for video and sound.
+
+**Budget routes and many v2 model profile IDs are refused.** All four work types set `throughput_lane` to `none`, so `ROUTE_TIER=throughput` fails with `route_tier 'throughput' does not select lane '<lane>'`. Removed profile IDs such as `claude.opus55.*`, `claude.sonnet55.high`, `claude.mythos.*`, `codex.daybreak.*`, `codex.astra.high`, `gemini.argon.*`, and `gemini.flash.*` fail with `'<id>' is not in the model table; <lane> has: ... Or use MODEL=<name> with SPEED.` Remove `route_tier` and old `route_profile` values, and use `SPEED=quick|normal|thorough` or `MODEL=<name>` with `MODEL_OVERRIDE_REASON`.
+
+**Your own roles need a new home.** `shared/specialist-runtime-map.tsv` now lists only the four kinds of work. If you edited it or `chrono/CLAUDE.md`, save a copy before updating. Because v3 modifies both files, uncommitted local edits stop `git pull` with `Your local changes to the following files would be overwritten by merge`, and committed edits can cause a merge conflict. After saving a copy, run `git stash` (or `git restore shared/specialist-runtime-map.tsv chrono/CLAUDE.md`) before `git pull`; if you committed your edits, resolve the conflict during the pull, then move what you still need into `chrono/CLAUDE.md` or a file in `guides/`.
+
+**Some jobs need new lines, or they are refused:**
+
+- Every `build` job must say what it touches: `risk: [money]`, `risk: [live_system]`, or `risk: []` for neither. Leaving `risk` out fails with `say what this build job touches: RISK='[money]', RISK='[live_system]', or RISK='[]' if it touches neither`.
+- Security work, any job with a declared risk, and any job whose write scope includes a code path matching `payment`, `payout`, `refund`, `signer`, `treasury`, `wallet`, `contracts`, or `deploy` (even with `risk: []`) need a reviewer from another company. Missing review fields fail with `a second opinion is required for <reasons>: set mandatory_review: true, review_triggers and a review_model from another model family` (or via `scripts/send-task.sh`: `ERROR: a second opinion is required for <reasons>: set REVIEW_TRIGGERS, and REVIEW_MODEL to another model family`). A same-family reviewer fails with `ERROR: no valid cross-family reviewer for author '<lane>' (reviewer '<lane>'); set REVIEW_MODEL to an independent model lane` or `mandatory_review:true requires a distinct-family review_model`. In a job file, set `mandatory_review: true`, a reason such as `review_triggers: [blast_radius]`, and `review_model`. With `scripts/send-task.sh`, set `REVIEW_TRIGGERS` and `REVIEW_MODEL`.
+
+**Separate paths in `WRITE_SCOPE` and `AUTHORIZED_DELETE_PATHS` with commas.** A space between paths is refused with `<FIELD>: put a comma between paths, like "src/a.ts, docs/". This entry holds a space: <entry>. A file with a space in its name: give its folder.`
+
+**Leave out `mode` and `--mode`.** A job with `mode: project`, `mode: bounty` or `--mode` is refused with `Use specialist: light, build, media or security and omit mode.` Delete any `capability` line from your job files too. For a bug hunt, put the program's own scope and rules in the brief.
+
+**Several background features are now off by default:**
+
+- Finished jobs are no longer turned into notes automatically. Set `CHRONO_AUTOCAPTURE_MAX_INFLIGHT=8` to switch that back on. It can send parts of a job's report to Google.
+- The vault audit log is off unless `CHRONO_VAULT_AUDIT=on`.
+- The optional local web server (daemon) is no longer started unless `SQUAD_DAEMON=1`, is no longer installed by the optional routines installer, and its `/summarize` route is gone. If you installed the routines under v2, it comes back at every login until you remove it (`launchctl bootout gui/$(id -u)/com.vibesquad.daemon` and `rm ~/Library/LaunchAgents/com.vibesquad.daemon.plist`).
+- The dream journal launchd job (`com.vibesquad.dream`) is no longer installed. If you installed it under v2, it keeps running until you unload and remove it (`launchctl bootout gui/$(id -u)/com.vibesquad.dream` and `rm ~/Library/LaunchAgents/com.vibesquad.dream.plist`).
+
+### What is new
+
+- You can add quick or thorough to a request. With quick, the model puts in less effort. With thorough, it puts in the most. Security work, money and live systems always get a second opinion from another company's model.
+- Chrono sends the independent parts of a bigger request to several workers at the same time. Big builds go to one lead that starts cheaper helpers on separate files.
+- Each kind of work comes with a short list of tools and skills that fit. The worker chooses from it.
+- The board shows only the workers. Chrono stays in the window beside it.
+- Chrono reads a short guide from `guides/` before it writes a brief.
+- `bin/allowance` shows what is left of your Claude, Codex and Google allowance.
+- Say "clean up" and Chrono closes jobs that got stuck, frees disk space and clears finished items from its lists.
+- You can carry on from your phone with Claude Code's own remote control. Type `/remote-control` in Chrono's window, then open the Claude app. It stays off until you do.
+- Jobs now also run on macOS 27.2 (build 26B123). A new macOS version no longer stops normal jobs as long as the built-in macOS sandbox check passes. v2 refused every version it did not know.
+
+### Security
+
+- When a Claude or Codex worker runs on another project folder, Vibe Squad stops that project's local configuration from running automatically. Claude loads only your user settings and the job's MCP settings, and Codex marks the project folder untrusted so project config and hooks do not run. Because that turns off automatic rule loading, the worker's prompt tells it to read the project's root `AGENTS.md` and `CLAUDE.md` as plain text, with the task packet taking precedence.
+- Documented that `agy` (Gemini) and `grok` workers still load project files at startup and may run scripts from untrusted projects.
+
+### How to update
+
+Let running jobs finish, and ask Chrono to close the ones that are waiting for you. A waiting job that names an old role cannot be sent again. If you edited `shared/specialist-runtime-map.tsv` or `chrono/CLAUDE.md`, save a copy and run `git stash` before pulling. Then, in your clone:
+
+```bash
+bin/squad stop
+git pull
+uv sync
+bash docs/install/install-pre-commit-hook.sh
+bin/squad doctor
+bin/squad up
+```
+
+Your notes folder stays intact on disk, though workers no longer read it unless you opt in with `MEMORY_APERTURE=default`.
+
+To go back to v2, stop the squad, create a branch at the `v2.0.0` tag with `git switch -c v2 v2.0.0`, then run `uv sync` and `bash docs/install/install-pre-commit-hook.sh`. Do not use `git checkout v2.0.0`, which leaves a detached HEAD and causes v2.0.0's `bin/send-task.sh` to refuse every job with `SQUAD_BASE_BRANCH is unset and could not be derived from the checkout (detached HEAD or non-repo); refusing to guess a base branch.` Return to v3 with `git switch main`. On macOS 27.2, v2.0.0 cannot start any job, so stay on v3.
+
 ## v2.0.0 - 2026-10-28
 
 This release refreshes model routing and replaces the old research-tool workflow
@@ -307,9 +384,6 @@ applied to `main` by Chrono after this work is pushed, so it never names an unpu
   lineage sharing the same ref; and an audit that printed PASS having evaluated zero refs. The
   classifier now decides on contribution ancestry, the allowlist is SHA-pinned rather than name-keyed,
   and an audit that reaches an empty ref set fails instead of passing.
-- A known exposure is now reported rather than suppressed. One retained pre-clean-slate PR ref is
-  SHA-pinned and reported as accepted risk on every run; the moment that ref moves off its pinned SHA
-  it falls back to a leak, so the exception cannot silently widen into a blanket allow.
 
 ### Routing
 

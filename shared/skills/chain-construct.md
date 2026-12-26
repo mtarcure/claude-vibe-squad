@@ -43,13 +43,12 @@ funds theft).
 - Do NOT assume a precondition an attacker cannot actually establish (admin keys, a
   compromised operator, an unreachable state) — that is out of scope for most programs.
 - Do NOT conflate a theoretical chain with a demonstrated one — the reproduction must pass.
-- Do NOT self-spawn helpers to build the chain; if you need another specialist or a dispatch,
+- Do NOT self-spawn helpers to build the chain; if you need another worker,
   surface it under `## NEEDS FROM CHRONO`.
 
 ## Recording (chrono-vault)
 
-The task packet's injected memory contract owns the exact call shape, sequence, and fields - see
-`wirework-reflect`. Do not copy a `record(...)` example or add fields (including `source_task`) from
+The task packet's injected memory contract owns the exact call shape, sequence, and fields. Do not copy a `record(...)` example or add fields (including `source_task`) from
 memory; the server binds them, and a baked example violates the run's authenticated schema. Memory is
 best-effort telemetry and never gates the work. What is worth recording here is the task-specific
 outcome: chain head, numbered links, objective predicate, reproduced?, preconditions.

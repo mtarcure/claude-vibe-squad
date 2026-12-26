@@ -26,6 +26,8 @@ from path_policy import load_policy  # noqa: E402
 
 
 POLICY_PATH = EXPORT_DIR / "policy/path-policy.json"
+PRIVATE_REGISTRY = "shared/registries/skill-tool-registry.tsv"
+HAS_PRIVATE_REGISTRY = (REPO_ROOT / PRIVATE_REGISTRY).is_file()
 CONFIG_COMMAND = re.compile(
     r"git\s+config(?P<options>[^\n`]*?)\bcore\.hooksPath\b(?P<value>[^\n`]*)",
     re.IGNORECASE,
@@ -45,12 +47,9 @@ QUERY_OR_REMOVAL_OPTIONS = (
 )
 
 
-@unittest.skipUnless(
-    (REPO_ROOT / "shared/registries/skill-tool-registry.tsv").is_file(),
-    "private integration: full validator closure requires the withheld skill-tool "
-    "registry and capability baseline history; public snapshot controls run in tests/hooks",
-)
-class PreCommitInstallerTests(unittest.TestCase):
+class InstallerFixture(unittest.TestCase):
+    include_private_registry = HAS_PRIVATE_REGISTRY
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -61,8 +60,7 @@ class PreCommitInstallerTests(unittest.TestCase):
         self.env = os.environ.copy()
         self.env["GIT_CONFIG_GLOBAL"] = str(self.global_config)
         self.env["GIT_CONFIG_NOSYSTEM"] = "1"
-        # These two declared Claude skills are installed by host plugins, not
-        # tracked in the repository. Model their presence in a disposable HOME
+        # Model the two skill controls in a disposable HOME
         # so the real live-capability validator never borrows the operator's
         # plugin cache (and still runs when the guard strips the CI flag).
         self.home = Path(self.temporary.name) / "home"
@@ -139,10 +137,12 @@ class PreCommitInstallerTests(unittest.TestCase):
         homes = modules["validate_capability_homes"]
         self.capability_homes = homes
         rows = homes["runtime_rows"](REPO_ROOT)
+        self.assertEqual(set(rows), {"light", "build", "media", "security"})
         adapters, issues = homes["load_adapters"](REPO_ROOT, rows)
         if issues:
             raise ValueError(f"invalid installer fixture adapters: {issues}")
         paths.extend(adapter["adapter"] for adapter in adapters.values())
+        paths.extend(f"model-lanes/grok/.grok/prompts/{kind}.md" for kind in rows)
         for policy in specialists.policy_rows("adapter_template"):
             if policy[3] == "main_yaml_registration":
                 paths.append(f"model-lanes/{policy[1]}/main.yaml")
@@ -156,21 +156,25 @@ class PreCommitInstallerTests(unittest.TestCase):
         ).stdout.split(b"\0")
         paths.extend(os.fsdecode(path) for path in skill_manifests if path)
 
-        # The parity baseline is a Git object, not a repository file. Borrow the
-        # source object store read-only instead of inventing a fixture baseline.
-        baseline = homes["load_policy"](REPO_ROOT)["baseline_ref"]
-        homes["require_baseline_commit"](REPO_ROOT, baseline)
-        objects = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "--path-format=absolute",
-             "--git-path", "objects"],
-            capture_output=True, text=True, check=True, env=self.env,
-        ).stdout.strip()
-        alternates = self.root / ".git/objects/info/alternates"
-        alternates.write_text(objects + "\n", encoding="utf-8")
+        # Only the maintainer fixture can see the historical parity baseline.
+        if self.include_private_registry:
+            baseline = homes["load_policy"](REPO_ROOT)["baseline_ref"]
+            homes["require_baseline_commit"](REPO_ROOT, baseline)
+            objects = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "--path-format=absolute",
+                 "--git-path", "objects"],
+                capture_output=True, text=True, check=True, env=self.env,
+            ).stdout.strip()
+            alternates = self.root / ".git/objects/info/alternates"
+            alternates.write_text(objects + "\n", encoding="utf-8")
         for relative in dict.fromkeys(paths):
+            if relative == PRIVATE_REGISTRY and not self.include_private_registry:
+                continue
             source = REPO_ROOT / relative
             if Path(relative).is_absolute() or ".." in Path(relative).parts:
                 raise ValueError(f"non-relative installer fixture input: {relative}")
+            if relative in modules["validate_specialists"]["ROUTE_INPUTS"] and not source.exists():
+                continue  # Optional instruction surfaces are checked only where shipped.
             if not source.is_file():
                 raise ValueError(f"missing reviewed installer fixture input: {source}")
             target = self.root / relative
@@ -209,6 +213,66 @@ class PreCommitInstallerTests(unittest.TestCase):
             env=env,
         )
 
+
+class PublicInstallerTests(InstallerFixture):
+    include_private_registry = False
+
+    def test_commit_without_private_registry_or_history_still_checks_staged_release(self) -> None:
+        self.assertFalse((self.root / PRIVATE_REGISTRY).exists())
+        self.assertFalse((self.root / ".git/objects/info/alternates").exists())
+        installed = self._install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        readme = self.root / "README.md"
+        readme.write_text(readme.read_text() + "\n<!-- harmless edit -->\n")
+        self._git("add", "README.md")
+        committed = self._git("commit", "-qm", "harmless edit")
+        self.assertIn("release-version: PASS", committed.stdout + committed.stderr)
+        self.assertIn("registry", committed.stdout + committed.stderr)
+        previous = self._git("rev-parse", "HEAD").stdout
+        original = readme.read_text()
+        stale, count = re.subn(r"version-v\d+\.\d+\.\d+-", "version-v999.0.0-", original)
+        self.assertEqual(count, 1)
+        readme.write_text(stale)
+        self._git("add", "README.md")
+        readme.write_text(original)  # A working-tree repair must not hide a bad index.
+        blocked = subprocess.run(
+            ["git", "-C", str(self.root), "commit", "-qm", "incorrect version"],
+            capture_output=True, text=True, env=self.env,
+        )
+        self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
+        self.assertIn("README.md badge image URL: found v999.0.0", blocked.stderr)
+        self.assertEqual(self._git("rev-parse", "HEAD").stdout, previous)
+
+
+class PreCommitInstallerTests(InstallerFixture):
+    def _seed_host_claims(self) -> None:
+        # Add these declarations only to the disposable checkout. A work
+        # type need not request any of them for the guard to remain tested.
+        source = self.root / "model-lanes/specialist-lane-capabilities.v1.json"
+        payload = json.loads(source.read_text())
+        for entry in payload["entries"]:
+            if entry["specialist"] != "build" or entry["lane"] not in {"claude", "gpt-codex"}:
+                continue
+            if entry["lane"] == "claude":
+                for skill in ("figma-code-connect", "frontend-design"):
+                    entry["skills"].append(dict(id=skill, requirement="preferred",
+                                                availability="installed-skill-root", evidence="installed-skill-root"))
+                entry["tools"].append(dict(id="pip", requirement="preferred",
+                                           availability="uninstalled", evidence="host-PATH:absent"))
+            entry["tools"].append(dict(id="perf", requirement="preferred",
+                                       availability="platform-unavailable", evidence="platform-incompatible"))
+            for kind in ("skills", "tools"):
+                entry[kind].sort(key=lambda ref: ref["id"].casefold())
+        source.write_text(json.dumps(payload, indent=2) + "\n")
+        original_path = sys.path[:]
+        try:
+            registry = runpy.run_path(str(REPO_ROOT / "scripts/python/lane_adapter_registry.py"))
+            registry["sync_derived_adapters"](self.root)
+        finally:
+            sys.path[:] = original_path
+        self._git("add", "--", "model-lanes")
+        self._git("commit", "-qm", "seed synthetic host capabilities")
+
     def test_fixture_preserves_repository_installed_skill_discovery(self) -> None:
         # Host-installed skills must not hide missing repository fixture inputs.
         with mock.patch.object(Path, "home", return_value=Path(self.temporary.name) / "empty-home"):
@@ -230,9 +294,12 @@ class PreCommitInstallerTests(unittest.TestCase):
                     elif ref["availability"] in {"uninstalled", "platform-unavailable"}:
                         self.assertIsNone(found)
 
+    @unittest.skipUnless(HAS_PRIVATE_REGISTRY, "host inventory needs the private registry")
     def test_installed_guard_refuses_unexpected_host_tools(self) -> None:
+        self._seed_host_claims()
         installed = self._install()
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self._git("commit", "--allow-empty", "-qm", "host inventory agrees")
         # Positive control: the real validator must detect the same unexpected
         # executables that leaked in from the Linux runner's system PATH.
         for name in ("pip", "perf"):
@@ -245,8 +312,7 @@ class PreCommitInstallerTests(unittest.TestCase):
         )
         self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
         output = blocked.stdout + blocked.stderr
-        for identifier in ("mac-ops:claude:pip", "performance-optimizer:claude:perf",
-                           "performance-optimizer:gpt-codex:perf"):
+        for identifier in ("build:claude:pip", "build:claude:perf", "build:gpt-codex:perf"):
             self.assertIn(identifier, output)
         self.assertIn("marked uninstalled but is now present on PATH", output)
         self.assertIn("marked platform-unavailable but is present on PATH", output)
@@ -299,9 +365,12 @@ class PreCommitInstallerTests(unittest.TestCase):
         self.assertIn("COMMIT BLOCKED", blocked.stderr)
         self.assertFalse(marker.exists())
 
+    @unittest.skipUnless(HAS_PRIVATE_REGISTRY, "host skill evidence needs the private registry")
     def test_installed_guard_refuses_missing_host_skill_fixtures(self) -> None:
+        self._seed_host_claims()
         installed = self._install()
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self._git("commit", "--allow-empty", "-qm", "host skills present")
         empty_home = Path(self.temporary.name) / "empty-home"
         empty_home.mkdir()
         blocked = subprocess.run(
@@ -311,7 +380,7 @@ class PreCommitInstallerTests(unittest.TestCase):
         )
         self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
         for skill in ("figma-code-connect", "frontend-design"):
-            self.assertIn(f"ui-engineer:claude:{skill}", blocked.stdout + blocked.stderr)
+            self.assertIn(f"build:claude:{skill}", blocked.stdout + blocked.stderr)
         self.assertIn("live capability validation failed", blocked.stdout + blocked.stderr)
 
     def test_unrelated_existing_hook_is_not_overwritten(self) -> None:

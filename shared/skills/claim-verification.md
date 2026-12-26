@@ -11,7 +11,7 @@ Decompose content into load-bearing claims and verify each against evidence (Har
 1. Decompose the content into discrete load-bearing claims.
 2. Classify each claim: `fact | quote | calculation | forecast | opinion | inference`.
 3. Map each claim to the exact evidence span that would confirm it.
-4. Verify against sources; for web claims, route a grounding worker (Gemini grounding or research handoff) that returns a typed evidence bundle, then adjudicate it.
+4. Check it against sources; for a web claim, search the web yourself and open the page.
 5. Reproduce any arithmetic and check units/internal consistency.
 6. Return a per-claim verdict: `supported | unsupported | unverifiable`.
 

@@ -566,18 +566,20 @@ SUITE_INVENTORY_DISCOVERY='(^|/)(test_[^/]*|test-[^/]*|[^/]*_test)\.(py|sh)$|\.(
 # and takes the same suppression as the run_* suite functions below.
 # shellcheck disable=SC2329
 suite_inventory_rows() {
+    # Exact exclusions for private fixtures stay with those fixtures.
+    if [[ -f shared/registries/private/test-exclusions.txt ]]; then
+        cat shared/registries/private/test-exclusions.txt
+    fi
     cat <<'ROWS'
-^colosseum-demo-2026-10-12/e2e/test_open_projection\.py$|excluded||Archived demonstration fixture outside the product validation surface; never execute third-party demo work in the release gate.
-^media/launch-graphics/generator/test_generator\.py$|excluded||Media production fixture outside the product validation surface; requires a separate media task and is not executed by the Squad release gate.
 ^scripts/python/tests/orphan_supervisor_leak_test\.py$|bin-test|scripts/python/tests/orphan_supervisor_leak_test.py|Invoked by path, because the -p 'test_*.py' discovery pattern does not match a *_test.py name.
-^scripts/python/tests/test_[^/]+\.py$|bin-test|-s scripts/python/tests|unittest discover, pattern test_*.py.
+^scripts/python/tests/test_[^/]+\.py$|bin-test|-s scripts/python/tests|unittest discover, pattern test_*.py; files with plain pytest functions also run under pytest.
 ^scripts/python/chrono_state/test_thread_charters\.py$|bin-test|-s scripts/python/chrono_state|Focused unittest discovery for the thread-charter parser and resume projection.
 ^plugins/chrono-vault/tests/test_[^/]+\.py$|bin-test|-s plugins/chrono-vault/tests|unittest discover over the plugin test package.
 ^plugins/chrono-media-studio/tests/test_[^/]+\.py$|bin-test|-s plugins/chrono-media-studio/tests|unittest discover over the plugin test package.
 ^plugins/chrono-research-arsenal/test_[^/]+\.py$|bin-test|-s plugins/chrono-research-arsenal|Tests live beside the module rather than under tests/, hence the plugin-root discovery path.
 ^plugins/chrono-research-arsenal/tests/test_[^/]+\.py$|bin-test|-s plugins/chrono-research-arsenal/tests|The plugin grew a second, nested test home. tests/ is not a package, so the plugin-root discovery above does not recurse into it and it needs its own row and its own discovery run.
 ^plugins/chrono-dedup/tests/test_[^/]+\.py$|bin-test-private|-s plugins/chrono-dedup/tests|Runs in the private source tree; the public path policy deliberately withholds the prior-art corpus and plugin.
-^plugins/security-mcp-stack/test_validate_staged\.py$|bin-test|plugins/security-mcp-stack/test_validate_staged.py|Single stdlib-only module run by path. Wired 2026-08-11.
+^plugins/security-mcp-stack/test_validate_staged\.py$|bin-test-private|plugins/security-mcp-stack/test_validate_staged.py|Single stdlib-only module run by path. Wired 2026-08-11.
 ^tools/export/tests/test_[^/]+\.py$|bin-test|tools/export/tests/test_*.py|Every public module runs; modules whose implementation is deliberately private report as one explicit N/A projection suite.
 ^tests/hooks/test_[^/]+\.py$|bin-test|-s tests/hooks|Covers scripts/hooks/pre-commit. Wired 2026-08-11.
 ^bin/pre-commit-selftest\.sh$|bin-test|bin/pre-commit-selftest.sh|Hermetic self-test for the tracked pre-commit capability gate.
@@ -735,11 +737,22 @@ python_has_daemon_deps() {
 # Keep this explicit rather than relying only on discovery. A detached-process
 # leak must remain a named CI gate even if the broad test layout changes.
 run_dispatch_enforcement() {
-    local suite_tmp="" suite_rc=0 detector_rc=0 cleanup_rc=0
+    local suite_tmp="" suite_rc=0 detector_rc=0 cleanup_rc=0 file
+    local plain_files=()
     suite_tmp="$(mktemp -d "${TMPDIR:-/tmp}/vs-dispatch-tests.XXXXXXXX")" || return 70
     TMPDIR="$suite_tmp" \
         "$PYTHON_BIN" -m unittest discover -s scripts/python/tests -p 'test_*.py' \
         || suite_rc=$?
+    # unittest discovery loads a file of plain pytest functions, finds no test in
+    # it and says nothing. Pick those files by content, so a new one cannot be missed.
+    while IFS= read -r file; do
+        plain_files+=("$file")
+    done < <(grep -lE '^(async )?def test_' scripts/python/tests/test_*.py)
+    if [[ ${#plain_files[@]} -gt 0 ]]; then
+        TMPDIR="$suite_tmp" \
+            "$PYTHON_BIN" -m pytest -q -p no:cacheprovider \
+            -o pythonpath=scripts/python/tests "${plain_files[@]}" || suite_rc=$?
+    fi
     TMPDIR="$suite_tmp" \
         "$PYTHON_BIN" -m unittest discover -s scripts/python/chrono_state \
         -p 'test_thread_charters.py' || suite_rc=$?
@@ -828,9 +841,15 @@ run_moat_container() {
 run_projection_and_specialist_validation() {
     local rc=0
 
-    bash bin/gen-roster.sh --check || rc=1
     "$PYTHON_BIN" scripts/python/gen_runtime_tool_summary.py --check || rc=1
-    "$PYTHON_BIN" tools/export/build_public_catalog.py --check || rc=1
+    if [[ -f shared/registries/skill-tool-registry.tsv ]]; then
+        "$PYTHON_BIN" tools/export/build_public_catalog.py --check || rc=1
+    elif path_is_deliberately_private "shared/registries/skill-tool-registry.tsv"; then
+        echo "Private tool registry absent. Public catalog regeneration is unavailable."
+    else
+        echo "Cannot establish why the tool registry is missing." >&2
+        rc=1
+    fi
     "$PYTHON_BIN" scripts/python/lane_adapter_registry.py --check || rc=1
     "$PYTHON_BIN" scripts/python/gen_crew_cards.py --check || rc=1
     env VAULT_ROOT="$ROOT" bash bin/validate-specialists.sh || rc=1
@@ -847,8 +866,15 @@ run_projection_and_specialist_validation() {
 # run_suite invokes this function by name.
 # shellcheck disable=SC2329
 run_guarded_subset_validation() {
-    "$PYTHON_BIN" plugins/security-mcp-stack/test_validate_staged.py &&
-        "$PYTHON_BIN" daemon/tests/test_dispatch_status_coercion.py
+    local rc=0
+    if [[ ! -e plugins/security-mcp-stack ]] && is_public_projection \
+        && path_is_deliberately_private "plugins/security-mcp-stack/test_validate_staged.py"; then
+        echo "N/A: retired staged validator and its inputs are withheld from the public projection."
+    else
+        "$PYTHON_BIN" plugins/security-mcp-stack/test_validate_staged.py || rc=1
+    fi
+    "$PYTHON_BIN" daemon/tests/test_dispatch_status_coercion.py || rc=1
+    return "$rc"
 }
 
 # Both research-arsenal test homes in one suite. The module's own tests sit beside
@@ -1005,7 +1031,7 @@ else
             "content-media" \
             "$PYTHON_BIN" -m unittest discover -s plugins/chrono-media-studio/tests -p 'test_*.py'
         # research-arsenal was untested by this runner until 2026-08-10. Removing the
-        # duplicate research server from its manifest broke test_mcp_server.py and
+        # duplicate plugin server from its manifest broke test_mcp_server.py and
         # CI stayed green, because this suite was simply never invoked. It now has two
         # test homes; run_research_arsenal covers both.
         run_suite \
@@ -1049,24 +1075,10 @@ else
         block_suite "export gate" "dependency:command:gitleaks"
         block_suite "export projector/scanner" "dependency:command:gitleaks"
     fi
-    if [[ -f shared/registries/skill-tool-registry.tsv ]]; then
-        run_suite \
-            "capability validation" \
-            bash bin/validate-capabilities.sh
-        run_suite \
-            "capability validator self-test" \
-            bash bin/validate-capabilities.sh --self-test
-    elif path_is_deliberately_private "shared/registries/skill-tool-registry.tsv"; then
-        not_applicable_suite \
-            "capability validation" \
-            "profile:public-projection-withholds-private-tool-registry"
-        not_applicable_suite \
-            "capability validator self-test" \
-            "profile:public-projection-withholds-private-tool-registry"
-    else
-        run_suite "capability validation" false
-        run_suite "capability validator self-test" false
-    fi
+    # The public tree runs the same entrypoints. Only registry-backed checks
+    # are unavailable there. Skill wiring and its self-test still have inputs.
+    run_suite "capability validation" bash bin/validate-capabilities.sh
+    run_suite "capability validator self-test" bash bin/validate-capabilities.sh --self-test
     if [[ "${SQUAD_CI_HOST_INDEPENDENT:-0}" == "1" ]]; then
         skip_suite "reconcile selftest" "profile:host-independent"
     elif [[ "$HOST_PREFLIGHT_READY" != "1" ]]; then
@@ -1086,17 +1098,7 @@ else
     run_suite \
         "pre-commit capability gate" \
         bash bin/pre-commit-selftest.sh
-    if [[ -f shared/registries/skill-tool-registry.tsv ]]; then
-        run_suite \
-            "specialist validation" \
-            run_projection_and_specialist_validation
-    elif path_is_deliberately_private "shared/registries/skill-tool-registry.tsv"; then
-        not_applicable_suite \
-            "specialist validation" \
-            "profile:public-projection-withholds-private-tool-registry"
-    else
-        run_suite "specialist validation" false
-    fi
+    run_suite "specialist validation" run_projection_and_specialist_validation
 fi
 
 if [[ "$TIER" == "full" ]]; then

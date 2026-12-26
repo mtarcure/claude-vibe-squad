@@ -228,6 +228,35 @@ class RetentionTests(unittest.TestCase):
             self.assertEqual(hygiene.periodic_sweep(self.root), 0)
         self.assertFalse(control.exists())
 
+    def test_a_kept_folder_is_not_a_failed_sweep_but_a_broken_one_is(self):
+        """Success must mean success: a guard that keeps a folder is reported,
+        not counted as failure; a real I/O error still is."""
+        kept = hygiene.Retained("fixture: folder kept by a safety guard")
+        broken = PermissionError("fixture: real I/O error")
+        names = ("sweep_rescued", "sweep_chrome", "sweep_test_tmp", "sweep_test_databases")
+        def run_with(error):
+            patches = [mock.patch.object(hygiene, name, side_effect=error if i == 1 else None)
+                       for i, name in enumerate(names)]
+            for patch in patches:
+                patch.start()
+                self.addCleanup(patch.stop)
+            with redirect_stdout(io.StringIO()) as out:
+                return hygiene.periodic_sweep(self.root), out.getvalue()
+        status, text = run_with(kept)
+        self.assertEqual(status, 0, text)
+        self.assertIn("RETAINED", text)
+        mock.patch.stopall()
+        status, text = run_with(broken)
+        self.assertEqual(status, 1, text)
+
+    def test_the_later_sweeps_still_run_when_the_pruner_exits_nonzero(self):
+        with mock.patch.object(hygiene.subprocess, "run",
+                               return_value=mock.Mock(returncode=1)), \
+                mock.patch.object(hygiene, "periodic_sweep", return_value=0) as periodic:
+            status = hygiene.run_safe_sweep(self.root)
+        periodic.assert_called_once_with(self.root)
+        self.assertEqual(status, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -134,7 +134,7 @@ requires-dist = [
     { name = "dnspython" },
     { name = "fastapi" },
     { name = "httpx" },
-    { name = "mcp", specifier = ">=1.27" },
+    { name = "mcp", specifier = ">=1.27,<2" },
     { name = "pydantic" },
     { name = "python-whois" },
     { name = "pyyaml" },

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import time
 from typing import Callable, Mapping, Sequence
@@ -17,6 +18,10 @@ try:
     import board_process_truth as bpt
 except ImportError:  # pragma: no cover - package-context fallback
     from . import board_process_truth as bpt  # type: ignore[no-redef]
+try:
+    from disk_hygiene import DISK_PAUSE_BELOW
+except ImportError:  # pragma: no cover - package-context fallback
+    from .disk_hygiene import DISK_PAUSE_BELOW  # type: ignore[no-redef]
 GIB = 1024**3
 MIN_SAMPLE_INTERVAL = 2.0
 MAX_SAMPLE_INTERVAL = 5.0
@@ -240,9 +245,9 @@ def _under_admission(
     ):
         failed[6] = "memory pressure is critical or below the class threshold"
     process_ceiling = int(second.pid_limit * 0.80)
-    disk_floor = selected_reserve + GIB
+    disk_low = second.free_disk_bytes < max(DISK_PAUSE_BELOW, selected_reserve + GIB)
     if (
-        second.free_disk_bytes < disk_floor
+        disk_low
         or (
             second.process_count
             + sum(policy.expected_processes for policy in policies)
@@ -251,7 +256,9 @@ def _under_admission(
         or second.load_average_1m > max(float(os.cpu_count() or 1) * 2.0, 4.0)
         or second.runnable_processes > max((os.cpu_count() or 1) * 4, 16)
     ):
-        failed[7] = "disk, PID, load, or runnable-process limit failed"
+        failed[7] = ("disk, PID, load, or runnable-process limit failed" if not disk_low else
+                     f"disk: {second.free_disk_bytes / GIB:.1f} GiB free, below {DISK_PAUSE_BELOW // GIB} GiB: "
+                     "new work is paused until cleanup frees space")
     return _decision(failed, snapshots, evidence, clearable=not uncalibrated)
 def discover_live_attempts(repo_root: Path) -> tuple[LiveAttempt, ...]:
     """Count only exact live V2 descriptors without a matching terminal receipt."""
@@ -275,6 +282,13 @@ def discover_live_attempts(repo_root: Path) -> tuple[LiveAttempt, ...]:
         if not bpt.context_matches(descriptor, context):
             raise HostStateError(f"{path.name}: context identity mismatch")
         truth = bpt.process_truth(path, descriptor)
+        if truth.get("state") == "dead":  # ended without a report: close it, or no job ever starts again
+            try:
+                bpt.reap_dead_attempt(path)
+            except bpt.ProcessTruthError as exc:
+                if not bpt.terminal_outcome(bpt.load_json(receipt_path), descriptor):
+                    raise HostStateError(f"{path.name}: {exc}") from exc
+            continue
         if truth.get("state") != "live":
             raise HostStateError(f"{path.name}: unresolved {truth.get('reason', 'process truth')}")
         authority = context.get("authority")
@@ -502,12 +516,28 @@ def collect_live_snapshots(
     second = collect_snapshot(task_path=task_path)
     return first, second
 
+def room_line(repo_root: Path) -> str:
+    """What Chrono reads after a send. Counting also closes dead jobs, as every send does."""
+    lanes = [attempt.lane for attempt in discover_live_attempts(repo_root)]
+    counts = ", ".join(f"{lane} {lanes.count(lane)}" for lane in sorted(set(lanes), key=lambda x: (-lanes.count(x), x)))
+    now = collect_snapshot(task_path=repo_root)
+    swap, free = (now.swap_total_bytes - now.swap_free_bytes) / GIB, now.pressure_free_percent
+    return (f"Room: {len(lanes)} job{'' if len(lanes) == 1 else 's'} running{f' ({counts})' if counts else ''}. "
+            f"Memory {free:.0f}% free, swap {swap:.1f} GB, disk {now.free_disk_bytes / GIB:.0f} GB free."
+            + (" Tight: nothing heavy now." if swap >= 12 or free < 35 else ""))
+
 def _main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, required=True)
-    parser.add_argument("--candidate", nargs=3, action="append", required=True)
-    parser.add_argument("--vector-sha256", required=True)
+    parser.add_argument("--room", action="store_true", help="print one line about running jobs, memory and disk")
+    parser.add_argument("--candidate", nargs=3, action="append", required="--room" not in argv)
+    parser.add_argument("--vector-sha256", required="--room" not in argv)
     args = parser.parse_args(list(argv))
+    if args.room:  # the job is already out: rather no line than a send that hangs on a locked file
+        signal.signal(signal.SIGALRM, lambda *_: os.sys.exit(1))
+        signal.alarm(10)
+        print(room_line(args.repo_root))
+        return 0
     try:
         candidates = tuple(
             candidate_from_task(Path(path), args.repo_root, task_id, sha256)

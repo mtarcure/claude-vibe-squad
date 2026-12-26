@@ -10,7 +10,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from datetime import date as _date
 from unittest import mock
 
 
@@ -93,7 +92,7 @@ def policy() -> dict:
 def row(specialist: str = "example") -> dict[str, str]:
     return {
         "specialist": specialist,
-        "source_namespace": "coding",
+        "source_namespace": "shared",
         "primary_lane": "codex",
         "backup_lane": "claude",
         "escalate_lane": "codex",
@@ -103,6 +102,26 @@ def row(specialist: str = "example") -> dict[str, str]:
 
 
 class CapabilityHomeTests(unittest.TestCase):
+    def test_public_checks_all_sixteen_routes_without_private_history(self) -> None:
+        with mock.patch.object(module, "registry_published", return_value=False), \
+             mock.patch.object(module, "load_baseline", side_effect=AssertionError("private history")):
+            issues, warnings, summary = module.validate_repository(ROOT)
+        self.assertEqual(issues, [])
+        self.assertEqual(summary["adapters"], 16)
+        self.assertEqual(summary["source_entries"], 16)
+        self.assertEqual(summary["checks"], ["boundary", "existence", "index", "required", "source"])
+        self.assertIn("registry-not-published", {item["identifier"] for item in warnings})
+
+    def test_an_empty_projection_still_needs_an_adapter(self) -> None:
+        rows = module.runtime_rows(ROOT)
+        adapters, issues = module.load_adapters(ROOT, rows)
+        self.assertEqual(issues, [])
+        source, _ = module.load_source(ROOT)
+        key = ("build", "grok")
+        adapters.pop(key)
+        failures = module.adapter_source_sync_diagnostics(ROOT, adapters, source)
+        self.assertEqual([item["identifier"] for item in failures], ["build:grok"])
+
     def test_inventory_requires_exactly_four_active_lanes(self) -> None:
         active = {"gpt-codex", "claude", "gemini", "grok"}
         self.assertEqual(set(module.LANES), active)
@@ -471,12 +490,12 @@ class CapabilityHomeTests(unittest.TestCase):
         }
         self.assertEqual(extracted["tools"], expected)
 
-        specialist_row = row("exploit-developer")
-        specialist_row["source_namespace"] = "security"
+        specialist_row = row("security")
+        specialist_row["source_namespace"] = "shared"
         adapters = {
-            ("exploit-developer", "gpt-codex"): {
-                "adapter": "exploit-developer.toml",
-                "specialist": "exploit-developer",
+            ("security", "gpt-codex"): {
+                "adapter": "security.toml",
+                "specialist": "security",
                 "lane": "gpt-codex",
                 "skills": (),
                 "tools": (),
@@ -484,10 +503,10 @@ class CapabilityHomeTests(unittest.TestCase):
             }
         }
         issues = module.migration_parity_diagnostics(
-            {"exploit-developer": specialist_row},
+            {"security": specialist_row},
             adapters,
             {
-                "exploit-developer": {
+                "security": {
                     "skills": set(),
                     "tools": extracted["tools"],
                     "mcps": set(),
@@ -512,7 +531,7 @@ class CapabilityHomeTests(unittest.TestCase):
     def test_boundary_scans_full_body_and_nonexempt_frontmatter(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            brief = root / "departments/coding/specialists/example.md"
+            brief = root / "shared/specialists/example.md"
             brief.parent.mkdir(parents=True)
             brief.write_text(
                 "---\n"
@@ -544,7 +563,7 @@ class CapabilityHomeTests(unittest.TestCase):
     def test_boundary_requires_exactly_one_generic_pointer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            brief = root / "departments/coding/specialists/example.md"
+            brief = root / "shared/specialists/example.md"
             brief.parent.mkdir(parents=True)
             brief.write_text(
                 "---\nspecialist: example\n---\n\nNo pointer.\n", encoding="utf-8"
@@ -554,6 +573,55 @@ class CapabilityHomeTests(unittest.TestCase):
                 root, {"example": row()}, policy(), baseline
             )
             self.assertEqual(issues[0]["identifier"], "generic-adapter-pointer")
+
+    def test_boundary_asks_a_work_type_for_its_own_short_line(self) -> None:
+        # The four types are not sent to an adapter that is already in their prompt.
+        short = "The ones in your own tool list."
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            brief = root / "shared/specialists/example.md"
+            brief.parent.mkdir(parents=True)
+            baseline = {"example": {"skills": set(), "tools": set(), "mcps": set()}}
+            for tags, line, passes in (("[work-type]", short, True), ("[work-type]", POINTER, False),
+                                       ("[]", POINTER, True), ("[]", short, False)):
+                with self.subTest(tags=tags, line=line):
+                    brief.write_text(f"---\nspecialist: example\n---\n\n{line}\n", encoding="utf-8")
+                    issues = module.base_boundary_diagnostics(
+                        root, {"example": {**row(), "tags": tags}},
+                        {**policy(), "work_type_pointer_line": short}, baseline)
+                    found = "generic-adapter-pointer" in {issue["identifier"] for issue in issues}
+                    self.assertEqual(found, not passes)
+
+    def test_only_a_work_type_may_name_tools_and_skills_in_its_text(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            brief = root / "shared/specialists/example.md"
+            brief.parent.mkdir(parents=True)
+            brief.write_text(f"---\nspecialist: example\n---\n\n{POINTER}\n\nUse WebFetch\n", encoding="utf-8")
+            baseline = {"example": {"skills": set(), "tools": {"WebFetch"}, "mcps": set()}}
+            for tags, found in (("[work-type]", []), ("[]", ["WebFetch"])):
+                with self.subTest(tags=tags):
+                    issues = module.base_boundary_diagnostics(
+                        root, {"example": {**row(), "tags": tags}},
+                        {**policy(), "work_type_pointer_line": POINTER}, baseline)
+                    self.assertEqual([issue["identifier"] for issue in issues], found)
+
+    def test_a_policy_without_the_work_type_line_asks_for_the_generic_one(self) -> None:
+        # The installed commit check must also pass the older tree, or an undo cannot be committed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "policy.json"
+            path.write_text(json.dumps(policy()), encoding="utf-8")
+            loaded = module.load_policy(root, path)
+            brief = root / "shared/specialists/example.md"
+            brief.parent.mkdir(parents=True)
+            brief.write_text(f"---\nspecialist: example\n---\n\n{POINTER}\n", encoding="utf-8")
+            baseline = {"example": {"skills": set(), "tools": set(), "mcps": set()}}
+            self.assertEqual(module.base_boundary_diagnostics(
+                root, {"example": {**row(), "tags": "[work-type]"}}, loaded, baseline), [])
+            path.write_text(json.dumps({**policy(), "work_type_pointer_line": ""}), encoding="utf-8")
+            with self.assertRaisesRegex(module.CapabilityHomeError, "work_type_pointer_line"):
+                module.load_policy(root, path)
 
     def test_migration_parity_unions_only_routed_lane_adapters(self) -> None:
         rows = {"example": row()}
@@ -609,39 +677,17 @@ class CapabilityHomeTests(unittest.TestCase):
 
     def test_migration_parity_retirement_is_dated_scoped_and_fail_closed(self) -> None:
         reviewed = module.load_policy(ROOT)
-        retirements = reviewed["migration_parity_retirements"]
-        # Assert the CONTRACT each record must satisfy, not a literal list. The
-        # previous exact-list assertion pinned a single record and went red the
-        # moment SKL-08 added eleven more -- a stale expectation, not a product
-        # defect, but a red required test all the same.
-        self.assertGreaterEqual(len(retirements), 1)
-        for record in retirements:
-            self.assertEqual(
-                set(record),
-                {"specialist", "kind", "identifier", "retired_on", "source_task", "reason"},
-            )
-            # Semantics, not string shape. A regex accepts 2026-02-30; parsing
-            # does not. A prefix match accepts "TASK-...-9999-" with no slug.
-            self.assertEqual(
-                _date.fromisoformat(record["retired_on"]).isoformat(),
-                record["retired_on"],
-            )
-            self.assertRegex(
-                record["source_task"], r"^TASK-\d{4}-\d{2}-\d{2}-\d{4}-\S+$"
-            )
-            self.assertTrue(record["specialist"] and record["identifier"] and record["reason"])
-        # The original record stays present; retirement is append-only.
-        self.assertIn(
-            {
-                "specialist": "content-verifier",
-                "kind": "skills",
-                "identifier": "citation-audit",
-                "retired_on": "2026-08-29",
-                "source_task": "TASK-2099-01-01-0001-example-retirement",
-                "reason": "evidence-backed stale pointer retired from the capability source",
-            },
-            retirements,
-        )
+        self.assertEqual(reviewed["migration_parity_retirements"], [])
+        # Exercise a nonempty policy independently of the shipped roster.
+        base = {
+            "specialist": "light",
+            "kind": "skills",
+            "identifier": "citation-audit",
+            "retired_on": "2026-08-29",
+            "source_task": "TASK-2099-01-01-0001-example-retirement",
+            "reason": "fixture representing a retired pointer",
+        }
+        reviewed["migration_parity_retirements"] = [base]
         # Must-fail matrix, driven through the PRODUCTION load_policy path so the
         # standalone validator is proven too -- not just this unit test. Each
         # malformed record must be rejected; a survivor means the contract went
@@ -650,7 +696,6 @@ class CapabilityHomeTests(unittest.TestCase):
         import json as _json
         import tempfile
 
-        base = dict(retirements[0])
         for label, mutation in (
             ("calendar-invalid date", {"retired_on": "2026-02-30"}),
             ("truncated source task", {"source_task": "TASK-2026-08-29-9999-"}),
@@ -675,8 +720,8 @@ class CapabilityHomeTests(unittest.TestCase):
             good_path.write_text(_json.dumps(reviewed), encoding="utf-8")
             module.load_policy(ROOT, policy_path=good_path)
         rows = {
-            "content-verifier": row("content-verifier"),
-            "other-specialist": row("other-specialist"),
+            "light": row("light"),
+            "media": row("media"),
         }
         adapters = {
             (specialist, "gpt-codex"): {
@@ -690,12 +735,12 @@ class CapabilityHomeTests(unittest.TestCase):
             for specialist in rows
         }
         baseline = {
-            "content-verifier": {
+            "light": {
                 "skills": {"citation-audit", "unacknowledged-skill"},
                 "tools": set(),
                 "mcps": set(),
             },
-            "other-specialist": {
+            "media": {
                 "skills": {"citation-audit"},
                 "tools": set(),
                 "mcps": set(),
@@ -712,11 +757,11 @@ class CapabilityHomeTests(unittest.TestCase):
             [(issue["path"], issue["identifier"]) for issue in issues],
             [
                 (
-                    "departments/coding/specialists/content-verifier.md",
+                    "shared/specialists/light.md",
                     "unacknowledged-skill",
                 ),
                 (
-                    "departments/coding/specialists/other-specialist.md",
+                    "shared/specialists/media.md",
                     "citation-audit",
                 ),
             ],
@@ -805,7 +850,7 @@ class CapabilityHomeTests(unittest.TestCase):
             catalog_path.write_text(
                 "## Shared tools\n\n"
                 "### firecrawl (`firecrawl-scrape`)\n"
-                "- specialists: research\n"
+                "- specialists: light\n"
                 "- verified: yes\n",
                 encoding="utf-8",
             )
@@ -819,13 +864,13 @@ class CapabilityHomeTests(unittest.TestCase):
             runtime_path = root / module.RUNTIME_MAP_RELATIVE
             runtime_path.parent.mkdir(parents=True, exist_ok=True)
             runtime_path.write_text(
-                "specialist\trequires_approval\nresearch\t[]\n",
+                "specialist\trequires_approval\nlight\t[]\n",
                 encoding="utf-8",
             )
-            research = row("research")
-            research["primary_lane"] = "gemini"
-            research["backup_lane"] = "claude"
-            catalog = module.verified_catalog_tools(root, {"research": research})
+            light = row("light")
+            light["primary_lane"] = "gemini"
+            light["backup_lane"] = "claude"
+            catalog = module.verified_catalog_tools(root, {"light": light})
             self.assertIn("firecrawl", catalog["claude"])
             self.assertIn("firecrawl-scrape", catalog["claude"])
             self.assertNotIn("firecrawl", catalog["gemini"])
@@ -836,8 +881,8 @@ class CapabilityHomeTests(unittest.TestCase):
                 for lane in module.LANES
             }
             adapter = {
-                "adapter": "model-lanes/gemini/.gemini/agents/research.md",
-                "specialist": "research",
+                "adapter": "model-lanes/gemini/.gemini/agents/light.md",
+                "specialist": "light",
                 "lane": "gemini",
                 "skills": (),
                 "tools": ("firecrawl",),
@@ -845,7 +890,7 @@ class CapabilityHomeTests(unittest.TestCase):
             }
             issues = module.tool_existence_diagnostics(
                 root,
-                {("research", "gemini"): adapter},
+                {("light", "gemini"): adapter},
                 lane_inventory=inventory,
                 catalog_tools=catalog,
                 skill_names={lane: set() for lane in module.LANES},
@@ -864,8 +909,8 @@ class CapabilityHomeTests(unittest.TestCase):
                 },
             )()
             source = {
-                ("research", "gemini"): {
-                    "specialist": "research",
+                ("light", "gemini"): {
+                    "specialist": "light",
                     "lane": "gemini",
                     "skills": (),
                     "tools": (ref,),
@@ -882,7 +927,7 @@ class CapabilityHomeTests(unittest.TestCase):
             )
             self.assertEqual(
                 [issue["identifier"] for issue in source_issues],
-                ["research:gemini:firecrawl"],
+                ["light:gemini:firecrawl"],
             )
 
     def test_source_existence_does_not_probe_knowledge_skills_on_path(self) -> None:
@@ -942,22 +987,22 @@ class CapabilityHomeTests(unittest.TestCase):
             self.assertEqual(issues, [])
             self.assertEqual(probes, [])
 
+    def reprobe_fixture(self):
+        payload = json.loads((ROOT / module.SOURCE_RELATIVE).read_text(encoding="utf-8"))
+        entry = next(
+            entry for entry in payload["entries"]
+            if entry["specialist"] == "security" and entry["lane"] == "gpt-codex"
+        )
+        target = {
+            "id": "fixture-tool", "requirement": "preferred",
+            "availability": "probe-failed", "evidence": "pending-reprobe",
+        }
+        entry["tools"].append(target)
+        entry["tools"].sort(key=lambda tool: tool["id"])
+        return payload, target
+
     def test_pending_reprobe_evidence_blocks_available_projection(self) -> None:
-        payload = json.loads(
-            (ROOT / module.SOURCE_RELATIVE).read_text(encoding="utf-8")
-        )
-        target = next(
-            item
-            for entry in payload["entries"]
-            if entry["specialist"] == "experimental-attacker"
-            and entry["lane"] == "gpt-codex"
-            for item in entry["tools"]
-            if item["id"] == "amass"
-        )
-        self.assertEqual(
-            (target["availability"], target["evidence"]),
-            ("probe-failed", "pending-reprobe"),
-        )
+        payload, target = self.reprobe_fixture()
         target["availability"] = "available"
 
         with tempfile.TemporaryDirectory() as directory:
@@ -968,9 +1013,9 @@ class CapabilityHomeTests(unittest.TestCase):
         # The generic loader still parses the authored record. The projection
         # acceptance boundary must reject the one-field reactivation.
         self.assertIn(
-            "amass",
+            "fixture-tool",
             module.available_arrays(
-                entries, "experimental-attacker", "gpt-codex"
+                entries, "security", "gpt-codex"
             )["tools"],
         )
         with self.assertRaisesRegex(
@@ -978,21 +1023,11 @@ class CapabilityHomeTests(unittest.TestCase):
             "availability 'available' cannot retain evidence 'pending-reprobe'",
         ):
             module.projection_arrays(
-                entries, "experimental-attacker", "gpt-codex"
+                entries, "security", "gpt-codex"
             )
 
     def test_refreshed_reprobe_evidence_allows_available_projection(self) -> None:
-        payload = json.loads(
-            (ROOT / module.SOURCE_RELATIVE).read_text(encoding="utf-8")
-        )
-        target = next(
-            item
-            for entry in payload["entries"]
-            if entry["specialist"] == "experimental-attacker"
-            and entry["lane"] == "gpt-codex"
-            for item in entry["tools"]
-            if item["id"] == "amass"
-        )
+        payload, target = self.reprobe_fixture()
         target["availability"] = "available"
         target["evidence"] = "host-PATH"
 
@@ -1002,9 +1037,9 @@ class CapabilityHomeTests(unittest.TestCase):
             entries, _ = module.load_source(ROOT, source)
 
         self.assertIn(
-            "amass",
+            "fixture-tool",
             module.projection_arrays(
-                entries, "experimental-attacker", "gpt-codex"
+                entries, "security", "gpt-codex"
             )["tools"],
         )
 
@@ -1033,14 +1068,14 @@ class CapabilityHomeTests(unittest.TestCase):
             catalog_path.write_text(
                 "## 9.5 Non-chrono plugin capabilities (Claude lane)\n\n"
                 "### firecrawl\n"
-                "- specialists: research\n"
+                "- specialists: light\n"
                 "- verified: yes\n",
                 encoding="utf-8",
             )
-            research = row("research")
-            research["primary_lane"] = "gemini"
-            research["backup_lane"] = "claude"
-            catalog = module.verified_catalog_tools(root, {"research": research})
+            light = row("light")
+            light["primary_lane"] = "gemini"
+            light["backup_lane"] = "claude"
+            catalog = module.verified_catalog_tools(root, {"light": light})
             self.assertIn("firecrawl", catalog["claude"])
             self.assertNotIn("firecrawl", catalog["gemini"])
 
@@ -1199,7 +1234,7 @@ class BaselineAcquisitionTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        brief = root / "departments/coding/specialists/example.md"
+        brief = root / "shared/specialists/example.md"
         brief.parent.mkdir(parents=True)
         brief.write_text("## Tools\n- Foundry / nuclei\n\n## Next\n", encoding="utf-8")
         _git(root, "init", "-q", ".")
@@ -1209,7 +1244,7 @@ class BaselineAcquisitionTests(unittest.TestCase):
 
     def test_absent_baseline_commit_is_configuration_fatal(self) -> None:
         root = self._repository()
-        relative = Path("departments/coding/specialists/example.md")
+        relative = Path("shared/specialists/example.md")
 
         # Pin the premise. For a commit it cannot resolve, git still reports
         # the *path*, in the same words it uses for a brief that postdates a
@@ -1236,8 +1271,8 @@ class BaselineAcquisitionTests(unittest.TestCase):
         self.assertIn(FABRICATED_BASELINE, str(caught.exception))
 
     def test_validator_run_refuses_rather_than_reporting_pass(self) -> None:
-        """The public-clone shape: a real tree whose baseline object is absent."""
-        with tempfile.TemporaryDirectory() as directory:
+        """A maintainer checkout must have access to the baseline object."""
+        with mock.patch.object(module, "registry_published", return_value=True), tempfile.TemporaryDirectory() as directory:
             configured = json.loads(
                 (ROOT / module.POLICY_RELATIVE).read_text(encoding="utf-8")
             )
@@ -1259,7 +1294,7 @@ class BaselineAcquisitionTests(unittest.TestCase):
         """Negative control: the legitimate new-specialist path must survive."""
         root = self._repository()
         reachable = _git(root, "rev-parse", "HEAD")
-        added = Path("departments/coding/specialists/added-later.md")
+        added = Path("shared/specialists/added-later.md")
         (root / added).write_text("## Tools\n- nuclei\n", encoding="utf-8")
         self.assertEqual(module.baseline_text(root, reachable, added), "")
 
@@ -1268,7 +1303,7 @@ class BaselineAcquisitionTests(unittest.TestCase):
         reachable = _git(root, "rev-parse", "HEAD")
         with self.assertRaises(module.CapabilityHomeError):
             module.baseline_text(
-                root, reachable, Path("departments/coding/specialists/absent.md")
+                root, reachable, Path("shared/specialists/absent.md")
             )
 
     def test_reachable_baseline_still_extracts_pre_strip_capabilities(self) -> None:

@@ -1,7 +1,7 @@
 ---
 name: rule6-rights-gate
 audience: specialist
-description: Hard Rule 6 pre-publication rights gate — check licensing/provenance AND likeness/voice consent over a generated or third-party media asset before publish/use, and emit the machine-readable gate record. Use at the S4 Verify step of project/image, project/video, project/audio-assets (or any asset headed for publication).
+description: Hard Rule 6 pre-publication rights gate — check licensing/provenance AND likeness/voice consent over a generated or third-party media asset before publish/use, and emit the machine-readable gate record. Use at the verify step of image, video and audio work (or any asset headed for publication).
 type: skill
 ---
 
@@ -23,7 +23,7 @@ use / de-minimis; a material unresolved check is a HOLD, not a PASS.
    (channel / territory / duration) falls within the consent granted.
 4. **HOLD on any material unresolved check** — a lookup/verification tool not wired, an unconsented real-person
    likeness, an unresolved license — is `HOLD`, never PASS on uncertainty. Do not self-clear a likeness.
-5. **Route** PII / biometric processing to `privacy-steward` (likeness work may need both; neither is legal
+5. **Route** PII / biometric processing to a separate privacy review (likeness work may need both; neither is legal
    counsel). Genuinely legal-uncertain items surface to a human / counsel, not adjudicated here.
 6. **Emit the gate record** (see below).
 
@@ -31,7 +31,7 @@ use / de-minimis; a material unresolved check is a HOLD, not a PASS.
 ```
 rule6_rights_gate:                   # this block key names the gate type (was gate_type=rights)
   result: PASS | HOLD | FAIL
-  gate_version: <schema/checklist version>   # folded from asset-provenance-and-rights-auditor
+  gate_version: <schema/checklist version>
   subject_id: <stable asset id>      # folded in; identifies the asset across versions
   subject_hash: <hash>               # decision is bound to this exact asset version
   subject_version: <version>         # folded in; the asset revision this decision covers
@@ -46,19 +46,17 @@ rule6_rights_gate:                   # this block key names the gate type (was g
   evidence_refs: [<refs>]            # folded in; evidence backing the checklist items
   unresolved: [<items>]              # any material item here forces HOLD
   privacy_handoff: <yes|no>          # yes if PII/biometric processing is involved
-  specialist: <role>                 # folded in; who ran the gate
-  reviewer: <role>                   # who reviewed it
+  run_by: <work type + model>        # who ran the gate
+  reviewer: <work type + model>      # who reviewed it
   timestamp: <iso>                   # completion time (was completed_at)
   override: <actor + reason, if a human override was recorded>   # holds override_actor + override_reason
 ```
 
-**Single source.** This is the one schema for the Rule-6 gate record;
-`departments/content/specialists/asset-provenance-and-rights-auditor.md` references it rather than
-restating it (one fact, one home). `gate_type` is dropped as redundant — the `rule6_rights_gate:`
+**Single source.** This is the one schema for the Rule-6 gate record. `gate_type` is dropped as redundant — the `rule6_rights_gate:`
 block key already names the gate.
 
 ## When to invoke
-- The S4 Verify step of `project/image`, `project/video`, `project/audio-assets` — any asset (generated or
+- The verify step of image, video and audio work — any asset (generated or
   third-party) headed for publication/use.
 
 ## When NOT to invoke
@@ -72,13 +70,9 @@ block key already names the gate.
 - Any real-person likeness has consent on file or is HELD; consent scope matches intended use; privacy/biometric
   handoff made where processing is involved.
 
-## Notes — supersession + cross-lane home
-- **Sources fully subsumed:** the retired `rights-and-provenance-gate` and
-  `consent-and-likeness-check` skills. Every component step and acceptance condition is represented by
-  the combined procedure and record above; the standalone skills are retired (`shared/skills/_retired/`), not
-  parallel S4 triggers.
+## Notes — cross-lane home
 - **Canonical home:** `.claude/skills/rule6-rights-gate/SKILL.md`. Because its audience is `specialist`,
   `model-lanes/SKILL-HOMES.md` requires `.agents/skills/rule6-rights-gate/SKILL.md` to be a byte-identical regular
   file mirror.
-- Distinct from `privacy-steward` (PII/data-flow) and `asset-provenance-and-rights-auditor` (the heightened-risk
-  role that owns clearance) — this skill is the media S4 self-gate + record emitter.
+- Distinct from a privacy (PII/data-flow) review and from independent rights clearance on a high-risk asset —
+  this skill is the media self-gate + record emitter.

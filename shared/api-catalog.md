@@ -1,11 +1,10 @@
 # Squad API & Feature Catalog
 
-Verified-from-Capability-Inventory list of every API, native CLI feature, and MCP available to the squad. Specialist files (`departments/*/specialists/*.md`) may only cite entries marked `verified: yes` here. Entries marked `needs-research` are current research backlog tasks for harness-optimizer and do not block specialist authoring.
+Verified-from-Capability-Inventory list of every API, native CLI feature, and MCP available to the squad. The four work type briefs (`shared/specialists/*.md`) may only cite entries marked `verified: yes` here. Entries marked `needs-research` are a research backlog and block nothing.
 
-> **Authoritative catalog.** This file (`shared/api-catalog.md`) is the **single source of truth** for tool/MCP/API citations — `bin/validate-specialists.sh` gates specialist `required_tools` / `preferred_tools` against the `verified: yes` entries here. `shared/tool-catalog.md` is a convenience quick-reference index only; **if the two disagree, this file wins** and the index must be corrected to match.
+> **Authoritative catalog.** This file (`shared/api-catalog.md`) is the **single source of truth** for tool/MCP/API citations — `bin/validate-specialists.sh` gates `required_tools` / `preferred_tools` against the `verified: yes` entries here. `shared/tool-catalog.md` is a convenience quick-reference index only; **if the two disagree, this file wins** and the index must be corrected to match.
 
-Last full inventory: 2026-05-02 (private capability-inventory record)
-Tilde-path fix applied to claude chrono-* MCPs: 2026-05-03 (private incident record)
+Last full inventory: 2026-05-02. A date and version show what the maintainer saw on one Mac; check them on yours.
 
 ---
 
@@ -17,7 +16,7 @@ Every entry in this catalog uses this shape:
 ### <feature/MCP/API name>
 - url: <URL or N/A>
 - access: <Pro/Max/Team/Enterprise/Public/Subscription>
-- specialists: <comma-separated list of specialist names>
+- specialists: <work types: light, build, media, security>
 - verified: yes / no / needs-research
 - last_checked: <YYYY-MM-DD>
 - test_reference: <command or doc-citation that proves this works — REQUIRED if verified: yes>
@@ -28,7 +27,7 @@ Every entry in this catalog uses this shape:
 ### Capsource availability vocabulary
 
 This catalog's `verified:` field is for human-readable API/CLI/MCP entries. The
-machine-readable per-specialist source (`model-lanes/specialist-lane-capabilities.v1.json`)
+machine-readable source per work type (`model-lanes/specialist-lane-capabilities.v1.json`)
 uses a separate `availability` field, defined authoritatively in
 `scripts/python/specialist_capability_source.py` (`AVAILABILITY_SEMANTICS`). The
 Wave 1 registry-accuracy pass (2026-07-26) split the old catch-all `uninstalled`
@@ -77,16 +76,16 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude --effort {low,medium,high,xhigh,max}
 - url: N/A (CLI flag)
 - access: Max
-- specialists: all claude-pane specialists (chrono, security, sysmgmt panes)
+- specialists: all four work types on the Claude lane
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `env -u ANTHROPIC_API_KEY claude --effort xhigh -p "echo test"` returned exit 0 with successful prompt completion (model produced an "★ Insight" block)
-- notes: Reasoning-effort selector. `xhigh` and `max` reserved for hardest specialist work; `medium` is sane default for routine.
+- notes: Reasoning-effort selector. `xhigh` and `max` reserved for hardest work; `medium` is sane default for routine.
 
 ### claude --model <model>
 - url: N/A (CLI flag)
 - access: Max
-- specialists: all claude-pane specialists
+- specialists: all four work types on the Claude lane
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `env -u ANTHROPIC_API_KEY claude --model opus -p "ok"` returned exit 0 with model output
@@ -95,7 +94,7 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude --mcp-config <configs...>
 - url: N/A (CLI flag)
 - access: Max
-- specialists: board dispatch harness, security-lead (for per-spawn MCP scoping)
+- specialists: board dispatch harness (per-spawn MCP scoping)
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` lines describing flag accept JSON files OR JSON strings, space-separated
@@ -108,7 +107,7 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` text "Only use MCP servers from --mcp-config, ignoring all other MCP configurations"
-- notes: Pairs with `--mcp-config`. Use when a specialist must be deterministically scoped to a tool subset.
+- notes: Pairs with `--mcp-config`. Use when a worker must be deterministically scoped to a tool subset.
 
 ### claude --permission-mode {acceptEdits,auto,bypassPermissions,default,dontAsk,plan}
 - url: N/A (CLI flag)
@@ -122,7 +121,7 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude --add-dir <directories...>
 - url: N/A (CLI flag)
 - access: Max
-- specialists: any specialist that needs filesystem access outside cwd
+- specialists: any worker that needs filesystem access outside cwd
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` capture
@@ -131,11 +130,11 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude --worktree [name] (alias -w)
 - url: N/A (CLI flag)
 - access: Max
-- specialists: feature-dev, executing-plans, refactor-cleaner
+- specialists: build (feature work, plans, refactors)
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` text "Create a new git worktree for this session"
-- notes: Native worktree spawn — preferred over manual `git worktree add` for isolated specialist work.
+- notes: Native worktree spawn — preferred over manual `git worktree add` for isolated work.
 
 ### claude -p / --print
 - url: N/A (CLI flag)
@@ -149,20 +148,20 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude --append-system-prompt <prompt>
 - url: N/A (CLI flag)
 - access: Max
-- specialists: board dispatch harness (used to inject specialist identity)
+- specialists: board dispatch harness (used to inject the work type brief)
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` capture
-- notes: Core mechanism for specialist-identity injection per-spawn.
+- notes: How each worker gets its work type brief.
 
 ### claude --allowedTools / --allowed-tools <tools...>
 - url: N/A (CLI flag)
 - access: Max
-- specialists: board dispatch harness (least-privilege per role)
+- specialists: board dispatch harness (least privilege per job)
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` capture
-- notes: Restrict tool set for a launch. Pair with `--strict-mcp-config` for deterministic specialist sandboxing.
+- notes: Restrict tool set for a launch. Pair with `--strict-mcp-config` for deterministic sandboxing.
 
 ### claude --agents <json>
 - url: N/A (CLI flag)
@@ -185,7 +184,7 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude --json-schema
 - url: N/A (CLI flag)
 - access: Max
-- specialists: structured-output specialists, validators
+- specialists: structured-output workflows, validators
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` capture
@@ -194,7 +193,7 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude --from-pr
 - url: N/A (CLI flag)
 - access: Max
-- specialists: code-reviewer, ultrareview workflow
+- specialists: light (code review), ultrareview workflow
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `claude --help` capture
@@ -221,7 +220,7 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude ultrareview (subcommand, NOT a flag)
 - url: N/A (subcommand)
 - access: Max (cloud-hosted, requires auth)
-- specialists: code-reviewer (Coding)
+- specialists: light (code review)
 - verified: yes-as-subcommand
 - last_checked: 2026-05-02
 - test_reference: `claude --help` Commands block lists `ultrareview` — "Run a cloud-hosted multi-agent code review of the current branch (or a PR number / base branch) and print the findings"
@@ -230,28 +229,28 @@ Claude Code CLI flags — verified live via `claude --help` capture and targeted
 ### claude mcp / claude plugin / claude doctor / claude install / claude auth / claude agents
 - url: N/A (subcommands)
 - access: Max
-- specialists: harness-optimizer, memory-curator (audit), bootstrap helpers
+- specialists: build (harness audits), bootstrap helpers
 - verified: yes-as-subcommand
 - last_checked: 2026-05-02
 - test_reference: `claude --help` Commands block
-- notes: Management surface — generally invoked by harness scripts, not specialists directly.
+- notes: Management surface — generally invoked by harness scripts, not by workers directly.
 
 ### Claude Design (claude.ai/design)
 - url: https://claude.ai/design
 - access: Max
-- specialists: image-designer (Content-Engineer), ui-engineer (Coding)
+- specialists: build, media
 - verified: yes
 - last_checked: 2026-05-02
-- test_reference: claude.ai/design web access via Max plan
+- test_reference: claude.ai/design opened with a subscription
 - notes: Web-app surface for design generation.
 
 ### Claude Computer Use API
 - url: https://docs.anthropic.com/en/docs/build-with-claude/computer-use
 - access: API-only, metered
-- specialists: scraping-engineer (potentially)
+- specialists: build
 - verified: needs_tool
 - last_checked: 2026-07-17
-- test_reference: `TASK-2026-07-17-0300-probeclaude` found no Claude CLI flag and no live computer-use tool in the lane surface.
+- test_reference: a lane probe found no Claude CLI flag and no live computer-use tool in the lane surface.
 - notes: API-only and metered. Browser MCP verification does not establish Computer Use API access; configure and authorize a distinct API route before use.
 
 ---
@@ -263,7 +262,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex -c <key=value>
 - url: N/A (CLI flag)
 - access: Subscription (ChatGPT login)
-- specialists: all codex-pane specialists
+- specialists: all four work types on the Codex lane
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `codex --help` capture; dotted-path nested override; value parsed as TOML with literal-string fallback
@@ -272,7 +271,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex -c model_reasoning_effort=high
 - url: N/A (CLI config override)
 - access: Subscription
-- specialists: high-effort coding specialists (architect, code-reviewer)
+- specialists: build and light jobs that need high effort
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `env -u OPENAI_API_KEY codex exec -c model_reasoning_effort=high "echo test"` printed `reasoning effort: high` in startup banner and returned exit 0
@@ -281,7 +280,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex -m / --model <MODEL>
 - url: N/A (CLI flag)
 - access: Subscription
-- specialists: all codex-pane specialists
+- specialists: all four work types on the Codex lane
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `codex --help` capture
@@ -290,10 +289,10 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex -s / --sandbox <SANDBOX_MODE> {read-only,workspace-write,danger-full-access}
 - url: N/A (CLI flag)
 - access: Subscription
-- specialists: all codex-pane specialists doing file writes
+- specialists: any Codex worker that writes files
 - verified: yes
 - last_checked: 2026-07-17
-- test_reference: `TASK-2026-07-17-0305-probecodex` verified all three enum values and a live `-s read-only` run; the sandbox denied cache creation while permitting scoped reads.
+- test_reference: a lane probe verified all three enum values and a live `-s read-only` run; the sandbox denied cache creation while permitting scoped reads.
 - notes: This is the canonical Codex sandbox-policy flag entry (around this section); line 52 is a Claude MCP-config flag and is not a Codex sandbox reference. Mode selection does not waive task scope or approval gates.
 
 ### codex -a / --ask-for-approval <APPROVAL_POLICY> {untrusted,on-request,never}
@@ -303,12 +302,12 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `codex --help` enum capture
-- notes: `on-failure` is deprecated. Use `never` for fully-unattended specialist runs.
+- notes: `on-failure` is deprecated. Use `never` for fully unattended runs.
 
 ### codex --add-dir <DIR> / -C / --cd <DIR>
 - url: N/A (CLI flags)
 - access: Subscription
-- specialists: cross-directory codex specialists
+- specialists: Codex workers that need several directories
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `codex --help` capture
@@ -317,10 +316,10 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex --search
 - url: N/A (CLI flag)
 - access: Subscription
-- specialists: research, large-context-analyst (when codex is the runner)
+- specialists: light
 - verified: yes
 - last_checked: 2026-07-17
-- test_reference: `TASK-2026-07-17-0305-probecodex` ran a read-only official-source query, emitted a real `web_search` action, and returned the matching Python.org release URL.
+- test_reference: a lane probe ran a read-only official-source query, emitted a real `web_search` action, and returned the matching Python.org release URL.
 - notes: Native web search via OpenAI Responses API; verified for the scoped read route.
 
 ### codex --enable <FEATURE> / --disable <FEATURE>
@@ -344,16 +343,16 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex review
 - url: N/A (subcommand)
 - access: Subscription
-- specialists: code-reviewer
+- specialists: light (code review)
 - verified: yes-as-subcommand
 - last_checked: 2026-07-17
-- test_reference: `TASK-2026-07-17-0305-probecodex` ran a live read-only commit review and returned structured inspection events with no findings.
+- test_reference: a lane probe ran a live read-only commit review and returned structured inspection events with no findings.
 - notes: Native code-review subcommand. It is a mechanics overlay, not a substitute for an independent reviewer. Current parser caveat: `--commit SHA` plus a custom prompt is rejected, so commit-target review must omit custom instructions.
 
 ### codex mcp / codex mcp-server
 - url: N/A (subcommands)
 - access: Subscription
-- specialists: harness-optimizer (audit), bootstrap helpers
+- specialists: build (harness audits), bootstrap helpers
 - verified: yes-as-subcommand
 - last_checked: 2026-05-02
 - test_reference: `codex --help` Commands block; `codex mcp-server` = "Start Codex as an MCP server (stdio)"
@@ -362,7 +361,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex plugin
 - url: N/A (subcommand)
 - access: Subscription
-- specialists: harness-optimizer
+- specialists: build
 - verified: yes-as-subcommand
 - last_checked: 2026-05-02
 - test_reference: `codex --help` Commands block "Manage Codex plugins"
@@ -371,7 +370,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex resume / codex fork
 - url: N/A (subcommands)
 - access: Subscription
-- specialists: any codex specialist resuming a long-running task
+- specialists: any Codex worker resuming a long task
 - verified: yes-as-subcommand
 - last_checked: 2026-05-02
 - test_reference: `codex --help` Commands block (session continuation)
@@ -380,16 +379,16 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### codex sandbox
 - url: N/A (subcommand)
 - access: Subscription
-- specialists: bounty-sandbox-provision workflows
+- specialists: security (sandbox provisioning)
 - verified: partial
 - last_checked: 2026-07-17
-- test_reference: `TASK-2026-07-17-0305-probecodex` verified the wrapper schema, but a smoke test failed closed because the active configuration has no required permissions profile.
+- test_reference: a lane probe verified the wrapper schema, but a smoke test failed closed because the active configuration has no required permissions profile.
 - notes: Wrapper existence is verified; enforcement is not. Configure a named permissions profile and run a denial smoke before relying on this route. The top-level `codex -s/--sandbox` runner control is independently verified above.
 
 ### codex --oss / --local-provider {lmstudio,ollama}
 - url: N/A (CLI flag)
 - access: Public (local provider)
-- specialists: local-model-experiment-flow specialists
+- specialists: local model experiments
 - verified: yes
 - last_checked: 2026-05-02
 - test_reference: `codex --help` capture
@@ -417,7 +416,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 ### Codex native macOS computer use
 - url: https://platform.openai.com/docs/guides/computer-use
 - access: API/Plus tier (uncertain)
-- specialists: test-engineer (potential)
+- specialists: build
 - verified: needs-research
 - last_checked: 2026-05-02
 - research_task: verify access path from codex CLI; is computer use a CLI surface or API-only?
@@ -425,7 +424,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 
 ### OpenAI direct API credential
 - access: Metered direct API; separate from Codex subscription authentication
-- specialists: ai-engineer only under an explicitly budgeted provider route
+- specialists: build, only under an explicitly budgeted provider route
 - verified: partial — requires `OPENAI_API_KEY`; no provider request has been made
 - last_checked: 2026-07-21
 - test_reference: name-only credential check (2026-07-21); no value printed, no provider request
@@ -437,7 +436,7 @@ Codex CLI flags — verified live via `codex --help` capture and targeted live-f
 
 ### Gemini direct API credential
 - access: Metered direct API; separate from the `agy` lane's personal OAuth
-- specialists: ai-engineer and approved media wrappers only
+- specialists: build and approved media wrappers only
 - verified: partial — requires `GEMINI_API_KEY` or `GOOGLE_API_KEY`; no provider request has been made
 - last_checked: 2026-07-21
 - test_reference: name-only credential check (2026-07-21); no value printed, no provider request
@@ -452,14 +451,14 @@ reported version 1.1.23 and the help command exited 0.
 ### agy --model <model>
 - url: N/A (CLI flag)
 - access: Personal OAuth
-- specialists: all gemini-lane specialists
+- specialists: all four work types on the Gemini lane
 - verified: yes-as-flag
 - last_checked: 2026-09-01
 - test_reference: `agy--help@2026-09-01:exit-0`
 - notes: The board passes the literal `model_id` owned by [the profile registry](registries/profiles.tsv). The historical verification above proves the flag, not access to every model.
 
-**Configured routing:** Gemini 4 “Argon” is bound in configuration as the standard
-`gemini` model via profiles `gemini.argon.high` and `gemini.argon.medium` in
+**Configured routing:** Gemini 4 “Neon” is bound in configuration as the standard
+`gemini` model via profiles `gemini.neon.high` and `gemini.neon.medium` in
 [the profile registry](registries/profiles.tsv). A configured binding does not
 establish provider entitlement or role performance. Consult the
 [official Antigravity CLI reference](https://antigravity.google/docs/cli/reference/)
@@ -551,7 +550,7 @@ Configuration alone cannot qualify Argon.
 ### agy mcp {add,remove,list,enable,disable}
 - url: N/A (subcommand)
 - access: Personal OAuth
-- specialists: harness-optimizer
+- specialists: build
 - verified: yes-as-subcommand
 - last_checked: 2026-09-01
 - test_reference: `agy--help@2026-09-01:exit-0`
@@ -560,7 +559,7 @@ Configuration alone cannot qualify Argon.
 ### agy agent / agents
 - url: N/A (subcommand)
 - access: Personal OAuth
-- specialists: harness-optimizer
+- specialists: build
 - verified: yes-as-subcommand
 - last_checked: 2026-09-01
 - test_reference: `agy--help@2026-09-01:exit-0`
@@ -569,7 +568,7 @@ Configuration alone cannot qualify Argon.
 ### agy plugin / plugins
 - url: N/A (subcommand)
 - access: Personal OAuth
-- specialists: harness-optimizer
+- specialists: build
 - verified: yes-as-subcommand
 - last_checked: 2026-09-01
 - test_reference: `agy--help@2026-09-01:exit-0`
@@ -578,7 +577,7 @@ Configuration alone cannot qualify Argon.
 ### Nano Banana Pro / Nano Banana 2
 - url: https://aistudio.google.com (likely)
 - access: Subscription (uncertain)
-- specialists: image-designer (potential)
+- specialists: media
 - verified: needs-research
 - last_checked: 2026-05-02
 - research_task: identify whether accessed through an `agy` plugin, Google AI Studio web, or a direct API
@@ -587,7 +586,7 @@ Configuration alone cannot qualify Argon.
 ### Veo 3
 - url: https://veo.google
 - access: Subscription (uncertain)
-- specialists: video-director (video)
+- specialists: media
 - verified: needs-research
 - last_checked: 2026-05-02
 - research_task: identify access path — agy plugin vs API vs web only
@@ -596,7 +595,7 @@ Configuration alone cannot qualify Argon.
 ### Imagen
 - url: https://imagen.research.google
 - access: Subscription (uncertain)
-- specialists: image-designer
+- specialists: media
 - verified: needs-research
 - last_checked: 2026-05-02
 - research_task: identify access path
@@ -605,11 +604,11 @@ Configuration alone cannot qualify Argon.
 ### Google Search grounding
 - url: N/A (model-side)
 - access: Subscription (likely implicit per model)
-- specialists: research
+- specialists: light
 - verified: yes
 - last_checked: 2026-09-02
 - research_task: none
-- notes: Implicit and live, no flag or tool declaration required. Board receipt TASK-2026-09-02-1424-452e7ff5e0b358d5 (`research` on `gemini-3.8-flash-high`): a grounded query returned a September 1 2026 news item with real `vertexaisearch` citations, and an undeclared-capability probe in the same run failed closed. Critical for content-pane research after Hybrid Path A omits chrono-research-arsenal on gemini.
+- notes: Implicit and live, no flag or tool declaration required. Board probe on `gemini-3.8-flash-high`: a grounded query returned a September 1 2026 news item with real `vertexaisearch` citations, and an undeclared-capability probe in the same run failed closed. The Gemini lane's route for research with sources.
 
 ### Jules (Google coding agent)
 - url: https://jules.google
@@ -623,7 +622,7 @@ Configuration alone cannot qualify Argon.
 ### Flow (Google video tool)
 - url: https://flow.google
 - access: Subscription (uncertain)
-- specialists: video-director (video)
+- specialists: media
 - verified: needs-research
 - last_checked: 2026-05-02
 - research_task: investigate scope and integration paths
@@ -632,7 +631,7 @@ Configuration alone cannot qualify Argon.
 ### NotebookLM
 - url: https://notebooklm.google
 - access: Subscription
-- specialists: research, large-context-analyst (potential)
+- specialists: light
 - verified: needs-research
 - last_checked: 2026-05-02
 - research_task: investigate programmatic access path (CLI / API / web only)
@@ -654,16 +653,16 @@ Configuration alone cannot qualify Argon.
 ### xAI direct chat/reasoning (requested `grok-4-fast` alias)
 - url: https://api.x.ai/v1/chat/completions
 - access: API (XAI_API_KEY)
-- specialists: large-context-analyst, long-context fan-out
+- specialists: light (long-context fan-out)
 - verified: yes for direct text/reasoning transport; partial for vision and exact-model pinning
 - last_checked: 2026-07-17
-- test_reference: `TASK-2026-07-17-0310-probemetered` made one bounded direct chat-completions call: HTTP 200, requested `grok-4-fast`, returned `grok-4.3`, with visible text plus reasoning-token telemetry.
+- test_reference: one bounded direct chat-completions call: HTTP 200, requested `grok-4-fast`, returned `grok-4.3`, with visible text plus reasoning-token telemetry.
 - notes: Direct chat/reasoning is verified only under the registry metered guard. Vision was not probed, and this call used zero sources. The requested alias remapped and must not be treated as exact-model pinning.
 
 ### Grok-X integration
 - url: https://x.ai
 - access: API
-- specialists: research (potential)
+- specialists: light
 - verified: needs-research
 - last_checked: 2026-05-02
 - research_task: investigate full integration surface
@@ -671,12 +670,12 @@ Configuration alone cannot qualify Argon.
 
 ### grok CLI (board lane)
 - url: https://x.ai
-- access: API (`XAI_API_KEY`; `auth_policy=xai-api-key-only` in `model-lanes/lane-capabilities.tsv`)
-- specialists: smokey (primary), research and bounty-researcher (escalate), plus backup/review routes in `shared/specialist-runtime-map.tsv`
-- verified: yes for CLI binary and board-lane declaration; live per-server MCP connection status not re-probed in this session
-- last_checked: 2026-10-26 (`grok --version` → `1.0.44`); historical full-surface probe `2026-09-01:grok-1.0.5:inspect-289skills+28agents+15mcps+imagine:exit-0`
-- test_reference: `model-lanes/lane-capabilities.tsv` (`grok` row: `cli=grok`, `auth_policy=xai-api-key-only`, 15 declared MCPs); `bin/board-supervisor.sh` launches `grok` with `--disable-web-search`
-- notes: First-class board lane (`to_model: grok`). The board launch requires an xAI API key. Its `--disable-web-search` flag disables general web retrieval while native `x_keyword_search` and `x_thread_fetch` remain available; `shared/routing.md` § Grok board launch constraints owns the boundary and probe provenance.
+- access: SuperGrok CLI sign-in (`auth_policy=subscription-drop-provider-keys` in `model-lanes/lane-capabilities.tsv`); no `XAI_API_KEY` in board workers
+- specialists: light (what people say on X, quick checks with sources); other routes in `shared/specialist-runtime-map.tsv`
+- verified: partial. A key-free request worked on the host; check board inference and native X search on yours
+- last_checked: 2026-11-28; a host request returned "ok" from `grok-4.7-build` while `grok models` reported unauthenticated.
+- test_reference: `model-lanes/lane-capabilities.tsv` (`grok` row: `cli=grok`, `auth_policy=subscription-drop-provider-keys`, 15 declared MCPs); `bin/board-supervisor.sh` launches `grok` with `--disable-web-search`
+- notes: First-class board lane (`to_model: grok`). [shared/routing.md § Grok board launch constraints](routing.md#3-lanes-models-and-capability-fit) owns admission and authentication policy. `models` is not a sign-in signal; missing, expired or rejected sessions fail at the first request with no key fallback. chrono-media-studio's separate xAI routes require a key and are unavailable in a Grok worker.
 
 ---
 
@@ -688,7 +687,7 @@ Configuration alone cannot qualify Argon.
 - specialists: cost-sensitive fan-out, contrarian model voice
 - verified: yes for direct text-completion transport; partial for coding/reasoning quality
 - last_checked: 2026-07-17
-- test_reference: `TASK-2026-07-17-0310-probemetered` made one bounded direct chat-completions call: HTTP 200, requested `deepseek-chat`, returned `deepseek-v4-flash`, one completion token and nine total tokens.
+- test_reference: one bounded direct chat-completions call: HTTP 200, requested `deepseek-chat`, returned `deepseek-v4-flash`, one completion token and nine total tokens.
 - notes: The direct API text route works under the registry metered guard. A Chrono MCP wrapper remains absent, and representative coding/reasoning quality and price are unbenchmarked; do not infer either from the transport smoke.
 
 ---
@@ -698,7 +697,7 @@ Configuration alone cannot qualify Argon.
 ### ElevenLabs MCP — Scribe transcription, TTS, sound effects, music composition, voice cloning
 - url: https://elevenlabs.io
 - access: API (ELEVENLABS_API_KEY)
-- specialists: voice-narrator, music-composer, sound-designer
+- specialists: media
 - verified: yes for Claude child MCP; not exposed through the current Gemini `chrono-media-studio` wrapper
 - last_checked: 2026-05-02
 - test_reference: `claude mcp list` shows `plugin:chrono-media-studio:elevenlabs` ✓ Connected via `uvx elevenlabs-mcp` (Capability Inventory)
@@ -711,30 +710,28 @@ Configuration alone cannot qualify Argon.
 ### Higgsfield MCP — image/video generation
 - url: https://higgsfield.ai
 - access: hosted HTTP MCP with OAuth on first use; there is no `HIGGSFIELD_API_KEY` path
-- specialists: image-designer, video-director (image/video)
-- verified: wired-pending-relaunch, then pending-operator-oauth; not connected/live
-- last_checked: 2026-07-21 from `model-lanes/claude` under the launch-prefix environment
-- test_reference: before the fix, `claude mcp list` omitted both media-studio and Higgsfield, and `claude mcp get chrono-media-studio` returned `No MCP server named "chrono-media-studio"`; `claude plugin list --json --available` showed `chrono-media-studio@claude-vibe-squad` available but not installed while the enabled map carried the stale `chrono-content-engineer@claude-vibe-squad` ID
-- review_probe: after relaunch, Claude reviewer must run current `claude mcp list`; Higgsfield is expected to report `Needs authentication` until the operator runs `cd ${VAULT_ROOT}/model-lanes/claude && env -u ANTHROPIC_API_KEY -u GEMINI_API_KEY -u GOOGLE_API_KEY claude --plugin-dir ${VAULT_ROOT}/plugins/chrono-media-studio mcp login 'plugin:chrono-media-studio:higgsfield'`. Then run one harmless non-generation discovery call. Do not promote raw generation from that probe.
-- notes: the Claude launcher now passes `--plugin-dir ${VAULT_ROOT}/plugins/chrono-media-studio`, and `model-lanes/claude/.claude/settings.json` enables the correct project plugin ID. The manifest already used `${CLAUDE_PLUGIN_ROOT}` absolute paths, and the launch prefix does not change `HOME` or `CLAUDE_CONFIG_DIR`, so neither the relative-path trap nor a split OAuth cache caused the absence. An explicit no-generation load probe connected the local wrapper and ElevenLabs while returning exactly `! Needs authentication` for Higgsfield. No paid generation call was made, and there is no `HIGGSFIELD_API_KEY` path. Specialists must not cite the raw child MCP until the Claude-side post-OAuth probe succeeds.
+- specialists: media
+- verified: pending the operator's own OAuth login; not live before that
+- last_checked: 2026-07-21
+- test_reference: `claude mcp list` reports `Needs authentication` for Higgsfield until the operator logs in
+- review_probe: the operator runs `cd ${VAULT_ROOT}/model-lanes/claude && env -u ANTHROPIC_API_KEY -u GEMINI_API_KEY -u GOOGLE_API_KEY claude --plugin-dir ${VAULT_ROOT}/plugins/chrono-media-studio mcp login 'plugin:chrono-media-studio:higgsfield'`. Then make one harmless call that generates nothing. That probe does not clear generation.
+- notes: the Claude launcher passes `--plugin-dir ${VAULT_ROOT}/plugins/chrono-media-studio`, and `model-lanes/claude/.claude/settings.json` enables the plugin. Workers must not cite the raw child MCP until the probe after the login succeeds. Generation costs credits and stays behind the `paid_media` gate.
 
 ---
 
 ## 9. chrono MCPs squad-wide
 
-Per-pane verification matrix for each chrono-* family MCP. Claude pane verification is post-2026-05-03 tilde-fix (see the private incident record for that date).
+Verification per lane for each chrono-* family MCP.
 
 ### chrono-vault MCP
 - purpose: durable memory across model leads — `record`/`recall` over the markdown vault. (Formerly described as "KG read/write"; the in-repo KG SQLite store is retired, see the `chrono-kg MCP` entry below.)
-- specialists: brand-voice (Content), memory-curator (SysMgmt), memory-curator (SysMgmt), all model leads' memory.md persistence
+- specialists: Chrono; a worker only when its packet turns memory on
 - verified per pane:
-  - chrono pane (claude): yes — test_reference: `claude mcp list` post-2026-05-03 tilde-fix shows ✓ Connected
-  - security pane (claude): yes — same (claude global config)
-  - sysmgmt pane (claude): yes — same
-  - coding pane (codex): yes — `codex mcp list` shows enabled in chrono-* config (ENV: CHRONO_VAULT_ROOT, OBSIDIAN_REST_API_KEY, OBSIDIAN_VAULT_ROOT)
-  - content lane (gemini via agy): declared in `model-lanes/lane-capabilities.tsv`; current live connection status requires an `agy mcp list` probe
-  - grok lane (grok): declared in `model-lanes/lane-capabilities.tsv` (historical receipt `2026-09-01:grok-1.0.5:inspect-289skills+28agents+15mcps+imagine:exit-0`; current live connection status not re-probed)
-- last_checked: 2026-05-03 for claude panes; 2026-05-02 for codex; Gemini and Grok declarations reconciled 2026-09-01, live connection status not re-probed
+  - claude lane: yes — test_reference: `claude mcp list` shows ✓ Connected
+  - codex lane: yes — `codex mcp list` shows enabled in chrono-* config (ENV: CHRONO_VAULT_ROOT, OBSIDIAN_REST_API_KEY, OBSIDIAN_VAULT_ROOT)
+  - gemini lane (agy): declared in `model-lanes/lane-capabilities.tsv`; current live connection status requires an `agy mcp list` probe
+  - grok lane: declared in `model-lanes/lane-capabilities.tsv`; connection not probed
+- last_checked: 2026-05-03 for claude; 2026-05-02 for codex; Gemini and Grok declarations reconciled 2026-09-01, live connection status not re-probed
 
 ### chrono-kg MCP
 - status: live compatibility namespace backed by `chrono-vault`; no SQLite state remains
@@ -745,13 +742,11 @@ Per-pane verification matrix for each chrono-* family MCP. Claude pane verificat
 ### chrono-obsidian MCP
 - purpose: legacy read-only alias of `chrono-vault` (`plugins/chrono-vault/mcp_server.py --namespace obsidian`) exposing `vault_list`, `vault_get`, and `vault_search` for human-only browsing; no publish path exists here (typed durable-memory notes use `chrono-vault:record`, and arbitrary Markdown publishing is supplied by neither this alias nor `record`)
 - verified per pane:
-  - chrono pane (claude): yes — test_reference: `claude mcp list` post-2026-05-03 tilde-fix shows ✓ Connected
-  - security pane (claude): yes — same
-  - sysmgmt pane (claude): yes — same
-  - coding pane (codex): yes — `codex mcp list` shows enabled (ENV: OBSIDIAN_REST_API_KEY, OBSIDIAN_VAULT_ROOT)
-  - content lane (gemini via agy): declared in `model-lanes/lane-capabilities.tsv` (historical 2026-05-02 inventory noted absent before post-Task 6 configuration; not named in the 2026-09-02 `agy` MCP-list receipt; current live connection status not re-probed)
-  - grok lane (grok): declared in `model-lanes/lane-capabilities.tsv` (historical receipt `2026-09-01:grok-1.0.5:inspect-289skills+28agents+15mcps+imagine:exit-0`; current live connection status not re-probed)
-- last_checked: 2026-05-03 for claude panes; 2026-05-02 for codex; Gemini and Grok declarations checked 2026-10-26 (live status not re-probed)
+  - claude lane: yes — test_reference: `claude mcp list` shows ✓ Connected
+  - codex lane: yes — `codex mcp list` shows enabled (ENV: OBSIDIAN_REST_API_KEY, OBSIDIAN_VAULT_ROOT)
+  - gemini lane (agy): declared in `model-lanes/lane-capabilities.tsv`; connection not probed
+  - grok lane: declared in `model-lanes/lane-capabilities.tsv`; connection not probed
+- last_checked: 2026-05-03 for claude; 2026-05-02 for codex; Gemini and Grok declarations checked 2026-10-26 (live status not re-probed)
 
 ### chrono-catalog MCP (retired/removed)
 - status: retired 2026-07-14 — the plugin registration was removed because the namespace was never implemented and crashed at startup
@@ -759,68 +754,60 @@ Per-pane verification matrix for each chrono-* family MCP. Claude pane verificat
 
 ### chrono-research-arsenal MCP
 - purpose: Current live research wrapper exposing `arxiv_search` (`e.g. category + query -> paper metadata/abstracts`). Brave, Apify, and Serper are separately verified metered direct-API routes; they are not wrapper operations and still require task budgets.
-- specialists: research, scout, large-context-analyst, data-extraction-engineer
+- specialists: light, build, security
 - verified per pane:
-  - chrono pane (claude): yes — wrapper registered; verified live: `arxiv_search`.
-  - security pane (claude): yes — same
-  - sysmgmt pane (claude): yes — same
-  - coding pane (codex): yes — registered (`arxiv_search`).
-  - content pane (gemini): yes — live runtime probe 2026-07-15 confirmed `arxiv_search`.
-  - grok lane (grok): declared in `model-lanes/lane-capabilities.tsv` (historical receipt `2026-09-01:grok-1.0.5:inspect-289skills+28agents+15mcps+imagine:exit-0`; current live connection status not re-probed)
+  - claude lane: yes — wrapper registered; verified live: `arxiv_search`.
+  - codex lane: yes — registered (`arxiv_search`).
+  - gemini lane: yes — live runtime probe 2026-07-15 confirmed `arxiv_search`.
+  - grok lane: declared in `model-lanes/lane-capabilities.tsv`; connection not probed
 - last_checked: 2026-07-21
 - test_reference: `arxiv_search` live handshake and paper-query verification across Claude, Codex, and Gemini
 
 ### chrono-media-studio MCP
 - purpose: Current live content/media wrapper exposing `generate_image`, `generate_video`, `generate_audio`, and `openai_auth_diagnostic` (non-generating OpenAI auth probe). Provider-specific child routes such as ElevenLabs and Higgsfield are separate surfaces unless the active lane schema exposes them.
 - route: OpenAI images default to a subscription-backed CLI route (`openai_route="codex"`); the API-key route is opt-in (`openai_route="api"`). Gemini images use the agy CLI; xAI images and video providers use API routes. The wrapper retains its `metered` classification and `paid_media` gate; route selection does not authorize provider spend.
-- specialists: image-designer, video-director, video-editor, music-composer, sound-designer, voice-narrator
+- specialists: media
 - verified per pane:
-  - chrono pane (claude): wired-pending-relaunch — correct `chrono-media-studio@claude-vibe-squad` project enablement is now present; post-relaunch connection receipt required
-  - security pane (claude): wired-pending-relaunch — same shared Claude plugin/config context
-  - sysmgmt pane (claude): wired-pending-relaunch — same shared Claude plugin/config context
-  - coding pane (codex): yes — registered; wrapper tools must be verified with `tools/list`
-  - content pane (gemini): yes — wrapper registered; current wrapper tools are `generate_image`, `generate_video`, `generate_audio`, `openai_auth_diagnostic`; do not request ElevenLabs child tools from Gemini unless the lane schema exposes them
-  - grok lane (grok): declared in `model-lanes/lane-capabilities.tsv` (historical receipt `2026-09-01:grok-1.0.5:inspect-289skills+28agents+15mcps+imagine:exit-0`; current live connection status not re-probed)
+  - claude lane: wired-pending-relaunch — correct `chrono-media-studio@claude-vibe-squad` project enablement is now present; post-relaunch connection receipt required
+  - codex lane: yes — registered; wrapper tools must be verified with `tools/list`
+  - gemini lane: yes — wrapper registered; current wrapper tools are `generate_image`, `generate_video`, `generate_audio`, `openai_auth_diagnostic`; do not request ElevenLabs child tools from Gemini unless the lane schema exposes them
+  - grok lane: declared in `model-lanes/lane-capabilities.tsv`; connection not probed
 - last_checked: 2026-07-21 for Claude-lane plugin diagnosis and project enablement; not yet post-relaunch verified
 
 ### Codex Sites connector
 - purpose: Authenticated site inventory and, only under separate delivery gates, site/version/deployment operations
-- specialists: frontend-engineer, devops-engineer
+- specialists: build
 - verified: yes for the Codex-session list plane only
 - last_checked: 2026-07-21
-- test_reference: bounded read-only list-plane call; linked-account results are operator-local evidence and are not recorded in the public catalog
-- notes: No resource existed to prove get/read, and no create/save/deploy mutation was attempted. Public deployment remains behind `public_release` and `production_mutation` gates; the list-plane receipt does not authorize it.
+- test_reference: bounded read-only list-plane call; account results are not recorded here
+- notes: Get and read are unproven; no create, save or deploy was tried. Public deployment remains behind `public_release` and `production_mutation` gates; the list-plane receipt does not authorize it.
 
 ### chrono-recon MCP
 - purpose: OSINT recon — DNS, WHOIS, crt.sh certificate enumeration, Wayback snapshots, GitHub leaked-secrets search. Tools: `dns_enumerate_tool`, `whois_lookup_tool`, `crt_sh_certificates_tool`, `wayback_snapshots_tool`, `github_leaked_secrets_tool`.
-- specialists: scout, security-analyst, exploit-developer
+- specialists: security
 - verified per pane:
-  - chrono pane (claude): yes — `claude mcp list` shows `plugin:chrono-recon:chrono-recon` ✓ Connected (loaded via the `claude-vibe-squad` plugin marketplace, not the `settings.json` `mcpServers` block)
-  - security pane (claude): yes — same (claude global config)
-  - sysmgmt pane (claude): yes — same
-  - coding pane (codex): yes — `codex mcp list` shows `chrono-recon` enabled (ENV: GH_TOKEN)
-  - content lane (gemini via agy): yes — historical probe receipt `2026-09-02:agy-1.1.23:mcp-list-sequential-thinking+chrono-recon:exit-0`; current live connection not re-probed
-  - grok lane (grok): declared in `model-lanes/lane-capabilities.tsv` (historical receipt `2026-09-01:grok-1.0.5:inspect-289skills+28agents+15mcps+imagine:exit-0`; current live connection status not re-probed)
+  - claude lane: yes — `claude mcp list` shows `plugin:chrono-recon:chrono-recon` ✓ Connected (loaded via the `claude-vibe-squad` plugin marketplace, not the `settings.json` `mcpServers` block)
+  - codex lane: yes — `codex mcp list` shows `chrono-recon` enabled (ENV: GH_TOKEN)
+  - gemini lane (agy): yes — historical probe receipt `2026-09-02:agy-1.1.23:mcp-list-sequential-thinking+chrono-recon:exit-0`; current live connection not re-probed
+  - grok lane: declared in `model-lanes/lane-capabilities.tsv`; connection not probed
 - last_checked: 2026-07-12 — live re-verified on all 3 subscription model CLIs; 5 tools returned by a `tools/list` handshake
-- notes: Recon-only (no active scanning). `github_leaked_secrets_tool` requires a valid `GH_TOKEN` in the lane env. Cited in `scout` / `security-analyst` / `exploit-developer` `preferred_tools`.
+- notes: Recon-only (no active scanning). `github_leaked_secrets_tool` requires a valid `GH_TOKEN` in the lane env. Used by `security` work.
 
 ### sequential-thinking MCP
 - purpose: Multi-step structured reasoning tool (`sequentialthinking`)
-- specialists: any specialist doing multi-step planning, brainstorming, debugging
+- specialists: light, build, media, security
 - verified per pane:
-  - chrono pane (claude): yes — test_reference: `claude mcp list` shows `sequential-thinking` ✓ Connected via `/opt/homebrew/bin/mcp-server-sequential-thinking`
-  - security pane (claude): yes — same
-  - sysmgmt pane (claude): yes — same
-  - coding pane (codex): yes — `codex mcp list` shows enabled (stdio, npx)
-  - content lane (gemini via agy): declared in `model-lanes/lane-capabilities.tsv`; historical probe receipt `2026-09-02:agy-1.1.23:mcp-list-sequential-thinking+chrono-recon:exit-0` (supersedes 2026-05-02 absent observation; current session live connection not re-probed)
-  - grok lane (grok): declared in `model-lanes/lane-capabilities.tsv` (historical receipt `2026-09-01:grok-1.0.5:inspect-289skills+28agents+15mcps+imagine:exit-0`; current live connection status not re-probed)
+  - claude lane: yes — test_reference: `claude mcp list` shows `sequential-thinking` ✓ Connected via `/opt/homebrew/bin/mcp-server-sequential-thinking`
+  - codex lane: yes — `codex mcp list` shows enabled (stdio, npx)
+  - gemini lane (agy): declared in `model-lanes/lane-capabilities.tsv`; historical probe receipt `2026-09-02:agy-1.1.23:mcp-list-sequential-thinking+chrono-recon:exit-0` (supersedes 2026-05-02 absent observation; current session live connection not re-probed)
+  - grok lane: declared in `model-lanes/lane-capabilities.tsv`; connection not probed
 - last_checked: 2026-05-02 (claude/codex); 2026-09-02 receipt for gemini (`agy 1.1.23`); 2026-09-01 receipt for grok
 
 ---
 
 ## 9.5 Non-chrono plugin MCPs & capabilities (Claude lane)
 
-Claude Code plugins available on the `claude` / `chrono` panes. Not part of the chrono-* family; registered via `enabledPlugins`, not the chrono marketplace.
+Claude Code plugins available on the Claude lane. Not part of the chrono-* family; registered via `enabledPlugins`, not the chrono marketplace.
 
 ### Playwright and Chrome DevTools fresh-browser MCPs
 - purpose: Browser navigation, DOM/accessibility snapshots, console/network inspection, screenshots, and non-authenticated scraping in fresh isolated browser profiles.
@@ -829,21 +816,21 @@ Claude Code plugins available on the `claude` / `chrono` panes. Not part of the 
   - codex: declared browser MCP routes; follow [utility MCP setup](../docs/install/README.md#8-utility-mcps), then verify locally with `codex mcp list` and a `tools/list` handshake before claiming availability.
   - gemini: declared for the agy-backed lane in `model-lanes/lane-capabilities.tsv`; persistent `agy` MCP state requires a current live probe before connection is claimed.
 - Local verification (unverified on the reader's host): `playwright --version`; use the lane's MCP listing and a `tools/list` handshake for each configured browser MCP.
-- notes: These MCPs launch fresh profiles and do not imply access to the operator's authenticated browser session. Scout's authenticated CDP `:9222` recon stays Claude-anchored.
+- notes: These MCPs launch fresh profiles and do not imply access to the operator's authenticated browser session. Recon through the signed-in browser (CDP `:9222`) stays on the Claude lane and needs the operator's yes.
 
 ### context7 MCP
 - url: https://github.com/upstash/context7
 - access: Public (Claude Code plugin `context7@claude-plugins-official`)
-- specialists: any specialist needing current library/framework docs (e.g. ai-engineer, backend-engineer, frontend-engineer)
+- specialists: build (current library and framework docs)
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `claude mcp list` shows `plugin:context7:context7` ✓ Connected (`npx -y @upstash/context7-mcp`)
-- notes: Live docs fetch (`resolve-library-id`, `query-docs`). Claude/chrono panes only; not registered on codex/gemini.
+- notes: Live docs fetch (`resolve-library-id`, `query-docs`). Claude lane only; not registered on codex/gemini.
 
 ### ultra-research (Claude deep-research slash command)
 - url: N/A (legacy local Claude plugin; not shipped in this repository)
 - access: Local plugin; rounds call metered providers and require a separate explicit budget/confirmation gate
-- specialists: large-context-analyst (Claude handoff owner); research and bounty-researcher route deep six-round work to that role
+- specialists: light (Claude lane)
 - verified: no (legacy local plugin; failed current slash-command discovery)
 - last_checked: 2026-07-20
 - test_reference: a no-execution probe `claude --plugin-dir <plugin-dir> --tools '' ... -p '/ultra-research ...'` returned `Unknown command: /ultra-research` with zero turns/tokens/cost; `claude plugin validate <plugin-dir>` reported the missing `.claude-plugin/plugin.json`
@@ -855,60 +842,50 @@ Claude Code plugins available on the `claude` / `chrono` panes. Not part of the 
 
 ### Gmail / email triage
 - access: Claude connected app / Gmail MCP where configured
-- specialists: privacy-steward; `live_outreach` gate (`project` mode, `profile_family`: outreach)
+- specialists: light, behind the `live_outreach` gate
 - verified: partial
 - last_checked: 2026-05-02; the current live MCP audit does not catalog it
-- notes: Read/triage/draft workflows are allowed only when the active pane has verified access. Sending requires explicit per-message operator approval.
+- notes: Read/triage/draft workflows are allowed only when the active lane has verified access. Sending requires explicit per-message operator approval.
 
 ### Google Calendar / reminders / todos
 - access: Calendar/Todo MCPs where configured
-- specialists: mac-ops
+- specialists: build
 - verified: auth-pending
 - last_checked: 2026-05-02
-- notes: Specialists must return a missing-auth report instead of claiming calendar/todo writes when auth is absent.
+- notes: Workers must return a missing-auth report instead of claiming calendar/todo writes when auth is absent.
 
 ### Outreach pipeline bridge
-- access: private/local `<private-outreach-repo>`
-- specialists: research, data-extraction-engineer, privacy-steward, brand-voice, editor
+- access: a local outreach package of your own
+- specialists: light, build
 - verified: dry-run bridge only
-- last_checked: 2026-05-04 local inspection
-- test_reference: `bin/outreach-dry-run.sh` runs `python -m outreach.runner --dry-run` in the private package when present
-- notes: No live sends. Public repo must not track private lead DBs, raw emails, credentials, or operator-specific voice files.
+- last_checked: 2026-05-04
+- test_reference: `bin/outreach-dry-run.sh` runs `python -m outreach.runner --dry-run` in that package when it exists
+- notes: No live sends. Keep lead databases, raw emails, credentials and personal voice files out of this repository.
 
 ### Morning / weekly summary notifications
 - access: local markdown morning brief and terminal/status commands
-- specialists: loop-operator, memory-curator, agentops
+- specialists: Chrono
 - verified: local only
 - last_checked: 2026-05-04
 - notes: Telegram or other external notification sinks are future send-only adapters. They must not accept coding/editing commands unless separately designed and approved.
 
 ---
 
-## 11. Out-of-scope failed MCPs (separate plugin issues)
+## 11. Third-party plugin MCPs
 
-These showed `Failed to connect` in `claude mcp list` post-2026-05-03 tilde fix and are NOT chrono-* family. Specialists must NOT cite `verified: no` entries here. **Exception (audit A6, re-verified 2026-07-12): `plugin:github:github` now connects — it is `verified: yes` below and is citable on the claude lane. This resolves the `tool-catalog.md`-vs-`api-catalog.md` github contradiction.**
-
-### plugin:goodmem:goodmem
-- verified: no
-- last_checked: 2026-05-03
-- notes: separate plugin issue. Likely missing dep or upstream package issue. Worth investigating in the next compatibility pass.
+Third-party plugins outside the chrono-* family. Cite only what is `verified: yes`.
 
 ### plugin:github:github (HTTP)
-- verified: yes (re-verified 2026-07-12; the 2026-05-03 "Failed to connect" no longer reproduces)
+- verified: yes
 - last_checked: 2026-07-12
 - test_reference: `claude mcp list` shows `plugin:github:github: https://api.githubcopilot.com/mcp/ (HTTP) - ✔ Connected`
-- notes: Now connects on the claude lane — the earlier failure is resolved (github graduated out of the failed set; kept here with a resolved marker rather than moved). Availability on codex/gemini is per-lane; verify before citing off-claude.
-
-### plugin:greptile:greptile (HTTP)
-- verified: no
-- last_checked: 2026-05-03
-- notes: separate plugin issue. HTTP MCP — same root-cause class as github MCP.
+- notes: Connects on the claude lane. Availability on the other lanes differs; verify there before citing it.
 
 ---
 
 ## 12. Local Security Toolchain
 
-Local security/bounty CLIs, invoked via **Bash** (these are CLIs, not MCPs).
+Local security CLIs, invoked via **Bash** (these are CLIs, not MCPs).
 Catalog verification does not establish availability on a reader's host: install
 and verify the intended tool locally before citing it. Entries explicitly marked
 unverified below provide setup/probe commands, not installation receipts.
@@ -919,12 +896,12 @@ entitlement. Specialists may cite only entries marked `verified: yes`.
 add that directory to PATH or use an absolute path. Homebrew and uv installation
 prefixes vary by host; use `command -v <tool>` to resolve the intended executable.
 
-### Smart-contract tooling → `smart-contract-engineer`, `exploit-developer`
+### Smart-contract tooling
 
 #### forge (Foundry)
 - url: https://getfoundry.sh
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `forge --version` → `forge Version: 1.5.1-Homebrew` (/opt/homebrew/bin/forge)
@@ -933,7 +910,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### cast (Foundry)
 - url: https://getfoundry.sh
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `cast --version` → `cast Version: 1.5.1-Homebrew` (/opt/homebrew/bin/cast)
@@ -942,7 +919,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### anvil (Foundry)
 - url: https://getfoundry.sh
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `anvil --version` → `anvil Version: 1.5.1-Homebrew` (/opt/homebrew/bin/anvil)
@@ -951,7 +928,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### chisel (Foundry)
 - url: https://getfoundry.sh
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `chisel --version` → `chisel Version: 1.5.1-Homebrew` (/opt/homebrew/bin/chisel)
@@ -960,7 +937,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### slither
 - url: https://github.com/crytic/slither
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `slither --version` → `0.11.5` (`~/.local/bin/slither`)
@@ -969,7 +946,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### myth (Mythril)
 - url: https://github.com/Consensys/mythril
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-18
 - test_reference: `myth version` → `Mythril version v0.24.8` (`~/.local/bin/myth`), reproduced 2026-07-18. NOTE: version flag is `myth version`, not `--version`.
@@ -978,7 +955,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### echidna
 - url: https://github.com/crytic/echidna
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `echidna --version` → `Echidna 2.3.2` (/opt/homebrew/bin/echidna)
@@ -987,7 +964,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### medusa
 - url: https://github.com/crytic/medusa
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `medusa --version` → `medusa version 1.5.1` (/opt/homebrew/bin/medusa)
@@ -996,7 +973,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### halmos
 - url: https://github.com/a16z/halmos
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `halmos --version` → `halmos 0.3.3` (`~/.local/bin/halmos`)
@@ -1005,7 +982,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### aderyn
 - url: https://github.com/Cyfrin/aderyn
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: yes
 - install_command: `brew install cyfrin/tap/aderyn` (already installed; not redundantly reinstalled)
 - last_checked: 2026-07-18
@@ -1015,19 +992,19 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### ityfuzz (containerized, pinned Linux/amd64 build)
 - url: https://github.com/fuzzland/ityfuzz
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: no — installation and execution are unverified on the reader's host
 - install_command: download the pinned Linux/amd64 release with `curl -fL https://github.com/fuzzland/ityfuzz/releases/download/nightly-35b7f08962fdd0c2e02df7ef8a43164913d514d9/ityfuzz_nightly_linux_amd64.tar.gz -o ityfuzz_nightly_linux_amd64.tar.gz`; require `shasum -a 256 ityfuzz_nightly_linux_amd64.tar.gz` to equal `73cb7cdb8eab5341c2a61b267df83f63f7c537c2950c1aa1bdbdf15beadcb489`. Provision a compatible Linux/amd64 environment separately.
 - last_checked: unverified on the reader's host
 - test_reference: local verification command (unverified): `ityfuzz --version` inside the provisioned Linux/amd64 environment
 - notes: Use for EVM/MoveVM hybrid fuzzing and Foundry invariant campaigns only in an authorized local test environment. For a container route, use a reviewed image with `--platform linux/amd64`; authorize network and write mounts separately.
 
-### Web / recon tooling → `scout`
+### Web / recon tooling
 
 #### nuclei
 - url: https://github.com/projectdiscovery/nuclei
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `nuclei --version` → `Nuclei Engine Version: v3.8.0` (/opt/homebrew/bin/nuclei)
@@ -1036,7 +1013,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### subfinder
 - url: https://github.com/projectdiscovery/subfinder
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `subfinder --version` → `Current Version: v2.13.0` (/opt/homebrew/bin/subfinder)
@@ -1045,7 +1022,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### httpx
 - url: https://github.com/projectdiscovery/httpx
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `httpx -version` → `Current Version: v1.9.0` (/opt/homebrew/bin/httpx). NOTE: single-dash `-version`; reads stdin by default.
@@ -1054,7 +1031,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### katana
 - url: https://github.com/projectdiscovery/katana
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `katana -version` → `Current version: v1.5.0` (/opt/homebrew/bin/katana). NOTE: single-dash `-version`.
@@ -1063,7 +1040,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### naabu
 - url: https://github.com/projectdiscovery/naabu
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `naabu -version` → `Current Version: 2.5.0` (/opt/homebrew/bin/naabu). NOTE: single-dash `-version`.
@@ -1072,7 +1049,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### dnsx
 - url: https://github.com/projectdiscovery/dnsx
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `dnsx -version` → `Current Version: 1.2.3` (/opt/homebrew/bin/dnsx). NOTE: single-dash `-version`.
@@ -1081,7 +1058,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### amass
 - url: https://github.com/owasp-amass/amass
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `amass --version` → `v5.1.1` (/opt/homebrew/bin/amass)
@@ -1090,7 +1067,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### gau
 - url: https://github.com/lc/gau
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `gau --version` → `gau version: 2.2.4` (/opt/homebrew/bin/gau)
@@ -1099,16 +1076,16 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### ffuf
 - url: https://github.com/ffuf/ffuf
 - access: Public
-- specialists: scout, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `ffuf -V` → `ffuf version: 2.1.0-dev` (/opt/homebrew/bin/ffuf). NOTE: version flag is `-V`; `--version` is not defined and exits non-zero. This is a dev build, not a tagged release.
-- notes: Use for content/parameter fuzzing on an in-scope web app. (Specialist mapping is my judgment — packet didn't assign ffuf/gau explicitly.)
+- notes: Use for content/parameter fuzzing on an in-scope web app.
 
 #### waybackurls
 - url: https://github.com/tomnomnom/waybackurls
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: installed via `go install …/waybackurls@latest`; binary at `~/go/bin/waybackurls` (8.5MB, 2026-07-12). `waybackurls -h` prints usage. NOTE: no `--version` flag exists; verification is presence + runnable `-h`.
@@ -1117,29 +1094,29 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### interactsh-client
 - url: https://github.com/projectdiscovery/interactsh
 - access: Public
-- specialists: scout, exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `~/go/bin/interactsh-client -version` → `Current Version: 1.3.1` (installed via `go install` 2026-07-12)
-- notes: Use for OOB interaction detection (blind SSRF/RCE callbacks) — an *impact-demonstrating* tool, directly relevant to the retro's "prove impact, not reachability" lesson. NOT on default PATH (`~/go/bin`).
+- notes: Use for OOB interaction detection (blind SSRF/RCE callbacks) — it shows impact, not just reachability. NOT on default PATH (`~/go/bin`).
 
-### SAST / secrets / SCA → `security-analyst`
+### SAST / secrets / SCA
 
 #### semgrep
 - url: https://semgrep.dev
 - access: Public
-- specialists: security-analyst
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-18
 - test_reference: `semgrep --version` → `1.157.0` (`/opt/homebrew/bin/semgrep`); `semgrep mcp --help` → bundled MCP entry point with `stdio` and `streamable-http`, both reproduced 2026-07-18
 - notes: Use for pattern-based SAST over target source. The binary also bundles an MCP entry point (`semgrep mcp`), but no lane wires it; the guarded route through Context Protector was retired on 2026-10-27.
 
-### LLM / agent security pilots → `security-analyst`, `experimental-attacker`, `agentops`
+### LLM / agent security pilots
 
 #### promptfoo
 - url: https://github.com/promptfoo/promptfoo
 - access: Public; provider campaigns remain separately cost/data-flow gated
-- specialists: security-analyst, experimental-attacker, test-engineer
+- specialists: build, security
 - verified: no — installation and provider execution are unverified on the reader's host
 - install_command: `npm install --prefix <tool-root>/promptfoo promptfoo@0.121.19`
 - last_checked: unverified on the reader's host
@@ -1149,7 +1126,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### garak
 - url: https://github.com/NVIDIA/garak
 - access: Public; model/provider scans are separately gated
-- specialists: security-analyst, experimental-attacker
+- specialists: security
 - verified: no — installation and runtime use are unverified on the reader's host
 - install_command: a dedicated Python 3.12 venv + `uv pip install --python <venv>/bin/python 'garak==0.15.1'`
 - last_checked: unverified on the reader's host
@@ -1159,7 +1136,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### PyRIT
 - url: https://github.com/microsoft/PyRIT
 - access: Public; targets/providers remain separately gated
-- specialists: security-analyst, experimental-attacker
+- specialists: security
 - verified: no — installation and runtime use are unverified on the reader's host
 - install_command: a dedicated Python 3.12 venv + `uv pip install --python <venv>/bin/python 'pyrit==0.14.0'`
 - last_checked: unverified on the reader's host
@@ -1169,7 +1146,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### Snyk Agent Scan (`mcp-scan` lineage)
 - url: https://github.com/invariantlabs-ai/mcp-scan
 - access: Public package; current verification scans require Snyk account/token and transmit allowlisted component metadata under upstream terms
-- specialists: agentops, security-analyst, detection-engineer
+- specialists: build, security
 - verified: no — installation and runtime use are unverified on the reader's host
 - install_command: a dedicated Python 3.12 venv + `uv pip install --python <venv>/bin/python 'mcp-scan==0.4.3'`
 - last_checked: unverified on the reader's host
@@ -1179,7 +1156,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### LlamaFirewall
 - url: https://github.com/meta-llama/PurpleLlama/tree/main/LlamaFirewall
 - access: Public framework; PromptGuard models require separate Hugging Face access/download and AlignmentCheck requires provider configuration
-- specialists: agentops, detection-engineer, security-analyst
+- specialists: build, security
 - verified: no — installation and runtime use are unverified on the reader's host
 - install_command: a dedicated Python 3.12 venv + `uv pip install --python <venv>/bin/python 'git+https://github.com/meta-llama/PurpleLlama.git@b71c6350a2acf2fb62c2328a734cbf440ecac386#subdirectory=LlamaFirewall'`
 - last_checked: unverified on the reader's host
@@ -1189,7 +1166,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### Heimdall-rs
 - url: https://github.com/Jon-Becker/heimdall-rs
 - access: Public
-- specialists: reverse-engineer, exploit-developer, smart-contract-engineer
+- specialists: security
 - verified: no — installation and execution are unverified on the reader's host
 - install_command: choose an official HTTPS release asset matching the target platform and verify its published checksum before execution; never use the unencrypted-HTTP bootstrap
 - last_checked: unverified on the reader's host
@@ -1199,7 +1176,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### radare2
 - url: https://rada.re/n/
 - access: Public, local CLI
-- specialists: reverse-engineer, exploit-developer
+- specialists: security
 - verified: yes for local static binary analysis
 - install_command: Homebrew-managed `/opt/homebrew/bin/radare2` (alias `/opt/homebrew/bin/r2`)
 - last_checked: 2026-07-21
@@ -1209,7 +1186,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### GDB
 - url: https://sourceware.org/gdb/
 - access: Public, local CLI
-- specialists: reverse-engineer, exploit-developer, systems-engineer
+- specialists: build, security
 - verified: partial — installed and able to parse a thin Mach-O, but target execution is not live on this host
 - install_command: Homebrew-managed `/opt/homebrew/bin/gdb`
 - last_checked: 2026-07-21
@@ -1218,7 +1195,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 
 #### Ghidra / binwalk / QEMU
 - access: Public projects; binwalk and QEMU not installed on this host
-- specialists: reverse-engineer, exploit-developer, systems-engineer
+- specialists: build, security
 - verified: no
 - last_checked: 2026-07-26
 - test_reference: `command -v binwalk qemu qemu-system-aarch64 qemu-system-x86_64` returned no executable (re-probed 2026-07-26). **Ghidra is no longer part of this gap** — it was installed 2026-07-26 (Wave 3) and has its own `verified: yes` entry, *ghidra (ghidraRun / analyzeHeadless)*, below.
@@ -1227,7 +1204,7 @@ prefixes vary by host; use `command -v <tool>` to resolve the intended executabl
 #### Kontrol
 - url: https://github.com/runtimeverification/kontrol
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: no — prerequisites and execution are unverified on the reader's host
 - install_command: provision Nix and the official `kup` installer at commit `2e3469d16437a2abe639e59123e1a25037ca205b`, then install the intended Kontrol release `v1.0.255` following its official instructions under an approved provisioning plan
 - last_checked: unverified on the reader's host
@@ -1242,19 +1219,19 @@ The Google Model Armor gateway once staged alongside them was removed earlier:
 
 #### Google Model Armor gateway (removed/disabled)
 - url: https://docs.cloud.google.com/model-armor
-- access: N/A (removed 2026-08-10 by operator decision, commit `e63ed567`)
-- specialists: security-analyst, agentops
+- access: N/A (removed 2026-08-10)
+- specialists: build, security
 - verified: no
-- last_checked: 2026-10-26 (removed 2026-08-10, commit `e63ed567`)
-- test_reference: Removed in commit `e63ed567` (2026-08-10): `plugins/security-mcp-stack/held-modelarmor.json` was deleted and `plugins/security-mcp-stack/validate_staged.py` no longer defines or checks any Model Armor contract (historical snapshot: 2026-07-19 staged contract only)
-- notes: Integration disabled and removed by operator decision on 2026-08-10 (`e63ed567`). There is no active configuration contract and no current credential-provisioning ask.
+- last_checked: 2026-10-26
+- test_reference: Removed 2026-08-10: `plugins/security-mcp-stack/held-modelarmor.json` was deleted and `plugins/security-mcp-stack/validate_staged.py` no longer defines or checks any Model Armor contract (historical snapshot: 2026-07-19 staged contract only)
+- notes: Integration removed on 2026-08-10. There is no active configuration contract and no current credential-provisioning ask.
 
-### Dependency and secret scanning → `security-analyst`
+### Dependency and secret scanning
 
 #### osv-scanner
 - url: https://github.com/google/osv-scanner
 - access: Public
-- specialists: security-analyst
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `osv-scanner --version` → `osv-scanner version: 2.3.5` (/opt/homebrew/bin/osv-scanner)
@@ -1263,7 +1240,7 @@ The Google Model Armor gateway once staged alongside them was removed earlier:
 #### gitleaks
 - url: https://github.com/gitleaks/gitleaks
 - access: Public
-- specialists: security-analyst
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `gitleaks version` → `gitleaks version 8.30.1` (/opt/homebrew/bin/gitleaks)
@@ -1272,7 +1249,7 @@ The Google Model Armor gateway once staged alongside them was removed earlier:
 #### trufflehog
 - url: https://github.com/trufflesecurity/trufflehog
 - access: Public
-- specialists: security-analyst
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `trufflehog --version` → `trufflehog 3.95.1` (/opt/homebrew/bin/trufflehog)
@@ -1281,40 +1258,40 @@ The Google Model Armor gateway once staged alongside them was removed earlier:
 #### trivy
 - url: https://github.com/aquasecurity/trivy
 - access: Public
-- specialists: security-analyst
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `trivy --version` → `Version: 0.72.0` (/opt/homebrew/bin/trivy; installed via `brew install trivy` 2026-07-12)
 - notes: Use for container/filesystem/IaC vulnerability + misconfig scanning.
 
-### Active scanners (installed) → scout, security-analyst, exploit-developer
+### Active scanners (installed)
 
-Installed and runnable high-blast-radius active tools. Usable for authorized bounty work with **no per-use operator approval required**, but scope-gated in each entry's notes: run only against explicitly in-scope targets per the program's rules of engagement.
+Active scanners send attack traffic. **Before the first active scan of a system that is not the operator's own, the operator must say yes to that program or target; a yes for one does not cover the next.** Being installed or in scope is not that yes. After it, stay inside the listed in-scope targets, the program's rules on automated scanning and its rate limits. Without it, scan only a local copy you started yourself. The same goes for active use of the web and recon tools above, such as `nuclei`, `naabu`, `ffuf` and `katana`.
 
 #### nikto
 - url: https://github.com/sullo/nikto
 - access: Public
-- specialists: scout, security-analyst
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `nikto -Version` → `Nikto 2.6.0 (LW 2.5)` (/opt/homebrew/bin/nikto; installed 2026-07-12 via brew)
-- notes: Installed, active web server/vuln scanner (noisy/intrusive by design). Active scanner — run only against explicitly in-scope bounty targets per the program's rules of engagement; never against out-of-scope or third-party hosts.
+- notes: Installed, active web server/vuln scanner (noisy/intrusive by design). Needs the operator's yes for that program first; then only targets listed as in scope, within the program's rules; never out-of-scope or third-party hosts.
 
 #### sqlmap
 - url: https://github.com/sqlmapproject/sqlmap
 - access: Public
-- specialists: exploit-developer, security-analyst
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-12
 - test_reference: `sqlmap --version` → `1.10.7#stable` (/opt/homebrew/bin/sqlmap; installed 2026-07-12 via brew)
-- notes: Installed, active SQLi detection/exploitation tool (high blast-radius against live targets). Active scanner — run only against explicitly in-scope bounty targets per the program's rules of engagement; never against out-of-scope or third-party hosts.
+- notes: Installed, active SQLi detection/exploitation tool (high blast-radius against live targets). Needs the operator's yes for that program first; then only targets listed as in scope, within the program's rules; never out-of-scope or third-party hosts.
 
 ### Not installed / unverified
 
 #### manticore
 - url: https://github.com/trailofbits/manticore
 - access: Public
-- specialists: smart-contract-engineer, exploit-developer
+- specialists: security
 - verified: no
 - last_checked: 2026-07-12
 - test_reference: `uv tool install manticore` → FAILED (pysha3 native build error on py3.13/ARM 2026-07-12). Superseded by halmos/mythril/echidna (all verified:yes); not pursued.
@@ -1324,12 +1301,12 @@ Installed and runnable high-blast-radius active tools. Usable for authorized bou
 
 ### Host-resolved dev/ops tools (capability id resolves to an alternate binary)
 
-Added 2026-07-26 (Wave 1 registry-accuracy pass). These capability ids were mislabeled `uninstalled`/`host-PATH:absent` in `model-lanes/specialist-lane-capabilities.v1.json` because the probe searched PATH for the id spelling, but each is present on this host under a different binary name (or as a compiler feature). The capsource id is kept (migration-parity requires the pre-strip token) and the id→binary mapping is documented here; that is also what lets `verified_catalog_tools` certify the id. Evidence is a **host-presence probe** (`command -v`, 2026-07-26); a live board-lane canary would upgrade the evidence and is listed under `## NEEDS FROM CHRONO` in the Wave 1 consult.
+Added 2026-07-26 (Wave 1 registry-accuracy pass). These capability ids were mislabeled `uninstalled`/`host-PATH:absent` in `model-lanes/specialist-lane-capabilities.v1.json` because the probe searched PATH for the id spelling, but each is present on this host under a different binary name (or as a compiler feature). The capsource id is kept (migration-parity requires the pre-strip token) and the id→binary mapping is documented here; that is also what lets `verified_catalog_tools` certify the id. Evidence is a **host-presence probe** (`command -v`, 2026-07-26); a live board-lane canary would upgrade the evidence.
 
 #### clippy (cargo clippy)
 - url: https://doc.rust-lang.org/clippy/
 - access: Public
-- specialists: refactor-cleaner
+- specialists: build
 - verified: yes
 - last_checked: 2026-07-26
 - test_reference: `command -v cargo-clippy` → `~/.cargo/bin/cargo-clippy`; invoked as `cargo clippy`. The `clippy` capability id resolves to the `cargo-clippy` driver.
@@ -1338,7 +1315,7 @@ Added 2026-07-26 (Wave 1 registry-accuracy pass). These capability ids were misl
 #### libfuzzer (clang -fsanitize=fuzzer / cargo-fuzz)
 - url: https://llvm.org/docs/LibFuzzer.html
 - access: Public
-- specialists: exploit-developer
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-26
 - test_reference: `command -v cargo-fuzz` → `~/.cargo/bin/cargo-fuzz` (Rust path); Apple clang supports `-fsanitize=fuzzer` (C/C++ path). `libfuzzer` is a compiler feature, not a standalone package.
@@ -1347,7 +1324,7 @@ Added 2026-07-26 (Wave 1 registry-accuracy pass). These capability ids were misl
 #### waybackmachine (waybackurls / chrono-recon wayback_snapshots_tool)
 - url: https://github.com/tomnomnom/waybackurls
 - access: Public
-- specialists: scout
+- specialists: security
 - verified: yes
 - last_checked: 2026-07-26
 - test_reference: `command -v waybackurls` → `~/go/bin/waybackurls` (see the PATH caveat above); the `chrono-recon` MCP also exposes `wayback_snapshots_tool`. The `waybackmachine` id resolves to either route.
@@ -1356,7 +1333,7 @@ Added 2026-07-26 (Wave 1 registry-accuracy pass). These capability ids were misl
 #### pip (pip3)
 - url: https://pip.pypa.io
 - access: Public
-- specialists: mac-ops
+- specialists: build
 - verified: yes
 - last_checked: 2026-07-26
 - test_reference: `command -v pip3` → `/opt/homebrew/bin/pip3`; Homebrew Python ships `pip3`, not `pip`. The `pip` capability id resolves to `pip3`.
@@ -1365,41 +1342,41 @@ Added 2026-07-26 (Wave 1 registry-accuracy pass). These capability ids were misl
 #### line_profiler (kernprof)
 - url: https://github.com/pyutils/line_profiler
 - access: Public
-- specialists: performance-optimizer
+- specialists: build
 - lanes: claude, codex
 - verified: yes
 - last_checked: 2026-07-26
-- test_reference: Chrono install + canary `chrono-canary:2026-07-26`, `line_profiler 5.0.2` (uv tool `line-profiler`). `command -v kernprof` → `~/.local/bin/kernprof`; the package ships no `line_profiler` executable, so the `line_profiler` capability id resolves to the `kernprof` driver.
+- test_reference: Install and canary `chrono-canary:2026-07-26`, `line_profiler 5.0.2` (uv tool `line-profiler`). `command -v kernprof` → `~/.local/bin/kernprof`; the package ships no `line_profiler` executable, so the `line_profiler` capability id resolves to the `kernprof` driver.
 - notes: Line-by-line Python profiler. Invoke as `kernprof -lv <script.py>`; the `@profile` decorator is injected by `kernprof`, so the target script is only importable under it.
 
 #### pwntools (pwn)
 - url: https://docs.pwntools.com
 - access: Public
-- specialists: exploit-developer
+- specialists: security
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
-- test_reference: Chrono install + canary `chrono-canary:2026-07-26`, `pwntools 4.15.0` (uv tool `pwntools`). `command -v pwn` → `~/.local/bin/pwn`; the distribution installs the `pwn` front-end plus 18 sibling executables (`pwn-*`), never a `pwntools` binary, so the `pwntools` capability id resolves to `pwn`.
+- test_reference: Install and canary `chrono-canary:2026-07-26`, `pwntools 4.15.0` (uv tool `pwntools`). `command -v pwn` → `~/.local/bin/pwn`; the distribution installs the `pwn` front-end plus 18 sibling executables (`pwn-*`), never a `pwntools` binary, so the `pwntools` capability id resolves to `pwn`.
 - notes: CTF/exploit-development framework. CLI entry is `pwn <subcommand>` (`pwn checksec`, `pwn cyclic`, `pwn disasm`); the Python API is imported inside the uv tool venv, not host `python3`. Authorized targets only.
 
 #### ghidra (ghidraRun / analyzeHeadless)
 - url: https://ghidra-sre.org
 - access: Public (NSA, Apache-2.0)
-- specialists: exploit-developer
+- specialists: security
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
-- test_reference: Chrono install + canary `chrono-canary:2026-07-26`, Ghidra `12.1.2` (Homebrew cask, `/opt/homebrew/Cellar/ghidra/12.1.2`). `command -v ghidraRun` → `/opt/homebrew/bin/ghidraRun`; there is no `ghidra` binary, so the `ghidra` capability id resolves to the `ghidraRun` GUI launcher or to the batch entrypoint `/opt/homebrew/Cellar/ghidra/12.1.2/libexec/support/analyzeHeadless` (not on PATH — invoke by absolute path).
+- test_reference: Install and canary `chrono-canary:2026-07-26`, Ghidra `12.1.2` (Homebrew cask, `/opt/homebrew/Cellar/ghidra/12.1.2`). `command -v ghidraRun` → `/opt/homebrew/bin/ghidraRun`; there is no `ghidra` binary, so the `ghidra` capability id resolves to the `ghidraRun` GUI launcher or to the batch entrypoint `/opt/homebrew/Cellar/ghidra/12.1.2/libexec/support/analyzeHeadless` (not on PATH — invoke by absolute path).
 - notes: Software reverse-engineering suite. Automation must use `analyzeHeadless <project-dir> <project-name> -import <binary> -scriptPath …`; `ghidraRun` is GUI-only and unusable from a headless lane. Heavy (JVM + multi-GB project dirs) — budget disk before importing large targets. Supersedes the `verified: no` claim for Ghidra in *Ghidra / binwalk / QEMU* above; `binwalk` and QEMU remain genuine gaps.
 
 #### zotero (Zotero.app)
 - url: https://www.zotero.org
 - access: Public (free cask)
-- specialists: knowledge-librarian
+- specialists: light
 - lanes: claude
 - verified: yes
 - last_checked: 2026-07-26
-- test_reference: Chrono install + canary `chrono-canary:2026-07-26`, Zotero `9.0.6` (Homebrew cask, bundle present at `/Applications/Zotero.app`). `command -v zotero` → **absent**: this is a GUI application bundle with no PATH-resolvable binary, which is why its capsource evidence is `host-app-bundle` and not `host-PATH`.
+- test_reference: Install and canary `chrono-canary:2026-07-26`, Zotero `9.0.6` (Homebrew cask, bundle present at `/Applications/Zotero.app`). `command -v zotero` → **absent**: this is a GUI application bundle with no PATH-resolvable binary, which is why its capsource evidence is `host-app-bundle` and not `host-PATH`.
 - notes: Reference/citation manager. Launch with `open -a Zotero`; programmatic access is the local HTTP connector API on `127.0.0.1:23119`, which only answers **while the GUI app is running**. Not usable from a headless board worker — treat as an operator-attended tool.
 
 ### Wave 3 host CLIs (installed 2026-07-26; capability id resolves to its own binary)
@@ -1409,7 +1386,7 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### bandit
 - url: https://bandit.readthedocs.io
 - access: Public
-- specialists: security-analyst
+- specialists: security
 - lanes: claude, codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1419,7 +1396,7 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### pylint
 - url: https://pylint.readthedocs.io
 - access: Public
-- specialists: refactor-cleaner
+- specialists: build
 - lanes: claude, codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1429,7 +1406,7 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### pandoc
 - url: https://pandoc.org
 - access: Public
-- specialists: data-extraction-engineer
+- specialists: build
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1439,7 +1416,7 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### htop
 - url: https://htop.dev
 - access: Public
-- specialists: mac-ops
+- specialists: build
 - lanes: claude
 - verified: yes
 - last_checked: 2026-07-26
@@ -1449,7 +1426,7 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### iftop
 - url: https://pdw.ex-parrot.com/iftop/
 - access: Public
-- specialists: mac-ops
+- specialists: build
 - lanes: claude
 - verified: yes
 - last_checked: 2026-07-26
@@ -1459,7 +1436,7 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### snyk
 - url: https://docs.snyk.io/snyk-cli
 - access: Public tier + account token
-- specialists: security-analyst
+- specialists: security
 - lanes: claude, codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1469,7 +1446,7 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### angr
 - url: https://angr.io
 - access: Public
-- specialists: exploit-developer
+- specialists: security
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1479,12 +1456,12 @@ Added 2026-07-26 (Wave 3 tooling-enablement pass). Chrono performed and canary-v
 #### godot
 - url: https://godotengine.org
 - access: Public (MIT)
-- specialists: game-engineer
+- specialists: build
 - lanes: claude
 - verified: yes
 - last_checked: 2026-07-26
 - test_reference: `chrono-canary:2026-07-26`, Godot `4.7.1` (Homebrew cask); `command -v godot` → `/opt/homebrew/bin/godot`.
-- notes: Game engine; CLI + GUI. **Projected 2026-07-26** onto `game-engineer` (claude lane, `preferred`/`host-PATH`) — this supersedes the earlier "recorded but not projected onto any lane" record. Automation must use `godot --headless` (`--headless --export-release <preset> <out>`, `--headless --script`); a bare `godot` opens the GUI editor and is operator-attended, not lane-usable. Projection covers the **Godot** native path only: Unity/console runtimes and game store/console publishing remain `needs_tool` in the game-production capability card (`shared/capabilities/public/project/game-production.md` in a public checkout; no verified toolchain / connector).
+- notes: Game engine; CLI + GUI. Automation must use `godot --headless` (`--headless --export-release <preset> <out>`, `--headless --script`); a bare `godot` opens the GUI editor and is operator-attended, not lane-usable. Covers the **Godot** native path only: Unity and console runtimes and store publishing have no verified toolchain or connector (`needs_tool`).
 
 ### Repo-venv data/extraction stack (import-only via the repo interpreter)
 
@@ -1501,7 +1478,7 @@ ${VAULT_ROOT}/.venv/bin/python -c 'import pandas'
 #### pandas
 - url: https://pandas.pydata.org
 - access: Public
-- specialists: data-extraction-engineer, scraping-engineer
+- specialists: build
 - lanes: claude, codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1511,7 +1488,7 @@ ${VAULT_ROOT}/.venv/bin/python -c 'import pandas'
 #### polars
 - url: https://pola.rs
 - access: Public
-- specialists: data-extraction-engineer, scraping-engineer
+- specialists: build
 - lanes: claude, codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1521,7 +1498,7 @@ ${VAULT_ROOT}/.venv/bin/python -c 'import pandas'
 #### pdfplumber
 - url: https://github.com/jsvine/pdfplumber
 - access: Public
-- specialists: data-extraction-engineer
+- specialists: build
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1531,7 +1508,7 @@ ${VAULT_ROOT}/.venv/bin/python -c 'import pandas'
 #### pymupdf
 - url: https://pymupdf.readthedocs.io
 - access: Public (AGPL)
-- specialists: data-extraction-engineer
+- specialists: build
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1541,7 +1518,7 @@ ${VAULT_ROOT}/.venv/bin/python -c 'import pandas'
 #### beautifulsoup
 - url: https://www.crummy.com/software/BeautifulSoup/
 - access: Public
-- specialists: scraping-engineer
+- specialists: build
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1551,7 +1528,7 @@ ${VAULT_ROOT}/.venv/bin/python -c 'import pandas'
 #### lxml
 - url: https://lxml.de
 - access: Public
-- specialists: scraping-engineer
+- specialists: build
 - lanes: codex
 - verified: yes
 - last_checked: 2026-07-26
@@ -1564,7 +1541,7 @@ ${VAULT_ROOT}/.venv/bin/python -c 'import pandas'
 
 Repository skills live under `.claude/skills/` (mirrored to `.agents/skills/` and `model-lanes/gemini/.agents/skills/`) and `plugins/chrono-vault/skills/`; the README states the shipped count. Skills from third-party plugins installed in a CLI vary per host; list your own with `find ~/.claude/plugins/cache -path "*/skills/*" -name "SKILL.md"`.
 
-Highlights useful to specialists (repository skills unless marked third-party):
+Highlights (repository skills unless marked third-party):
 - Review: review-severity-ladder, code-review-loop, differential-review; third-party: fp-check (Trail of Bits)
 - Smart-contract: chain-construct-smart-contract, evm-audit-flow, solana-audit-flow, defi-invariant-check, vulnhunter-solana
 - Security: agentic-safety-audit, semgrep-rule-author, supply-chain-audit, osint-platform-audit, pre-audit-threat-model
@@ -1573,13 +1550,13 @@ Highlights useful to specialists (repository skills unless marked third-party):
 - Process: third-party (superpowers): brainstorming, writing-plans, executing-plans, verification-before-completion, test-driven-development, systematic-debugging
 - Multi-model: multi-stance-audit-fanout
 
-Specialist files cite skills by exact name; validator (Task 9) verifies skill exists in local catalog.
+Briefs cite skills by exact name; the validator checks that each exists in the local catalog.
 
 ---
 
 ## Research backlog
 
-These entries are flagged `verified: needs-research` above. They run as harness-optimizer sub-tasks during compatibility work. Specialist files ignore `needs-research` entries until verified.
+These entries are flagged `verified: needs-research` above. Briefs ignore `needs-research` entries until verified.
 
 Backlog (7 categories):
 1. **Gemini ecosystem** (Nano Banana / Veo 3 / Imagen / Search grounding / Jules / Flow / NotebookLM / Antigravity)
@@ -1590,4 +1567,4 @@ Backlog (7 categories):
 6. **Codex native macOS computer use** (verify access path — CLI vs API-only)
 7. **Higgsfield Claude-lane verification** (Codex cannot attest the Claude-only OAuth surface; the independent Claude reviewer must run `claude mcp list` plus one harmless non-generation call such as `higgsfield__models_explore` before any promotion)
 
-Each produces a private `research-{topic}` sub-report. Catalog entries flip `needs-research` → `yes`/`no` based on findings.
+Entries flip `needs-research` → `yes`/`no` based on findings.

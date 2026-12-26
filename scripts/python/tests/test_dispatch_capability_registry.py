@@ -21,6 +21,7 @@ from ci_host_independence import (  # noqa: E402
 REPO_ROOT = normal_checkout_root(Path(__file__).resolve().parents[3])
 SEND_TASK = REPO_ROOT / "bin/send-task.sh"
 TOOLKIT = REPO_ROOT / "shared/dispatch-toolkit.sh"
+HAS_REGISTRY = (REPO_ROOT / "shared/registries/skill-tool-registry.tsv").is_file()
 
 
 class DispatchCapabilityRegistryTests(unittest.TestCase):
@@ -38,23 +39,15 @@ class DispatchCapabilityRegistryTests(unittest.TestCase):
         body: str,
         *,
         to_model: str = "gpt-codex",
-        specialist: str = "systems-engineer",
-        namespace: str = "coding",
-        mode: str | None = None,
+        specialist: str = "build",
+
         capability: str | None = None,
         acknowledgement: str | None = None,
         include_run_id: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         optional = ""
-        if mode is not None:
-            optional += f"mode: {mode}\n"
-        # Every admitted launch context needs a run_id. An omitted `mode` is
-        # the `modeless` state, which derives a contract too.
         if include_run_id:
-            prefix = {"project": "PRJ", "bounty": "BTY", None: "MDL"}.get(
-                mode, "LEG"
-            )
-            optional += f"run_id: {prefix}-DISPATCH-REGISTRY-TEST\n"
+            optional += "run_id: RUN-DISPATCH-REGISTRY-TEST\n"
         if capability is not None:
             optional += f"capability: {capability}\n"
         if acknowledgement is not None:
@@ -63,12 +56,13 @@ class DispatchCapabilityRegistryTests(unittest.TestCase):
 id: TASK-2026-07-17-9999-dispatch-registry-test
 to_model: {to_model}
 specialist: {specialist}
-source_namespace: {namespace}
-compatibility_namespace: {namespace}
+source_namespace: shared
+compatibility_namespace: coding
+risk: []
 write_scope: [_state/test-dispatch.md]
 evidence_outputs: [_state/test-dispatch.md]
 parallel_safe: false
-direct_lane_work_allowed: true
+direct_lane_work_allowed: false
 mandatory_review: false
 review_model: none
 reviews: none
@@ -106,12 +100,19 @@ return_artifact: _state/test-dispatch.md
             "serper-canonical": "Use `Serper` within the credit ceiling.",
         }
 
+        if not HAS_REGISTRY:
+            for label in ("brave-legacy-alias", "apify-legacy-alias"):
+                with self.subTest(label=label):
+                    denied = self._dry_run(allowed.pop(label))
+                    self.assertEqual(denied.returncode, 1, denied.stderr)
+                    self.assertIn("tool-registry-unavailable", denied.stderr)
         for label, body in allowed.items():
             with self.subTest(label=label):
                 result = self._dry_run(body)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("[DRY RUN]", result.stdout)
 
+    @unittest.skipUnless(HAS_REGISTRY, "checks the private registry states")
     def test_blocked_dry_run_matrix_uses_registry_state(self) -> None:
         blocked = {
             "registry-no": "Use `DigitalOcean API` for the deployment.",
@@ -125,20 +126,17 @@ return_artifact: _state/test-dispatch.md
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("registry-state:", result.stderr)
 
+    @unittest.skipUnless(HAS_REGISTRY, "checks the private registry lane and state")
     def test_cross_lane_yes_warns_but_no_state_still_gates(self) -> None:
         yes_result = self._dry_run(
             "Use `Brave Search` only if the handoff requires it.",
             to_model="gemini",
-            specialist="research",
-            namespace="research",
-            mode="modeless",
+            specialist="light",
         )
         no_result = self._dry_run(
             "Use `DigitalOcean API` for the research task.",
             to_model="gemini",
-            specialist="research",
-            namespace="research",
-            mode="modeless",
+            specialist="light",
         )
 
         self.assertEqual(yes_result.returncode, 2, yes_result.stderr)
@@ -146,52 +144,33 @@ return_artifact: _state/test-dispatch.md
         self.assertEqual(no_result.returncode, 1, no_result.stderr)
         self.assertIn("registry-state:no", no_result.stderr)
 
-    def test_capability_dispatch_admitted_dry_run_matrix(self) -> None:
-        live = self._dry_run(
-            "Build the declared application.", mode="project", capability="web-app"
-        )
-        acknowledged = self._dry_run(
-            "Work only within the declared degraded profile.",
-            mode="project",
-            capability="systems-low-level",
-            acknowledgement="needs_tool",
-        )
-
-        self.assertEqual(live.returncode, 2, live.stderr)
-        self.assertRegex(
-            live.stdout,
-            r"Capability snapshot: id=project/web-app state=live sha256=[0-9a-f]{64}",
-        )
-        self.assertEqual(acknowledged.returncode, 2, acknowledged.stderr)
-        self.assertIn("state=needs_tool", acknowledged.stdout)
+    def test_explicit_none_admits_without_card_authority(self) -> None:
+        result = self._dry_run("Work without a card.", capability="none")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("launch preflight PASSED", result.stdout)
+        self.assertNotIn("Capability snapshot:", result.stdout)
 
     def test_capability_dispatch_refusal_dry_run_matrix(self) -> None:
-        hold = self._dry_run(
-            "Attempt the degraded profile without acknowledgement.",
-            mode="project",
-            capability="systems-low-level",
-        )
-        malformed = self._dry_run(
-            "Malformed pointer.", mode="project", capability="../web-app"
-        )
-        missing = self._dry_run(
-            "Missing pointer.", mode="project", capability="does-not-exist"
-        )
-        mismatch = self._dry_run(
-            "Mode mismatch.", mode="research", capability="project/web-app"
-        )
-
-        self.assertEqual(hold.returncode, 1, hold.stderr)
-        self.assertIn("capability dispatch HOLD", hold.stderr)
-        for result in (malformed, missing, mismatch):
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("capability dispatch validation failed", result.stderr)
+        # An acknowledgment or a well-formed pointer must not enable a
+        # second source of tool authority on a new work-type packet.
+        for pointer, acknowledgement in (
+            ("application", None),
+            ("restricted", "needs_tool"),
+            ("restricted", None),
+            ("../sample", None),
+            ("does-not-exist", None),
+            ("invalid/sample", None),
+        ):
+            with self.subTest(pointer=pointer, acknowledgement=acknowledgement):
+                result = self._dry_run("Reject card authority.", capability=pointer,
+                                       acknowledgement=acknowledgement)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("modeless dispatch cannot carry a capability card", result.stderr)
+                self.assertNotIn("[DRY RUN]", result.stdout)
 
     def test_typed_dry_run_without_run_id_fails_admission(self) -> None:
         result = self._dry_run(
             "Missing typed run identifier.",
-            mode="project",
-            capability="web-app",
             include_run_id=False,
         )
 
@@ -201,7 +180,7 @@ return_artifact: _state/test-dispatch.md
 
     def test_toolkit_renders_research_status_from_registry(self) -> None:
         # The research add-ons block is now conditionally injected (2026-08-10): it
-        # renders on the research namespace (and on any security/bounty dispatch), and
+        # renders on the research namespace (and on any security dispatch), and
         # NOT on an ordinary coding task. Target the research namespace so this still
         # exercises the registry-derived rendering it exists to verify. The gating
         # itself is pinned separately by
@@ -216,6 +195,10 @@ return_artifact: _state/test-dispatch.md
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
+        if not HAS_REGISTRY:
+            self.assertIn("private tool registry is not included", result.stdout)
+            self.assertNotIn("Registry-derived research add-ons", result.stdout)
+            return
         self.assertIn("`Brave Search` (codex · yes · metered)", result.stdout)
         self.assertIn("`Apify` (codex · yes · metered)", result.stdout)
         self.assertIn("`Serper` (codex · yes · metered)", result.stdout)

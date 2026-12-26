@@ -13,10 +13,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from repo_root import resolve_vault_root
+if __package__:
+    from .repo_root import resolve_vault_root
+    from .specialist_capability_source import LANES, WORK_TYPES
+else:
+    from repo_root import resolve_vault_root
+    from specialist_capability_source import LANES, WORK_TYPES
 
 
-# Fixed repository inputs; specialist, adapter, and mode files are discovered
+# Fixed repository inputs; work-type briefs and adapters are discovered
 # from the runtime map, lane policy, and existing directory globs.
 INPUT_PATHS = (
     "shared/specialist-runtime-map.tsv",
@@ -28,7 +33,6 @@ INPUT_PATHS = (
     "shared/skills/catalog.txt",
     "chrono/CLAUDE.md",
     "chrono/operator-setup.md",
-    "chrono/SPECIALIST-INDEX.md",
 )
 (
     RUNTIME_RELATIVE,
@@ -63,11 +67,7 @@ REQUIRED_SECTIONS = (
     "## Tools available to me", "## When to fan out", "## When to escalate",
     "## What I do NOT do",
 )
-STALE_ROUTE_NAMES = (
-    "quick-lookup", "scope-checker", "legal-guard", "code-auditor",
-    "variant-analyst", "chain-constructor", "cvss-scorer", "product-analyst",
-    "repo-scout",
-)
+WORK_LANES = {"codex" if lane == "gpt-codex" else lane for lane in LANES}
 KNOWN_OPERATIONS = {
     # This plugin family is distinct from the retired arsenal firecrawl_* tools.
     "firecrawl": {"scrape"},
@@ -106,9 +106,7 @@ _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$")
 def blind_discovery_issues(text: str) -> list[str]:
     """Guard the one frontmatter key the dispatch blind floor reads.
 
-    Nothing else in this validator looks at specialist frontmatter, so this
-    key is otherwise unchecked -- and a misspelling of it is silent in the
-    dangerous direction: `dispatch_context_builder.role_requires_blind_
+    A misspelling of the key is dangerous because `dispatch_context_builder.role_requires_blind_
     discovery` sees a brief that parses cleanly and does not claim blindness,
     so the role keeps its memory and a rediscovery lane is quietly
     contaminated. A bad *value* fails closed instead, but silently blinding a
@@ -168,11 +166,9 @@ def section(text: str, heading_pattern: str, level: str = "###") -> str:
 
 
 class Validator:
-    def __init__(self, root: Path, expected_rows: int | None = None,
-                 strict_adapters: bool = False):
+    def __init__(self, root: Path, expected_rows: int | None = None):
         self.root = root.resolve()
         self.expected_rows = expected_rows
-        self.strict_adapters = strict_adapters
         self.findings: list[Finding] = []
         self.total = self.passed = 0
 
@@ -181,13 +177,6 @@ class Validator:
         self.policy_path = self.root / POLICY_RELATIVE
         self.tool_path = self.root / TOOL_RELATIVE
         self.lane_policy_path = self.root / LANE_POLICY_RELATIVE
-        bundled_lane_policy = Path(__file__).resolve().parents[2] / LANE_POLICY_RELATIVE
-        if not self.lane_policy_path.is_file() and bundled_lane_policy.is_file():
-            # Hermetic validator fixtures intentionally construct only the registry
-            # under test. Reuse this validator build's canonical policy data instead
-            # of reintroducing policy/vocabulary literals into Python. A real vault
-            # missing its own table has no distinct bundled path and still fails.
-            self.lane_policy_path = bundled_lane_policy
         self.runtime = read_tsv(self.runtime_path)
         self.profiles = read_tsv(self.profile_path)
         self.policies = read_tsv(self.policy_path)
@@ -257,14 +246,17 @@ class Validator:
                           allowed: set[str] | None = None, optional: bool = False) -> None:
         issues: list[str] = []
         if not path.is_file():
-            # An optional registry is one the export policy deliberately withholds
-            # from the public tree. Its absence there is the policy working, not a
-            # defect, so it degrades to a warning and the checks that depend on it
-            # are skipped -- everything else about the roster still validates.
-            # Absent on the private tree it would still be a real problem, but the
-            # private tree has it; this branch only fires on a published candidate.
-            self.add(path, "warn" if optional else "fail",
-                     "registry-not-published" if optional else "missing-registry")
+            if optional:
+                # An absent tracked file is a broken checkout. Only the public
+                # distribution is allowed to omit registry-backed checks.
+                if __package__:
+                    from .validate_capabilities import registry_publication_state
+                else:
+                    from validate_capabilities import registry_publication_state
+                if registry_publication_state(self.root) == "not-published":
+                    self.add(path, "warn", "registry-not-published")
+                    return
+            self.add(path, "fail", "missing-registry")
             return
         if not rows or rows[0] != header:
             issues.append("wrong-registry-header")
@@ -296,7 +288,7 @@ class Validator:
 
     def validate_registries(self) -> None:
         self.validate_registry(self.profile_path, self.profiles, PROFILE_HEADER,
-                               {"codex", "claude", "gemini", "grok"})
+                               WORK_LANES)
         self.validate_registry(self.policy_path, self.policies, POLICY_HEADER,
                                {"escalation", "failover", "throughput"})
         self.validate_registry(self.tool_path, self.tools, TOOL_HEADER, optional=True)
@@ -366,14 +358,6 @@ class Validator:
         if not self.profiles or not self.policies:
             self.add(self.runtime_path, "fail", "cannot-validate-map-without-registries")
             return
-        # The tool registry is withheld from the public tree by export policy, so
-        # its absence must not take the whole roster down with it. Skip only the
-        # tool cross-references; routing, lanes, profiles, namespaces, safety
-        # levels, ordering and row count are all still checked below. Before this,
-        # a published candidate could not validate its own 73 roles at all, which
-        # is what blocked P11.5.
-        if not self.tools:
-            self.add(self.runtime_path, "warn", "tool-cross-checks-skipped-registry-not-published")
         global_issues: list[str] = []
         if not self.runtime or self.runtime[0] not in (RUNTIME_HEADER, LEGACY_RUNTIME_HEADER):
             global_issues.append("wrong-runtime-map-header")
@@ -391,6 +375,8 @@ class Validator:
         duplicates = sorted({name for name in names if names.count(name) > 1})
         if duplicates:
             global_issues.append("duplicate-specialists:" + ",".join(duplicates))
+        if sorted(names) != sorted(WORK_TYPES):
+            global_issues.append("expected-work-types:" + ",".join(sorted(WORK_TYPES)))
         if names != sorted(names):
             global_issues.append("runtime-map-not-sorted")
         if global_issues:
@@ -437,22 +423,20 @@ class Validator:
              requires_approval, required_text, preferred_text, notes, tags, version,
              operator_model_consult) = row
             issues: list[str] = []
-            if namespace not in namespaces:
+            if namespace not in namespaces or namespace != "shared":
                 issues.append(f"invalid-source-namespace:{namespace}")
             if capability not in capabilities:
                 issues.append(f"invalid-capability-class:{capability}")
-            if safety not in safety_levels:
+            if safety not in safety_levels or (name == "security" and safety != "high"):
                 issues.append(f"invalid-safety-level:{safety}")
             parsed_safety = bracket_list(safety_tags)
             if parsed_safety is None or not set(parsed_safety) <= safety_tag_values:
                 issues.append(f"invalid-safety-tags:{safety_tags}")
             if tool_profile not in tool_profiles:
                 issues.append(f"invalid-tool-profile:{tool_profile}")
-            # backup_lane may be "none" for a single-MODEL advisor (exodia/ichigo): they have
-            # no cross-lane fallback, because a cross-model backup would run the advisor on
-            # the wrong model (defeating its identity). Treat "none" like the throughput
-            # "none" sentinel — skip routing/profile/adapter checks for it.
-            routes = {l for l in (primary_lane, backup_lane, escalate_lane, review_lane) if l != "none"}
+            routes = {primary_lane, backup_lane, escalate_lane, review_lane}
+            if routes != WORK_LANES:
+                issues.append("incomplete-work-type-routes:" + name)
             for lane in (primary_lane, backup_lane, escalate_lane, review_lane):
                 if lane == "none":
                     continue
@@ -542,18 +526,13 @@ class Validator:
             if preferred is None:
                 issues.append(f"invalid-preferred-tools:{preferred_text}")
                 preferred = []
-            # Tool cross-references resolve against the skill-tool registry, which
-            # the export policy withholds from the public tree. Without it every
-            # row would report unresolved-tool-reference -- turning one honest
-            # "registry not published" warning into 73 false failures. The
-            # bracket-list syntax of required/preferred was already validated
-            # above and is still enforced here; only the lookups are skipped.
+            # The public distribution retains list syntax and operation checks.
             for tool in (required if self.tools else []):
                 self.validate_tool(name, "required", tool, routes, notes, issues)
             for tool in (preferred if self.tools else []):
                 self.validate_tool(name, "preferred", tool, routes, notes, issues)
             self.validate_operations(name, required, preferred, notes, issues)
-            if bracket_list(tags) is None:
+            if "work-type" not in (bracket_list(tags) or []):
                 issues.append(f"invalid-tags:{tags}")
             if not notes:
                 issues.append("missing-notes")
@@ -561,7 +540,7 @@ class Validator:
                 issues.append(f"invalid-version:{version}")
             if operator_model_consult not in {"true", "false"}:
                 issues.append(f"invalid-operator-model-consult:{operator_model_consult}")
-            if name not in self.specialist_names:
+            if not (self.root / "shared/specialists" / f"{name}.md").is_file():
                 issues.append(f"map-specialist-file-missing:{name}")
             if issues:
                 self.add(f"{self.runtime_path}:{name}", "fail", *issues)
@@ -602,6 +581,7 @@ class Validator:
     def validate_specialists(self) -> None:
         verified = self.verified_mcps()
         skills = self.local_skills()
+        rows = {row[0]: row for row in self.normalized_runtime_rows()}
         for path in self.specialist_files:
             self.total += 1
             text = path.read_text(encoding="utf-8")
@@ -612,8 +592,19 @@ class Validator:
             if "<FILL:" in text:
                 issues.append("fill-placeholder-present")
             issues.extend(blind_discovery_issues(text))
-            if not any(row[0] == path.stem for row in self.normalized_runtime_rows()):
+            row = rows.get(path.stem)
+            if path.parent != self.root / "shared/specialists" or row is None:
                 issues.append(f"missing-runtime-map-entry:{path.stem}")
+            else:
+                parts = text.split("\n---\n", 1)
+                header = parts[0].splitlines()[1:] if len(parts) == 2 and text.startswith("---\n") else []
+                expected = {"specialist": path.stem, "department": "shared", "safety_level": row[3]}
+                if path.stem == "security":
+                    expected["blind_discovery"] = "true"
+                for key, value in expected.items():
+                    declared = [line.split(":", 1)[1].strip() for line in header if line.startswith(key + ":")]
+                    if declared != [value]:
+                        issues.append(f"brief-field-mismatch:{key}:expected-{value}")
             mcp_block = section(text, r"^### (Expected )?MCPs")
             for mcp in sorted(set(re.findall(r"^\s*-\s*`([a-z][a-z-]*)`", mcp_block, re.M)) - {"FILL"}):
                 if mcp not in verified:
@@ -637,63 +628,58 @@ class Validator:
 
     def validate_adapters(self) -> None:
         adapter_policies = {row[1]: row for row in self.policy_rows("adapter_template")}
-        for row in self.normalized_runtime_rows():
-            name, lane = row[0], row[6]
-            issue = ""
-            policy = adapter_policies.get(lane)
-            if policy is None:
-                self.add(self.lane_policy_path, "fail",
-                         f"missing-adapter-template:{lane}")
-                continue
-            template, name_format = policy[2], policy[3]
-            try:
-                relative = template.format(specialist=name)
-            except (KeyError, ValueError):
-                self.add(self.lane_policy_path, "fail",
-                         f"invalid-adapter-template:{lane}:{template}")
-                continue
-            path = self.root / relative
-            if not path.is_file():
-                issue = f"missing-{lane}-agent-adapter:{name}"
-            elif name_format == "underscore_toml_name":
-                expected = name.replace("-", "_")
-                if f'name = "{expected}"' not in path.read_text(encoding="utf-8"):
-                    issue = f"codex-agent-name-mismatch:{name}"
-            elif name_format == "exact_frontmatter_name":
-                text = path.read_text(encoding="utf-8")
-                if not text.startswith("---\n"):
-                    issue = f"{lane}-agent-missing-frontmatter:{name}"
-                elif not re.search(rf"^name: {re.escape(name)}$", text, re.M):
-                    issue = f"{lane}-agent-name-mismatch:{name}"
-            elif name_format == "main_yaml_registration":
-                main = self.root / f"model-lanes/{lane}/main.yaml"
-                if not main.is_file() or not re.search(
-                        rf"^\s*{re.escape(name)}:", main.read_text(encoding="utf-8"), re.M):
-                    issue = f"{lane}-main-missing-subagent:{name}"
-            elif name_format != "frontmatter_optional":
-                issue = f"unknown-adapter-name-format:{lane}:{name_format}"
-            if issue:
-                self.add(f"{self.runtime_path}:{name}",
-                         "fail" if self.strict_adapters else "warn", issue)
+        for name in WORK_TYPES:
+            for lane in sorted(WORK_LANES):
+                self.validate_adapter(name, lane, adapter_policies.get(lane))
         for path in sorted(self.root.glob("model-lanes/gemini/.gemini/agents/*.md")):
-            if not path.read_text(encoding="utf-8").startswith("---\n"):
+            if path.stem.lower() != "readme" and not path.read_text(encoding="utf-8").startswith("---\n"):
                 self.add(path, "fail", f"gemini-agent-file-missing-frontmatter:{path.name}")
 
+    def validate_adapter(self, name: str, lane: str, policy: list[str] | None) -> None:
+        issue = ""
+        if policy is None:
+            self.add(self.lane_policy_path, "fail",
+                     f"missing-adapter-template:{lane}")
+            return
+        template, name_format = policy[2], policy[3]
+        try:
+            relative = template.format(specialist=name)
+        except (KeyError, ValueError):
+            self.add(self.lane_policy_path, "fail",
+                     f"invalid-adapter-template:{lane}:{template}")
+            return
+        path = self.root / relative
+        if not path.is_file():
+            issue = f"missing-{lane}-agent-adapter:{name}"
+        elif name_format == "underscore_toml_name":
+            expected = name.replace("-", "_")
+            names = re.findall(r'^name = "([^"]+)"$', path.read_text(encoding="utf-8"), re.M)
+            if names != [expected]:
+                issue = f"codex-agent-name-mismatch:{name}"
+        elif name_format == "exact_frontmatter_name":
+            text = path.read_text(encoding="utf-8")
+            header, end, _ = text.partition("\n---\n")
+            if not end or not header.startswith("---\n"):
+                issue = f"{lane}-agent-missing-frontmatter:{name}"
+            elif re.findall(r"^name: (.+)$", header, re.M) != [name]:
+                issue = f"{lane}-agent-name-mismatch:{name}"
+        elif name_format == "main_yaml_registration":
+            main = self.root / f"model-lanes/{lane}/main.yaml"
+            if not main.is_file() or not re.search(
+                    rf"^\s*{re.escape(name)}:", main.read_text(encoding="utf-8"), re.M):
+                issue = f"{lane}-main-missing-subagent:{name}"
+        else:
+            issue = f"unknown-adapter-name-format:{lane}:{name_format}"
+        if issue:
+            self.add(f"{self.runtime_path}:{name}", "fail", issue)
+
     def validate_routes(self) -> None:
-        paths = list(self.root.glob("shared/modes/*.md"))
-        paths.extend(self.root.glob("departments/*/NAMESPACE.md"))
-        paths.extend(self.root / rel for rel in ROUTE_INPUTS)
+        paths = [self.root / rel for rel in ROUTE_INPUTS]
         for path in sorted(set(paths), key=str):
             if not path.is_file():
                 continue
             text = path.read_text(encoding="utf-8")
             issues: list[str] = []
-            for stale in STALE_ROUTE_NAMES:
-                token = rf"(?<![A-Za-z0-9_-]){re.escape(stale)}(?![A-Za-z0-9_-])"
-                if re.search(rf"subagent_type={re.escape(stale)}(?![A-Za-z0-9_-])|@{token}|{token}", text):
-                    issues.append(f"stale-route-reference:{stale}")
-            if path.parent == self.root / "shared/modes" and "vibecoding-check" not in text:
-                issues.append("mode-missing-vibecoding-check")
             for ref in sorted(set(re.findall(r"subagent_type=([A-Za-z0-9_-]+)", text))):
                 canonical = ref.replace("_", "-")
                 if canonical not in self.specialist_names:
@@ -714,56 +700,12 @@ class Validator:
             if issues:
                 self.add(path, "fail", *issues)
 
-    def validate_mode_phase_refs(self) -> None:
-        """Reject references to mode phases that do not exist.
-
-        Mode phases are positional and the mode owns them, so a brief that hardcodes a phase NUMBER
-        silently rots the next time the mode is renumbered. One retirement (10 phases -> 7) left 21
-        dead references across 10 specialist briefs — including a threat-modeler line instructing the
-        exact ranked output the mode exists to withhold. Refer to phases by name; this holds the line.
-        """
-        phases = self.mode_phase_numbers()
-        if not phases:
-            return
-        paths = list(self.root.glob("departments/*/specialists/*.md"))
-        paths.extend(self.root.glob("shared/specialists/*.md"))
-        paths.extend(self.root.glob("shared/modes/*.md"))
-        paths.extend(self.root.glob("departments/*/NAMESPACE.md"))
-        for path in sorted(set(paths), key=str):
-            text = path.read_text(encoding="utf-8")
-            issues: list[str] = []
-            for mode_name, phase_numbers in phases.items():
-                pattern = rf"{re.escape(mode_name)}\s+[Mm]ode,?\s+Phase\s+(\d+)"
-                pattern_alt = rf"Phase\s+(\d+)\s+of\s+{re.escape(mode_name)}\s+[Mm]ode"
-                found = set(re.findall(pattern, text)) | set(re.findall(pattern_alt, text))
-                for ref in sorted(found, key=int):
-                    if int(ref) not in phase_numbers:
-                        issues.append(f"stale-mode-phase:{mode_name}:{ref}")
-            if issues:
-                self.add(path, "fail", *issues)
-
-    def mode_phase_numbers(self) -> dict[str, set[int]]:
-        """Phase numbers each mode actually defines, read from shared/modes/*.md headings."""
-        if getattr(self, "_mode_phases", None) is None:
-            self._mode_phases: dict[str, set[int]] = {}
-            for mode_path in sorted((self.root / "shared/modes").glob("*.md")):
-                nums = {
-                    int(m)
-                    for m in re.findall(
-                        r"^#{1,3}\s+Phase\s+(\d+)", mode_path.read_text(encoding="utf-8"), re.M
-                    )
-                }
-                if nums:
-                    self._mode_phases[mode_path.stem.capitalize()] = nums
-        return self._mode_phases
-
     def run(self) -> tuple[list[Finding], str, int]:
         self.validate_registries()
         self.validate_runtime()
         self.validate_specialists()
         self.validate_adapters()
         self.validate_routes()
-        self.validate_mode_phase_refs()
         failed = sum(item.status == "fail" for item in self.findings)
         warnings = sum(item.status == "warn" for item in self.findings)
         summary = (f"Total: {self.total}  Passed: {self.passed}  Failed: {failed}  "
@@ -779,12 +721,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         "--expected-runtime-rows",
         type=int,
         default=int(expected_rows_env) if expected_rows_env else None,
-        help="optional migration assertion; normal validation derives the row set from the map",
+        help="additional row count assertion",
     )
     parser.add_argument("--quiet", action="store_true", help="accepted for shell compatibility")
     args = parser.parse_args(list(argv) if argv is not None else None)
-    validator = Validator(args.root, args.expected_runtime_rows,
-                          os.environ.get("STRICT_ADAPTERS", "0") == "1")
+    validator = Validator(args.root, args.expected_runtime_rows)
     findings, summary, code = validator.run()
     for finding in findings:
         print(json_line(finding))

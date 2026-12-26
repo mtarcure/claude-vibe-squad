@@ -1,13 +1,5 @@
-# Coding Source Namespace
+# Coding namespace
 
-Compatibility mailbox and specialist source namespace. This is not a model lead.
+This is the shared mailbox for all work. Packets, active jobs and responses live in `inbox/`, `active/` and `outbox/`.
 
-Canonical routing lives in `../../shared/specialist-runtime-map.tsv`; model lead prompts live in `../../model-lanes/`.
-
-Use this namespace for coding specialist markdown and coding mailbox state:
-
-- specialists: `specialists/*.md`
-- inbox: `inbox/`
-- active: `active/`
-- outbox: `outbox/`
-- memory/current: durable namespace state only
+See the [runtime map](../../shared/specialist-runtime-map.tsv) for routes and the [shared work types](../../shared/specialists/) for task instructions.

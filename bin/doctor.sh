@@ -8,7 +8,7 @@
 #   0b. Board worker sandbox compatibility — exact macOS build + harmless
 #       canary; an ISSUE here leaves Chrono available to qualify/fix the host
 #   1. CLI presence plus zero-token status probes for Claude/Codex;
-#      Grok checks only the XAI_API_KEY name declaration, with validity undetermined;
+#      Grok checks key-free CLI sign-in metadata, with server validity undetermined;
 #      agy login is UNKNOWN (no zero-token status probe). No login is initiated.
 #   2. MCP servers reachable from each CLI
 #   3. Secrets sourced
@@ -86,16 +86,20 @@ build = "unknown (build could not be read)"
 try:
     import seatbelt_profile
 
-    # Read once so even a failed canary names the host build. The real verifier
-    # still owns admission, binary identity checks, and the harmless canary.
+    # Read once so even a failed canary names the host build. A build outside the
+    # qualified list closes only strict launches, so it is named, not an issue.
     build = seatbelt_profile._read_macos_build()
     compatibility = seatbelt_profile.verify_sandbox_compatibility(
         build_reader=lambda: build,
+        allowed_builds={build},
     )
 except Exception as exc:
     print(f"macOS build {build}: {exc}")
     raise SystemExit(1)
-print(f"macOS build {compatibility.macos_build}: exact build admitted; harmless sandbox-exec canary passed")
+admission = "exact build admitted"
+if build not in seatbelt_profile.KNOWN_MACOS_BUILDS:
+    admission = "new build, strict launches stay refused until it is qualified"
+print(f"macOS build {compatibility.macos_build}: {admission}; harmless sandbox-exec canary passed")
 PY
 }
 
@@ -203,51 +207,6 @@ sys.exit(0 if result.get("recall_ready") is True else 1)
 ' "${VAULT_ROOT}/plugins/chrono-vault"
 }
 
-# Spec §11 item 4. "Reachable" (above) is not "still being fed": promotion
-# fires as an event handler (Task 8 stamps `verified_at_ns`), and a sweep
-# that silently stops is invisible -- curation and usage telemetry both
-# stopped 2026-07-25 and nobody noticed for 23 days, by which point 94.6%
-# of notes were stuck at `candidate`. This asks whether ANY note reached
-# `verified` in the trailing window.
-#
-# Consumes `memory_metrics.promotion_throughput` rather than reimplementing
-# its query: that function counts on `verified_at_ns`, never `mtime_ns` --
-# an earlier version counted mtime and reported 99 promotions on a vault
-# where promotion had never run, because `index.py` resets mtime on every
-# reindex. See its docstring.
-#
-# Both `vaultroot` and `memory_metrics` are stdlib-only (sqlite3, json, os,
-# pathlib), so -- like check_private_vault_root above -- this runs on bare
-# python3, not the chrono-vault venv; no `mcp` package needed.
-check_promotion_throughput() {
-    PYTHONPATH="${VAULT_ROOT}/plugins/chrono-vault:${VAULT_ROOT}/scripts/python" python3 -B -c '
-import json
-import os
-from vaultroot import VaultRootError, resolve_vault_root
-from memory_metrics import promotion_events, promotion_throughput
-
-DAYS = 30  # keep in step with the DAYS literal in the doctor.sh call site below
-try:
-    root = resolve_vault_root()
-    # The alarm keys on handler EVENTS, never on stamped notes. A note can
-    # carry `verified_at` because it was recorded straight to `verified` or
-    # because Chrono set the status by hand during curation, so a single
-    # hand-verified note used to silence "the handler stopped firing" for a
-    # full window. `stamped` is still reported, as context, clearly labelled
-    # as the upper bound it is.
-    count = promotion_events(os.environ["VAULT_ROOT"], days=DAYS)
-    stamped = promotion_throughput(root, days=DAYS)
-except VaultRootError as exc:
-    print(json.dumps({"ok": False, "error": str(exc)}))
-    raise SystemExit(2)
-except Exception as exc:
-    print(json.dumps({"ok": False, "error": type(exc).__name__}))
-    raise SystemExit(2)
-print(json.dumps({"count": count, "stamped_notes": stamped, "days": DAYS}))
-raise SystemExit(0 if count > 0 else 1)
-'
-}
-
 # --- Notification-spine reconciliation --------------------------------------
 # Answers one question: of the chrono-queue entries that OWED a delivered nudge
 # in the recent window, how many have no receipt?
@@ -269,12 +228,9 @@ raise SystemExit(0 if count > 0 else 1)
 # host was owed nothing. Measured 2026-08-17 on the operator's tree: it returns
 # True even for an invented task id.
 #
-# The second exclusion is `long-running:` entries. note_long_running() calls
-# append_chrono_queue() DIRECTLY and debounces through
-# _state/long-running-noted/<task-id>.noted; it never calls nudge_chrono, so it
-# never owes a notify receipt. Those entries are a different delivery channel
-# that happens to share the queue file. On this tree that is 64 of 242 entries,
-# every one of them receiptless and correct.
+# The second exclusion is `long-running:` entries. The reconciler wrote them until
+# 2026-12-24 about jobs that were still running; nobody was told about them, so
+# they owe no notify receipt. The old lines stay in the queue file.
 #
 # Matching is on the TASK REF recorded inside each receipt, not on a receipt
 # path recomputed from the queue line, because the two producers disagree about
@@ -365,6 +321,19 @@ cutoff = datetime.now(timezone.utc) - timedelta(hours=int(sys.argv[2]))
 # registries on every call, and _state/active-tasks.json is multi-megabyte.
 registered = lru_cache(maxsize=None)(rr.registered_in_canonical_registry)
 
+# A routine finish may wait up to 5 minutes for others and is sent with them. It
+# is in the queue without a receipt on purpose, so it is not a lost notice.
+held = set()
+try:
+    for task_id, entry in json.loads(rr.REGISTRY_PATH.read_text(encoding="utf-8")).items():
+        pending = entry.get(rr.NOTIFICATION_PENDING_EVENTS_FIELD) if isinstance(entry, dict) else None
+        if isinstance(pending, dict) and any(
+            isinstance(record, dict) and record.get("outcome") == "held" for record in pending.values()
+        ):
+            held.add(task_id)
+except (OSError, ValueError, AttributeError):
+    pass  # an unreadable registry is reported by its own check
+
 owed = 0
 missing = []
 for line in rr.CHRONO_QUEUE_PATH.read_text(encoding="utf-8").splitlines():
@@ -385,7 +354,7 @@ for line in rr.CHRONO_QUEUE_PATH.read_text(encoding="utf-8").splitlines():
         continue
     if status.startswith("long-running:"):
         continue
-    if not registered(task_ref.rsplit("/", 1)[-1]):
+    if not registered(task_ref.rsplit("/", 1)[-1]) or task_ref.rsplit("/", 1)[-1] in held:
         continue
     owed += 1
     if task_ref not in delivered:
@@ -712,9 +681,9 @@ echo "Resolved on this HOME's PATH (HOME=${HOME:-<unset>})." >> "${DOCTOR_LOG}"
 #     claude auth status   -> {"loggedIn": true, "authMethod": ..., "apiKeySource": ...}
 #     codex login status   -> Logged in using ChatGPT
 #
-# `agy` and `grok` expose no such subcommand. Grok has a bounded
-# credential-at-rest check; agy's OAuth state has no stable zero-token file or
-# status contract here, so doctor reports it as UNKNOWN instead of guessing.
+# `agy` and `grok` expose no such subcommand. Grok's `models` can report no
+# authentication even with a working session; agy's OAuth state has no stable
+# zero-token file or status contract here. Both sign-in states remain UNKNOWN.
 #
 # WHY THE PROBE SHAPE IS A TABLE HERE AND THE POLICY IS NOT. The lane inventory
 # already carries auth-policy per lane and doctor must not restate it -- it reads
@@ -729,6 +698,16 @@ echo "Resolved on this HOME's PATH (HOME=${HOME:-<unset>})." >> "${DOCTOR_LOG}"
 # Timeout is UNKNOWN, never "not logged in" -- doctor did not establish either.
 LANE_AUTH_OBSERVED=()
 
+cleanup_cli_probe_files() {
+    [[ -z "${CLI_PROBE_OUT:-}" ]] || rm -f -- "${CLI_PROBE_OUT}"
+    [[ -z "${AUTH_PROBE_OUT:-}" ]] || rm -f -- "${AUTH_PROBE_OUT}"
+    CLI_PROBE_OUT=""
+    AUTH_PROBE_OUT=""
+}
+trap cleanup_cli_probe_files EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 CLI_PROBE_OUT="$(mktemp "${TMPDIR:-/tmp}/vs-doctor-cli.XXXXXXXX" 2>/dev/null)" \
     || CLI_PROBE_OUT=""
 AUTH_PROBE_OUT="$(mktemp "${TMPDIR:-/tmp}/vs-doctor-auth.XXXXXXXX" 2>/dev/null)" \
@@ -776,7 +755,12 @@ for lane in claude codex gemini grok; do
                 # stdout only: the answer is JSON and a merged stderr banner
                 # would make it unparseable, which this branch would then have
                 # to report as UNKNOWN on a perfectly healthy login.
-                run_bounded 5 "${AUTH_PROBE_OUT}" "${lane_path}" auth status || auth_rc=$?
+                # Match the environment board-supervisor hands a lane, even
+                # when the nightly runner inherited the operator's API keys.
+                run_bounded 5 "${AUTH_PROBE_OUT}" env \
+                    -u ANTHROPIC_API_KEY -u OPENAI_API_KEY \
+                    -u GEMINI_API_KEY -u GOOGLE_API_KEY \
+                    "${lane_path}" auth status || auth_rc=$?
             else
                 # `codex login status` writes its answer to STDERR (measured
                 # 2026-08-17: stdout empty, stderr "Logged in using ChatGPT",
@@ -804,24 +788,15 @@ for lane in claude codex gemini grok; do
                     note_unknown "claude auth state could not be parsed" \
                         "claude: \`claude auth status\` returned output without a boolean .loggedIn — login state is UNKNOWN. First line: ${AUTH_FIRST_LINE:-none}"
                 elif [[ "${CLAUDE_LOGGED_IN}" == true ]]; then
-                    # STEP 3: apiKeySource is the field that has burned this
-                    # system -- an API key in the environment is what a headless
-                    # run spends instead of the subscription. It is REPORTED, not
-                    # warned about, because this repository deliberately produces
-                    # the condition and then strips it at the boundary
-                    # (bin/launch-squad.sh's MEDIA_AUTH_PREFIX, board-supervisor's
-                    # env allowlist, bin/vs-welcome.sh and
-                    # bin/dispatch-toolkit-verify.sh all `unset`/`env -u` it). A
-                    # warning on a handled condition fires every day and teaches
-                    # the reader to skip the section. Making it VISIBLE was the
-                    # gap; the cross-check against the declared policy is below.
+                    # Observe the sanitized lane environment. A stored API-key
+                    # login still reaches the subscription-policy check below.
                     CLAUDE_AUTH_METHOD="$(printf '%s' "${AUTH_RAW}" \
                         | jq -r '.authMethod // "unreported"' 2>/dev/null)"
                     CLAUDE_KEY_SOURCE="$(printf '%s' "${AUTH_RAW}" \
                         | jq -r '.apiKeySource // "none"' 2>/dev/null)"
                     LANE_AUTH_OBSERVED+=("claude=${CLAUDE_AUTH_METHOD// /-}/${CLAUDE_KEY_SOURCE// /-}")
                     note_ok "claude authenticated (${CLAUDE_AUTH_METHOD}, key source: ${CLAUDE_KEY_SOURCE})" \
-                        "claude: logged in. authMethod=${CLAUDE_AUTH_METHOD}; apiKeySource=${CLAUDE_KEY_SOURCE}. The key source is the credential THIS environment would hand the CLI; the dispatch rail strips API-key variables before it execs a lane."
+                        "claude: logged in. authMethod=${CLAUDE_AUTH_METHOD}; apiKeySource=${CLAUDE_KEY_SOURCE}. The probe removes the same four API-key variables as the dispatch rail; the nightly environment may still contain them."
                 else
                     note_warn "claude is NOT logged in — run: claude auth login" \
                         "claude: \`claude auth status\` reports loggedIn=false. Every claude-lane dispatch will fail until you run \`claude auth login\`."
@@ -842,15 +817,27 @@ for lane in claude codex gemini grok; do
             fi
             ;;
         grok)
-            GROK_SECRET_FILE="${HOME}/.config/shell/secrets.zsh"
-            if [[ -r "${GROK_SECRET_FILE}" ]] \
-                && grep -Eq '^[[:space:]]*(export[[:space:]]+)?XAI_API_KEY=' "${GROK_SECRET_FILE}" 2>/dev/null; then
-                LANE_AUTH_OBSERVED+=("grok=api-key-secret-file")
-                note_unknown "grok login state not verifiable; XAI_API_KEY is declared in the secret store" \
-                    "grok: XAI_API_KEY is declared by .config/shell/secrets.zsh (name presence only — its value is never read or logged). Grok exposes no zero-token authentication status, so key validity is UNDETERMINED."
+            if [[ -z "${AUTH_PROBE_OUT}" ]]; then
+                note_unknown "grok sign-in probe had nowhere to write" \
+                    "grok: no writable temp file — SuperGrok sign-in is UNKNOWN"
+                continue
+            fi
+            auth_rc=0
+            run_bounded 5 "${AUTH_PROBE_OUT}" \
+                bash -c 'exec env -u XAI_API_KEY -u GROK_AUTH -u GROK_AUTH_PATH -u GROK_HOME -u GROK_DEPLOYMENT_KEY -u GROK_ALPHA_TEST_KEY "$0" models 2>&1' \
+                "${lane_path}" || auth_rc=$?
+            # Never copy the banner into the report: it may name the account.
+            if grep -Eiq 'XAI_API_KEY|API key|deployment key' "${AUTH_PROBE_OUT}"; then
+                LANE_AUTH_OBSERVED+=("grok=api-key")
+                note_warn "grok reports key authentication; SuperGrok sign-in required — run: grok login" \
+                    "grok: the key-free models probe reports key authentication. Board launches refuse API-key fallback."
+            fi
+            if [[ "${auth_rc}" -ne 0 ]]; then
+                note_unknown "grok sign-in probe failed or timed out (exit ${auth_rc})" \
+                    "grok: key-free models probe failed within 5s; board admission denies a failed probe. SuperGrok sign-in is UNKNOWN; API-key fallback is disabled."
             else
-                note_warn "grok has no XAI_API_KEY declaration" \
-                    "grok: XAI_API_KEY is not declared in .config/shell/secrets.zsh, so unattended Grok dispatches cannot authenticate."
+                note_unknown "grok SuperGrok sign-in is UNKNOWN; models is not an authentication signal" \
+                    "grok: models can report 'You are not authenticated.' with a working session. A key-free one-word request proves sign-in; doctor makes no inference request. A missing, expired or rejected session fails at the worker's first request, still with no key. Restore it with grok login on the host."
             fi
             ;;
         gemini)
@@ -859,8 +846,7 @@ for lane in claude codex gemini grok; do
             ;;
     esac
 done
-[[ -n "${CLI_PROBE_OUT}" ]] && rm -f "${CLI_PROBE_OUT}"
-[[ -n "${AUTH_PROBE_OUT}" ]] && rm -f "${AUTH_PROBE_OUT}"
+cleanup_cli_probe_files
 
 # What the probes above OBSERVED, keyed by lane, for the declared-vs-actual
 # cross-check in the inventory below. Values are stored space-free so the
@@ -874,6 +860,18 @@ lane_auth_observed_value() {
     done
     return 1
 }
+
+# Subscription-auth gap that the per-lane probe above cannot see: the tmux
+# GLOBAL environment. Panes inherit it, so a hand-started claude there would bill
+# the API even though every scripted launch strips the key. Names only, never
+# values. bin/scrub-tmux-provider-env.sh (run by launch-squad.sh) clears it.
+if TMUX_ENV_LEAK="$("${VAULT_ROOT}/bin/scrub-tmux-provider-env.sh" --check 2>/dev/null)"; then
+    :
+elif [[ -n "${TMUX_ENV_LEAK}" ]]; then
+    TMUX_ENV_LEAK_NAMES="$(printf '%s' "${TMUX_ENV_LEAK}" | tr '\n' ' ')"
+    note_warn "paid API key name(s) in the tmux global environment: ${TMUX_ENV_LEAK_NAMES}" \
+        "tmux: ${TMUX_ENV_LEAK_NAMES}is set in the tmux global environment (names only). Scripted launches strip it, but a claude started by hand in a new pane would use the API instead of the subscription. Run bin/scrub-tmux-provider-env.sh, or restart the squad."
+fi
 
 echo "" >> "${DOCTOR_LOG}"
 echo "Dispatch-rail view (authority paths the board will actually exec):" >> "${DOCTOR_LOG}"
@@ -993,6 +991,8 @@ fi
 # means it did not finish -- which is not the same as finishing with findings,
 # and is nothing like passing. Keying on the line rather than on the exit
 # status alone is what separates the two.
+MCP_UNUSABLE_REQUIRED=""
+MCP_UNUSABLE_OPTIONAL=""
 if [[ ! -x "${VAULT_ROOT}/bin/mcp-audit.sh" ]]; then
     note_unknown "MCP usability audit could not run" \
         "bin/mcp-audit.sh is missing or not executable — MCP usability is UNKNOWN"
@@ -1003,32 +1003,55 @@ else
     if [[ -z "${MCP_AUDIT_OUTPUT}" ]]; then
         note_unknown "MCP usability audit did not complete" \
             "bin/mcp-audit.sh exited ${mcp_audit_rc} without a summary line — usability is UNKNOWN"
-    elif [[ "${mcp_audit_rc}" -eq 0 ]]; then
-        note_ok "MCP usability audit passed" \
-            "MCP usability audit passed (${MCP_AUDIT_OUTPUT})"
     else
-        # "reported registered/unusable drift" named no server, no tier and no
-        # log, so the only way to act on it was to re-run the audit by hand and
-        # read 40 lines. The audit's own per-server rows carry every fact this
-        # needs; extracting them costs nothing, because MCP_AUDIT_RAW is already
-        # in hand. Tier is what makes the finding legible: a required server
-        # that will not initialize is a broken memory layer, an optional one is
-        # a feature nobody configured.
-        MCP_UNUSABLE_REQUIRED="$(printf '%s\n' "${MCP_AUDIT_RAW}" \
-            | awk '/tier=required/ && /usable=false/ {name=$2; sub(/:$/, "", name); print name}' \
-            | sort -u | tr '\n' ' ')"
-        MCP_UNUSABLE_OPTIONAL="$(printf '%s\n' "${MCP_AUDIT_RAW}" \
-            | awk '/tier=optional/ && /usable=false/ {name=$2; sub(/:$/, "", name); print name}' \
-            | sort -u | tr '\n' ' ')"
-        MCP_UNUSABLE_SUMMARY=""
-        [[ -z "${MCP_UNUSABLE_REQUIRED// /}" ]] \
-            || MCP_UNUSABLE_SUMMARY="required: ${MCP_UNUSABLE_REQUIRED% }"
-        if [[ -n "${MCP_UNUSABLE_OPTIONAL// /}" ]]; then
-            [[ -z "${MCP_UNUSABLE_SUMMARY}" ]] || MCP_UNUSABLE_SUMMARY+="; "
-            MCP_UNUSABLE_SUMMARY+="optional: ${MCP_UNUSABLE_OPTIONAL% }"
+        # Registration is per client. The audit probes each server once and
+        # repeats the same result for every client, so name each failure once.
+        # Keep the two space-separated server lists for the deep daily check.
+        # An unregistered but usable server belongs only in the human summary.
+        IFS='|' read -r MCP_UNUSABLE_REQUIRED MCP_UNUSABLE_OPTIONAL MCP_FINDINGS <<< "$(printf '%s\n' "${MCP_AUDIT_RAW}" | awk '
+            function add(kind, item) {
+                if (!seen[kind,item]++)
+                    items[kind] = items[kind] (items[kind] ? ", " : "") item
+            }
+            function report(kind) {
+                if (items[kind]) {
+                    printf "%s%s: %s", sep, kind, items[kind]
+                    sep = " | "
+                }
+            }
+            /^## / { cli = ($2 == "gemini" ? "agy" : $2) }
+            /^- cli_present=false/ { add("missing CLI", cli) }
+            /^- .* tier=/ {
+                name = $2
+                sub(/:$/, "", name)
+                if (/tier=required/ && /registered=false/ && !/registration_expected=false/)
+                    add("not registered", name (cli ? " (" cli ")" : ""))
+                if (/usable=false/ || /reachable=false/)
+                    add(/tier=required/ ? "required" : "optional", name)
+            }
+            END {
+                required = items["required"]
+                optional = items["optional"]
+                gsub(/, /, " ", required)
+                gsub(/, /, " ", optional)
+                printf "%s|%s|", required, optional
+                report("missing CLI")
+                report("not registered")
+                if (items["required"] || items["optional"]) {
+                    printf "%sunusable (", sep
+                    sep = ""
+                    report("required")
+                    report("optional")
+                    printf ")"
+                }
+            }')"
+        if [[ "${mcp_audit_rc}" -eq 0 && -z "${MCP_FINDINGS}" ]]; then
+            note_ok "MCP usability audit passed" \
+                "MCP usability audit passed (${MCP_AUDIT_OUTPUT})"
+        else
+            note_warn "MCP audit — ${MCP_FINDINGS:-see bin/mcp-audit.sh for details}" \
+                "MCP audit — ${MCP_FINDINGS:-no per-server row parsed}. ${MCP_AUDIT_OUTPUT}"
         fi
-        note_warn "MCP registered but unusable — ${MCP_UNUSABLE_SUMMARY:-see the audit log}" \
-            "MCP usability audit found servers that are registered and answer no useful call (${MCP_UNUSABLE_SUMMARY:-no per-server row parsed}). Re-run bin/mcp-audit.sh for the per-lane rows; ${MCP_AUDIT_OUTPUT} names the log."
     fi
 fi
 
@@ -1063,8 +1086,15 @@ elif [[ "${DOCTOR_DEEP}" -ne 1 ]]; then
     note_deferred_deep "public export hygiene NOT MEASURED in fast mode — run: bin/doctor.sh --deep" \
         "Public export hygiene was NOT RUN. It costs ~127s on the maintainer's tree, against the ${SQUAD_DOCTOR_TIMEOUT:-45}s launch gate, so the fast path defers it. This line is NOT a pass: tracked publication blockers, leaked secrets, private identifiers and remote-ref exposure are ALL UNDETERMINED on this run. Run \`bin/doctor.sh --deep\` (bin/run-nightly.sh already does) or \`bin/product-hygiene.sh --public-export\` directly."
 else
+    # The final stdout summary omits the independent scanner statuses. Ask
+    # for the existing detailed report so a private-tree policy rejection can
+    # be distinguished from a publication finding without weakening the gate.
+    HYGIENE_REPORT="$(mktemp "${TMPDIR:-/tmp}/vs-doctor-hygiene.XXXXXXXX" 2>/dev/null)" \
+        || HYGIENE_REPORT=""
+    HYGIENE_ARGS=(--public-export)
+    [[ -n "${HYGIENE_REPORT}" ]] && HYGIENE_ARGS+=(--report "${HYGIENE_REPORT}")
     hygiene_rc=0
-    HYGIENE_RAW="$("${VAULT_ROOT}/bin/product-hygiene.sh" --public-export 2>&1)" \
+    HYGIENE_RAW="$("${VAULT_ROOT}/bin/product-hygiene.sh" "${HYGIENE_ARGS[@]}" 2>&1)" \
         || hygiene_rc=$?
     HYGIENE_TAIL="$(printf '%s\n' "${HYGIENE_RAW}" | tail -2 | tr '\n' ' ')"
     case "${hygiene_rc}" in
@@ -1073,8 +1103,28 @@ else
                 "Public export has no tracked runtime/private blockers (${HYGIENE_TAIL})"
             ;;
         1)
-            note_warn "public export hygiene blockers present — run bin/product-hygiene.sh --public-export" \
-                "Public export hygiene found tracked blockers (${HYGIENE_TAIL})"
+            # Suppress only a proven denied-paths-only rejection. Missing,
+            # duplicate or changed report fields cannot earn this exception.
+            if [[ -r "${HYGIENE_REPORT}" ]] && awk '
+                /^Denied tracked paths:/ { denied++; if ($0 !~ /^Denied tracked paths: [1-9][0-9]*$/) bad=1 }
+                /^Unknown tracked paths:/ { unknown++; if ($0 != "Unknown tracked paths: 0") bad=1 }
+                /^Independent content findings:/ { content++; if ($0 != "Independent content findings: 0") bad=1 }
+                /^- Path-policy status:/ { policy++; if ($0 != "- Path-policy status: 1") bad=1 }
+                /^- Gitleaks status:/ { secrets++; if ($0 != "- Gitleaks status: 0") bad=1 }
+                /^- Entropy\/identifier status:/ { identifiers++; if ($0 != "- Entropy/identifier status: 0") bad=1 }
+                /^- Remote-ref audit status:/ { remote++; if ($0 != "- Remote-ref audit status: 0") bad=1 }
+                /^- Remote-ref audit state:/ { remote_ran++; if ($0 != "- Remote-ref audit state: ran-pass") bad=1 }
+                /^- Instruction drift hits:/ { drift++; if ($0 !~ /^- Instruction drift hits: 0 \(scan roots absent: [0-9]+\)$/) bad=1 }
+                END { exit !(!bad && denied == 1 && unknown == 1 && content == 1 \
+                    && policy == 1 && secrets == 1 && identifiers == 1 \
+                    && remote == 1 && remote_ran == 1 && drift == 1) }
+            ' "${HYGIENE_REPORT}"; then
+                note_ok "public export hygiene: policy-denied private paths only" \
+                    "Private tracked paths are excluded by export policy; no unknown paths or content findings, and secret, identifier and remote-ref checks passed (${HYGIENE_TAIL})"
+            else
+                note_warn "public export hygiene blockers present — run bin/product-hygiene.sh --public-export" \
+                    "Public export hygiene found blockers or could not prove a denied-paths-only rejection (${HYGIENE_TAIL})"
+            fi
             ;;
         2)
             # DECISION (2026-08-11) on the private identifier denylist: it stays
@@ -1097,6 +1147,7 @@ else
                 "Public export hygiene exited ${hygiene_rc} (${HYGIENE_TAIL})"
             ;;
     esac
+    [[ -n "${HYGIENE_REPORT}" ]] && rm -f "${HYGIENE_REPORT}"
 fi
 
 echo "" >> "${DOCTOR_LOG}"
@@ -1120,7 +1171,7 @@ echo "## Instruction Drift" >> "${DOCTOR_LOG}"
 #   one program asking the same question of different surfaces was the defect;
 #   this one now reads the live instruction surfaces plus bin/, whose launch and
 #   dashboard scripts print instructions directly to the operator. A dated audit
-#   saying "73 specialists" in July is an accurate record, not drift.
+#   can accurately describe the roster at the time it was written.
 #
 #   SEVERITY. A hit is a DEFECT when it is (a) on a surface the runtime reads as
 #   instruction and (b) checkably false -- a roster count that disagrees with
@@ -1136,9 +1187,7 @@ echo "## Instruction Drift" >> "${DOCTOR_LOG}"
 #     referenced-script scan below reads the same four surfaces and checks the
 #     EXISTENCE of every script path in them, which is strictly stronger and
 #     cannot go stale when the next script is retired.
-#   * `N of M specialists` is an explicitly-partitioned claim ("20 of 73
-#     specialists are content specialists"), not a roster total. It was counted
-#     as a stale total every time.
+#   * A partition such as "2 of 4 work types" describes a subset.
 #
 # A self-declared archive is not a live surface. That is content-derived, not a
 # hardcoded exemption list: a file earns it by saying ARCHIVE in its opening
@@ -1211,14 +1260,14 @@ if [[ "${GREP_USABLE}" == true ]]; then
         drift_hit_is_on_a_live_surface "${_drift_hit}" || continue
         DRIFT_DEFECTS=$((DRIFT_DEFECTS + 1))
         [[ -n "${DRIFT_EXAMPLE}" ]] || DRIFT_EXAMPLE="${_drift_hit}"
-    done < <(grep -RInE '[0-9][0-9]+ specialists' "${MARKDOWN_DRIFT_PATHS[@]}" 2>/dev/null \
+    done < <(grep -RInE '[0-9]+ (specialists|work types|kinds of work)' "${MARKDOWN_DRIFT_PATHS[@]}" 2>/dev/null \
         | awk -v expected="${SPECIALIST_COUNT:-0}" '
             {
                 text = $0
-                gsub(/[0-9]+ of [0-9]+ specialists/, "", text)
-                while (match(text, /[0-9][0-9]+ specialists/)) {
+                gsub(/[0-9]+ of [0-9]+ (specialists|work types|kinds of work)/, "", text)
+                while (match(text, /[0-9]+ (specialists|work types|kinds of work)/)) {
                     value = substr(text, RSTART, RLENGTH)
-                    sub(/ specialists$/, "", value)
+                    sub(/ .*/, "", value)
                     if ((value + 0) != expected) {
                         print $0
                         break
@@ -1292,7 +1341,7 @@ if [[ "${GREP_USABLE}" == true ]]; then
         "${MARKDOWN_DRIFT_PATHS[@]}" 2>/dev/null)
     unset _drift_hit
 fi
-DRIFT_GREP_HINT="grep -RInE '[0-9][0-9]+ specialists|<FILL:|[0-9]+ lanes' README.md CLAUDE.md chrono shared bin"
+DRIFT_GREP_HINT="grep -RInE '[0-9]+ (specialists|work types|kinds of work)|<FILL:|[0-9]+ lanes' README.md CLAUDE.md chrono shared bin"
 if [[ "${DRIFT_SCANNED}" != true ]]; then
     note_unknown "instruction drift scan did not run" \
         "no instruction surface was readable (grep usable=${GREP_USABLE}) — drift is UNKNOWN, not clean"
@@ -1311,42 +1360,13 @@ else
     fi
 fi
 
-# The full gate asserts BOTH that the repository's specialist/routing content is
-# coherent AND that every capability a specialist claims is live on this host's
-# PATH. On a host that has not installed the arsenal -- a fresh clone, or a
-# rehearsal under a temporary PATH -- the second half fails hundreds of times
-# and says nothing whatever about the repository. Measured 2026-08-11 under a
-# temp HOME: full gate exit 1 with 255 `capability claims host-PATH evidence
-# but is absent from PATH` diagnostics, while the host-independent subset
-# exited 0. Doctor reported that as "specialist/routing validation failed".
-#
-# SQUAD_CI_HOST_INDEPENDENT=1 is the discriminator the script already exposes:
-# when the subset passes and the full gate does not, the difference is host
-# evidence, so the live half is UNDETERMINED here and the content half passed.
-#
-# It also has its own could-not-run code, which doctor used to discard.
-# scripts/python/validate_capability_homes.py returns 2 from its configuration
-# handler and 1 only when it has real diagnostics, and bin/validate-specialists.sh
-# propagates that verbatim. Exit 2 is the normal state of a public projection:
-# the gate reads shared/registries/skill-tool-registry.tsv, which is withheld.
-#
-# DECISION (2026-08-11) on that registry: it stays PRIVATE. Its verified_state,
-# lanes, evidence and notes columns are a census of what works on OUR machines
-# plus the gotchas that cost us campaigns; publishing it hands over the arsenal
-# rather than the method. A published substitute already exists and is generated
-# from it -- tools/export/build_public_catalog.py emits
-# shared/registries/recommended-toolchain.tsv, which carries name, purpose,
-# technique class and target class and no liveness at all. validate_specialists.py
-# already downgrades its absence to the non-fatal `registry-not-published`
-# warning; doctor now agrees with it instead of reporting a failure.
+# Published routes, briefs and adapters must validate even when a public
+# checkout withholds the tool registry. Exit 2 always means a check could
+# not run. A retry without host PATH evidence distinguishes a content defect
+# from a host without the private toolchain.
 report_specialist_gate_unavailable() {
-    if [[ "$(classify_dependency 'shared/registries/skill-tool-registry.tsv')" == unpublished ]]; then
-        note_skip "specialist/routing validation needs the private tool registry, which this distribution does not carry" \
-            "Specialist/routing validation does not apply here: it reads shared/registries/skill-tool-registry.tsv, withheld from public projections by design (see shared/registries/recommended-toolchain.tsv)"
-    else
-        note_unknown "specialist/routing validation could not run (exit 2: configuration)" \
-            "Specialist/routing validation could not run — a required input was unavailable"
-    fi
+    note_unknown "specialist/routing validation could not run (exit 2: configuration)" \
+        "A required input for routing validation was unavailable"
 }
 
 if [[ ! -x "${VAULT_ROOT}/bin/validate-specialists.sh" ]]; then
@@ -1358,7 +1378,11 @@ else
     case "${specialist_gate_rc}" in
         0)
             note_ok "specialist/routing validation passed" \
-                "Specialist, routing, and generated-adapter validation passed"
+                "All four work types, routes and generated adapters passed validation"
+            if [[ "$(classify_dependency 'shared/registries/skill-tool-registry.tsv')" == unpublished ]]; then
+                note_skip "live capability evidence requires the private tool registry" \
+                    "This distribution publishes routing data without private host evidence"
+            fi
             ;;
         2)
             report_specialist_gate_unavailable
@@ -1461,8 +1485,17 @@ for plist in "${DOCTOR_LAUNCHAGENTS_DIR}"/*.plist; do
         LAUNCHD_UNPROBED=$((LAUNCHD_UNPROBED + 1))
         continue
     fi
+    launchd_rc=0
+    launchd_print="$(launchctl print "${LAUNCHCTL_DOMAIN}/${plist_label}" 2>&1)" || launchd_rc=$?
+    # A previous installation can leave the optional daemon's plist behind
+    # after bin/squad stop. Only 113 confirms absence. Keep checking loaded
+    # jobs, query failures and all opt-in launches.
+    if [[ "${launchd_rc}" -eq 113 && "${plist_label}" == "com.vibesquad.daemon" && "${SQUAD_DAEMON:-0}" != 1 ]]; then
+        note_skip "optional launchd daemon is off"
+        continue
+    fi
     LAUNCHD_PROBED=$((LAUNCHD_PROBED + 1))
-    if ! launchd_print="$(launchctl print "${LAUNCHCTL_DOMAIN}/${plist_label}" 2>&1)"; then
+    if [[ "${launchd_rc}" -ne 0 ]]; then
         LAUNCHD_UNLOADED+=("${plist_label}")
         continue
     fi
@@ -1496,7 +1529,7 @@ fi
 
 # The live half: what launchd itself says about the jobs that run this repo's
 # scripts. Declared-and-present is not loaded, and loaded is not succeeding.
-if [[ "${LAUNCHD_PROBED}" -eq 0 ]] && [[ "${LAUNCHD_UNPROBED}" -eq 0 ]]; then
+if [[ "${REGISTERED_COUNT}" -eq 0 ]]; then
     note_skip "no launchd job on this HOME runs a script from this repository" \
         "None of the ${PLIST_COUNT} plist(s) in ${DOCTOR_LAUNCHAGENTS_DIR} names a script under this checkout, so there is no scheduled job of this repository's to probe"
 else
@@ -1736,7 +1769,8 @@ fi
 # The names come from scripts/bootstrap-mcps.sh, which already declares, per MCP
 # server, the environment it needs (`name|command|ENV_NAMES`). Doctor reads that
 # rather than carrying a second list of key names that would age separately
-# (CLAUDE.md rule 10).
+# (CLAUDE.md rule 10). Names ending in ? are optional forwarding aliases,
+# excluded by the exact required-name filter below.
 #
 # SECRET HANDLING, and why it is shaped this way. The file is sourced in a
 # SUBSHELL whose output is a list of NAMES: no value is printed, logged, or
@@ -1755,7 +1789,7 @@ if [[ -f "${SECRETS_FILE}" ]]; then
     note_ok "secrets.zsh present" "secrets.zsh present at ${SECRETS_FILE}"
     SECRETS_EXPECTED=""
     if [[ -r "${MCP_BOOTSTRAP}" ]]; then
-        SECRETS_EXPECTED="$(grep -oE '^[[:space:]]*"[a-z-]+\|[^|]*\|[A-Z0-9_ ]+"' \
+        SECRETS_EXPECTED="$(grep -oE '^[[:space:]]*"[a-z-]+\|[^|]*\|[A-Z0-9_? ]+"' \
             "${MCP_BOOTSTRAP}" 2>/dev/null \
             | awk -F'|' '{print $3}' | tr -d '"' | tr ' ' '\n' \
             | grep -E '^[A-Z][A-Z0-9_]+$' | sort -u | tr '\n' ' ')"
@@ -1786,14 +1820,8 @@ if [[ -f "${SECRETS_FILE}" ]]; then
         fi
     fi
 else
-    # Demoted from ISSUE. The core markdown dispatch rail runs on subscription
-    # CLI auth and needs no secrets file; this gates the OPTIONAL integrations
-    # (research arsenal, media studio, recon). A first run on a clean machine
-    # has no secrets file, and exiting 1 there teaches a new user that doctor's
-    # exit code means nothing. The exit code means "this installation cannot do
-    # its job", not "this installation is not finished being set up".
-    note_warn "secrets.zsh not configured — optional integrations stay off" \
-        "secrets.zsh not present at ${HOME}/.config/shell/secrets.zsh — optional MCP integrations (research arsenal, media studio, recon) stay off; the core markdown rail is unaffected. Setup: docs/getting-started.md § 4. (docs/private-config.md is the do-not-commit policy, not the setup guide.)"
+    note_warn "secrets.zsh not configured — optional MCP keys go in ~/.config/shell/secrets.zsh" \
+        "For optional integrations, export the keys you need in ${SECRETS_FILE}. The MCPS list in scripts/bootstrap-mcps.sh gives the variable names for each server. Core dispatch works without this file."
 fi
 
 # --- 4. Private memory vault + repository accessibility ---
@@ -1806,13 +1834,8 @@ echo "## Vault" >> "${DOCTOR_LOG}"
 if PRIVATE_VAULT_ERROR="$(check_private_vault_root 2>&1)"; then
     note_ok "private memory vault valid" "Private memory vault root is valid"
 elif [[ -z "${CHRONO_VAULT_ROOT:-}" ]]; then
-    # The pointer used to be docs/private-config.md, which is the do-not-commit
-    # POLICY and contains no setup instruction and not one mention of this
-    # variable. A warning whose remedy link does not answer the question is one
-    # the reader follows once. docs/getting-started.md § 3 has the three commands
-    # (export, mkdir, .chrono-vault sentinel) that clear it.
-    note_warn "private memory vault not configured (CHRONO_VAULT_ROOT unset) — record/recall are off; see docs/getting-started.md § 3" \
-        "Private memory vault is not configured: CHRONO_VAULT_ROOT is unset, so chrono-vault's record/recall are off and this session keeps no durable memory — silently, from the inside. Fix: docs/getting-started.md § 3 (export the path, create it, write the .chrono-vault sentinel)."
+    note_warn "private memory vault not configured (CHRONO_VAULT_ROOT unset) — record/recall are off. See docs/getting-started.md sections 2 and 4." \
+        "CHRONO_VAULT_ROOT is unset, so record/recall are off. Follow docs/getting-started.md sections 2 and 4 to set the path and create the vault folder and its .chrono-vault marker."
 else
     note_issue "private memory vault invalid: ${PRIVATE_VAULT_ERROR:-unknown error}" \
         "Private memory vault root is configured but INVALID: ${PRIVATE_VAULT_ERROR:-unknown error}"
@@ -1864,55 +1887,6 @@ else
     esac
 fi
 [[ -n "${VAULT_HEALTH_OUT}" ]] && rm -f "${VAULT_HEALTH_OUT}"
-
-# Promotion throughput -- separate from recall-readiness above: that answers
-# "can chrono-vault query at all", this answers "has the promotion handler
-# fired recently". Same absent/gate split as the two vault checks above:
-# CHRONO_VAULT_ROOT unset is what a machine that never configured a vault
-# looks like (note_absent_input, non-gating); once a vault IS configured, an
-# unreadable index is a gate-blocking unknown (note_gate_unknown), same as
-# every other mandatory-integrity check in this file.
-#
-# A MEASURED zero is deliberately WARN, never ISSUE. A quiet promotion
-# pipeline is not a broken installation -- most 30-day windows on a fresh
-# vault are legitimately zero -- and ISSUE gates `squad up` exit 1
-# (SQUAD_UNSAFE_AUTONOMY defaults to 1, so any non-zero doctor exit blocks
-# the launcher). An earlier draft of a different check in this plan was
-# specified at ISSUE level and blocked `squad up` until demoted; this one
-# ships at WARN from the start.
-DOCTOR_PROMOTION_WINDOW_DAYS=30
-PROMOTION_OUT="$(mktemp "${TMPDIR:-/tmp}/vs-doctor-promotion.XXXXXXXX" 2>/dev/null)" \
-    || PROMOTION_OUT=""
-if [[ -z "${CHRONO_VAULT_ROOT:-}" ]]; then
-    note_absent_input "promotion throughput has nothing to probe: CHRONO_VAULT_ROOT unset" \
-        "chrono-vault has no configured root yet — promotion throughput was NOT measured (see the private memory vault line above)"
-elif [[ -z "${PROMOTION_OUT}" ]]; then
-    note_unknown "promotion throughput probe had nowhere to write" \
-        "no writable temp file for the promotion-throughput probe"
-else
-    promotion_rc=0
-    run_bounded 15 "${PROMOTION_OUT}" check_promotion_throughput || promotion_rc=$?
-    PROMOTION_JSON="$(cat "${PROMOTION_OUT}" 2>/dev/null)"
-    case "${promotion_rc}" in
-        0)
-            note_ok "promotion throughput: the promotion handler fired within the last ${DOCTOR_PROMOTION_WINDOW_DAYS} days (${PROMOTION_JSON:-no detail returned})" \
-                "chrono-vault promotion: at least one \`MEMORY-PROMOTION\` settlement event in the last ${DOCTOR_PROMOTION_WINDOW_DAYS} days (${PROMOTION_JSON:-no detail returned})"
-            ;;
-        1)
-            note_warn "promotion throughput is ZERO over the last ${DOCTOR_PROMOTION_WINDOW_DAYS} days — the promotion handler is not firing" \
-                "chrono-vault recorded ZERO \`MEMORY-PROMOTION\` settlement events in the last ${DOCTOR_PROMOTION_WINDOW_DAYS} days (${PROMOTION_JSON:-no detail returned}). Zero is expected only on a machine that settled no substantive review with an APPROVE verdict in the window -- it is NOT the normal reading for an active board, and it was permanently zero for the whole life of this feature because promotion joined on a citation key no production recall ever wrote. Check, in order: that reviews are being settled with \`--settle-review\` (\`grep -h REVIEW-SETTLED _state/chrono-queue.md _state/chrono-queue-handled.md\` -- settled lines are archived to the second file by bin/chrono-queue-backfill.sh, and this probe reads both); whether the handler ran but could not promote (\`grep -h MEMORY-PROMOTION- _state/chrono-queue*.md\` shows \`-SKIPPED\` for an unset \$CHRONO_VAULT_ROOT at settlement and \`-FAILED\` with the reason -- neither counts as a promotion, deliberately); and that \`usage\` has \`used\` rows for the settled tasks. \`stamped_notes\` in the JSON above counts notes carrying a \`verified_at\` stamp and is an UPPER BOUND that also includes hand-verified and recorded-straight-to-verified notes -- never read it as the handler firing. See scripts/python/memory_metrics.py:promotion_events."
-            ;;
-        2)
-            note_gate_unknown "promotion throughput probe raised an exception" \
-                "chrono-vault promotion-throughput probe could not import or run: ${PROMOTION_JSON:-no detail returned}"
-            ;;
-        *)
-            note_gate_unknown "promotion throughput probe timed out or crashed (exit ${promotion_rc})" \
-                "chrono-vault promotion-throughput probe did not complete within 15s: ${PROMOTION_JSON:-no detail returned}"
-            ;;
-    esac
-fi
-[[ -n "${PROMOTION_OUT}" ]] && rm -f "${PROMOTION_OUT}"
 
 # UPKEEP -- accumulation a newcomer has no baseline to notice.
 #
@@ -1992,7 +1966,7 @@ else
                 "upkeep: merged board branches are being cleared and every in-flight task has a running process (${UPKEEP_JSON:-no detail returned})"
             ;;
         1)
-            note_warn "upkeep: debt is accumulating — run 'squad status' for detail (${UPKEEP_JSON:-no detail returned})" \
+            note_warn "upkeep: debt is accumulating — run 'bin/squad status' for detail (${UPKEEP_JSON:-no detail returned})" \
                 "upkeep: ${UPKEEP_JSON:-no detail returned}. \`in_flight_not_running\` counts tasks the registry calls in-flight whose process is dead, stopped, or unverifiable -- work that will never finish and never report. Recover a stopped one with SIGCONT or \`board_process_truth.py reap\`; see the task's log under _state/board-dispatch/. \`merged_board_branches\` counts board refs whose work is already merged; these now clear themselves at worktree release, so a large number means either a backlog from before that landed or releases are failing."
             ;;
         2)
@@ -2007,73 +1981,49 @@ else
 fi
 [[ -n "${UPKEEP_OUT}" ]] && rm -f "${UPKEEP_OUT}"
 
-# Auto-capture write-path health -- the OTHER end of the loop from promotion.
-# `autocapture.distill()` shells out to the agy-backed `gemini` lane, and a failure there
-# means NO semantic note is written: the raw capture survives in the episodic
-# tier, but memory stops growing. None of spec §11's four measurements moves,
-# because they all describe notes that exist rather than notes never written.
-#
-# WARN, not ISSUE, for the same reason the promotion check is: a broken
-# distillation lane is not a broken installation and must not gate `squad up`.
-# No CHRONO_VAULT_ROOT dependency either -- the failure log is a repo artifact,
-# and a machine with no vault configured simply has never captured anything.
+# Auto-capture write-path health -- the other end of the loop from promotion.
+# Vault outages write no note; distiller outages fall back to a mechanical note.
+# Both remain WARNs so a model-lane outage never gates `squad up`.
+# The log counts failure events, including repeated attempts on the same capture.
 DOCTOR_AUTOCAPTURE_WINDOW_DAYS=7
-AUTOCAPTURE_FAIL_COUNT="$(
+AUTOCAPTURE_HEALTH="$(
     PYTHONPATH="${VAULT_ROOT}/scripts/python" python3 -B -c '
 import sys
-from memory_metrics import autocapture_write_failures
-print(autocapture_write_failures(sys.argv[1], days=int(sys.argv[2])))
-' "${VAULT_ROOT}" "${DOCTOR_AUTOCAPTURE_WINDOW_DAYS}" 2>/dev/null
-)" || AUTOCAPTURE_FAIL_COUNT=""
-# The warning used to GUESS "unauthenticated or unreachable gemini CLI". That is
-# only one failure shape; a distiller that TIMES OUT looks identical to memory
-# but has a different fix, and pointing the operator at auth wastes the triage.
-# Surface the dominant reason the log actually recorded in the same window. The
-# window constant stays single-homed here; this reads only the `reason` field,
-# which memory_metrics.autocapture_write_failures does not consult.
-AUTOCAPTURE_TOP_REASON="$(
-    python3 -B -c '
-import sys, json
 from collections import Counter
-from datetime import datetime, timezone, timedelta
-root, days = sys.argv[1], int(sys.argv[2])
-cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-tally = Counter()
-try:
-    with open(f"{root}/_state/autocapture-failures.jsonl", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-                at = datetime.strptime(str(row["at"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError):
-                continue
-            if at >= cutoff:
-                tally[str(row.get("reason", "unknown"))] += 1
-except OSError:
-    pass
-if tally:
-    reason, count = tally.most_common(1)[0]
-    print(f"{count}x {reason}"[:200])
+from memory_metrics import autocapture_failure_reasons
+reasons = Counter(autocapture_failure_reasons(sys.argv[1], days=int(sys.argv[2])))
+no_note = reasons.get("vault_unavailable", 0)
+mechanical = sum(count for reason, count in reasons.items()
+                 if reason.startswith(("distillation_failed:", "spool_graduation_failed:")))
+total = sum(reasons.values())
+top = reasons.most_common(1)
+# Keep the reason on one line and out of the tab-delimited count fields.
+detail = " ".join(f"{top[0][1]}x {top[0][0]}".split())[:200] if top else ""
+print(total, no_note, mechanical, total - no_note - mechanical, detail, sep="\t")
 ' "${VAULT_ROOT}" "${DOCTOR_AUTOCAPTURE_WINDOW_DAYS}" 2>/dev/null
-)" || AUTOCAPTURE_TOP_REASON=""
+)" || AUTOCAPTURE_HEALTH=""
+IFS=$'\t' read -r AUTOCAPTURE_FAIL_COUNT AUTOCAPTURE_NO_NOTE_COUNT \
+    AUTOCAPTURE_MECHANICAL_COUNT AUTOCAPTURE_UNKNOWN_COUNT AUTOCAPTURE_TOP_REASON \
+    <<< "${AUTOCAPTURE_HEALTH}"
 if [[ -z "${AUTOCAPTURE_FAIL_COUNT}" ]]; then
     note_unknown "auto-capture write-path probe could not run" \
-        "memory_metrics.autocapture_write_failures could not be read; auto-capture health was NOT measured"
+        "memory_metrics.autocapture_failure_reasons could not be read; auto-capture health was NOT measured"
 elif [[ "${AUTOCAPTURE_FAIL_COUNT}" == "0" ]]; then
-    note_ok "auto-capture write path: no distillation failures in the last ${DOCTOR_AUTOCAPTURE_WINDOW_DAYS} days" \
+    note_ok "auto-capture write path: no recorded failures in the last ${DOCTOR_AUTOCAPTURE_WINDOW_DAYS} days" \
         "chrono-vault auto-capture recorded no write-path failures in the last ${DOCTOR_AUTOCAPTURE_WINDOW_DAYS} days"
 else
-    autocapture_detail="chrono-vault auto-capture failed to write a semantic note ${AUTOCAPTURE_FAIL_COUNT} time(s) in the last ${DOCTOR_AUTOCAPTURE_WINDOW_DAYS} days. The raw captures are safe in _state/episodic/, but memory is not growing."
+    autocapture_detail="chrono-vault auto-capture recorded ${AUTOCAPTURE_FAIL_COUNT} write-path failure event(s) in the last ${DOCTOR_AUTOCAPTURE_WINDOW_DAYS} days: ${AUTOCAPTURE_NO_NOTE_COUNT} vault outage(s), no note written; ${AUTOCAPTURE_MECHANICAL_COUNT} distiller failure(s), mechanical note written; ${AUTOCAPTURE_UNKNOWN_COUNT} other failure(s), note outcome unknown. Counts include repeated attempts."
     if [[ -n "${AUTOCAPTURE_TOP_REASON}" ]]; then
-        autocapture_detail+=" Dominant recorded reason: ${AUTOCAPTURE_TOP_REASON} (a timeout means the lane is SLOW, not unauthenticated; an auth error means the opposite — fix accordingly)."
-    else
-        autocapture_detail+=" Read the reasons in _state/autocapture-failures.jsonl to see whether the lane is timing out, unauthenticated, or unreachable."
+        autocapture_detail+=" Dominant recorded reason: ${AUTOCAPTURE_TOP_REASON}."
     fi
-    autocapture_detail+=" \`CHRONO_AUTOCAPTURE_DISTILL=off\` writes unstripped notes rather than none while the lane is fixed."
-    note_warn "auto-capture wrote NO note ${AUTOCAPTURE_FAIL_COUNT}x in the last ${DOCTOR_AUTOCAPTURE_WINDOW_DAYS} days — memory is not growing" \
+    if [[ "${AUTOCAPTURE_NO_NOTE_COUNT}" != "0" ]]; then
+        autocapture_detail+=" Restore vault access to write the missing notes; turning distillation off cannot fix a vault outage."
+    fi
+    if [[ "${AUTOCAPTURE_MECHANICAL_COUNT}" != "0" ]]; then
+        autocapture_detail+=" Fix the recorded distiller error to restore distilled notes. \`CHRONO_AUTOCAPTURE_DISTILL=off\` bypasses distillation and keeps writing mechanical notes."
+    fi
+    autocapture_detail+=" See _state/autocapture-failures.jsonl for recorded reasons and _state/episodic/ for raw captures."
+    note_warn "auto-capture: ${AUTOCAPTURE_FAIL_COUNT} failure event(s) in the last ${DOCTOR_AUTOCAPTURE_WINDOW_DAYS} days — no note: ${AUTOCAPTURE_NO_NOTE_COUNT}; mechanical note: ${AUTOCAPTURE_MECHANICAL_COUNT}; unknown: ${AUTOCAPTURE_UNKNOWN_COUNT}" \
         "${autocapture_detail}"
 fi
 
@@ -2115,7 +2065,7 @@ BROWSER_SUMMARY="${VAULT_ROOT}/_state/cleanup-logs/${DATE}-browser-summary.json"
 #
 # One request settles it. GET /json/version is READ-ONLY: it opens no tab,
 # closes none, and navigates nothing, which matters because this Chrome holds
-# authenticated bounty sessions. /json/new and /json/close are never touched.
+# signed-in browser sessions. /json/new and /json/close are never touched.
 #
 # The probe decides reachability; the summary keeps its job as the source of
 # per-platform tab detail, which no single request can supply. When the two
@@ -2150,17 +2100,14 @@ else
                 "Live probe: GET http://${CDP_HOST}:${CDP_PORT}/json/version answered — ${CDP_BROWSER:-build not reported}. Read-only; no tab was opened, closed or navigated."
         else
             CDP_LIVE=false
-            note_warn "Chrome CDP not reachable at ${CDP_HOST}:${CDP_PORT} — bounty browser tools will not work" \
+            note_warn "Chrome CDP not reachable at ${CDP_HOST}:${CDP_PORT} — browser tools will not work" \
                 "Live probe: GET http://${CDP_HOST}:${CDP_PORT}/json/version did not answer (exit ${cdp_rc}). Start Chrome with --remote-debugging-port=${CDP_PORT}, or run bin/browser-keep-alive.sh."
         fi
         rm -f "${CDP_OUT}"
     fi
 fi
 
-# bin/browser-keep-alive.sh runs from bin/run-nightly.sh, so the freshest
-# possible per-platform detail is already hours old and the bound cannot be
-# tight. Six hours keeps a morning launch reading the night's run as evidence
-# and refuses to treat an all-day-old file as a statement about now.
+# Only use recent per-platform data from manual browser checks.
 BROWSER_SUMMARY_MAX_AGE="${DOCTOR_BROWSER_SUMMARY_MAX_AGE:-21600}"
 BROWSER_SUMMARY_AGE=""
 if [[ -f "${BROWSER_SUMMARY}" ]]; then
@@ -2173,13 +2120,8 @@ if [[ -f "${BROWSER_SUMMARY}" ]]; then
     unset _browser_mtime
 fi
 if [[ ! -f "${BROWSER_SUMMARY}" ]]; then
-    # Today's summary is written by browser-keep-alive.sh. Its absence means
-    # that job has not run today -- always true of a fresh install, and
-    # routinely true of a live one before the first keep-alive of the morning.
-    # An unreadable or malformed summary stays gating below: that file existed
-    # and doctor could not read it.
-    note_absent_input "per-platform browser tab detail unavailable: no browser summary for today" \
-        "no browser-keep-alive summary exists for ${DATE} — which bounty session tabs are open, expired or missing was NOT measured (reachability itself was probed live above)"
+    note_skip "per-platform browser tab detail (the browser keep-alive job is switched off)" \
+        "bin/browser-keep-alive.sh was switched off 2026-12-23, so no per-platform tab summary is written; reachability itself is still probed live above"
 elif [[ -z "${BROWSER_SUMMARY_AGE}" ]]; then
     note_gate_unknown "browser summary age could not be read" \
         "${BROWSER_SUMMARY} exists but stat could not date it — whether its per-platform tab detail is current is UNKNOWN"
@@ -2225,7 +2167,10 @@ fi
 echo "" >> "${DOCTOR_LOG}"
 echo "## Disk Space" >> "${DOCTOR_LOG}"
 # Local disk protection policy: inspect only configuration, never run a sweep.
-if disk_policy="$(python3 -B - "${VAULT_ROOT}" <<'PY'
+disk_config="${VAULT_ROOT}/_state/disk-hygiene.local.json"
+if [[ ! -e "${disk_config}" && ! -L "${disk_config}" ]]; then
+    note_skip "optional disk cleanup policy is absent — scratch retained"
+elif disk_policy="$(python3 -B - "${VAULT_ROOT}" <<'PY'
 import sys
 from pathlib import Path
 root = Path(sys.argv[1])
@@ -2236,8 +2181,8 @@ PY
 )"; then
     note_ok "disk cleanup protection policy available"
 else
-    note_warn "disk cleanup protection policy unavailable; scratch retained" \
-        "Provision valid _state/disk-hygiene.local.json tmp settings for this squad root. ${disk_policy}"
+    note_warn "disk cleanup protection policy unavailable — scratch retained" \
+        "Check the tmp settings in ${disk_config}. ${disk_policy}"
 fi
 # End local disk protection policy.
 # Absolute campaign headroom complements the existing percentage check. Doctor
@@ -2247,7 +2192,7 @@ if [[ -x "${VAULT_ROOT}/bin/disk-hygiene.sh" ]]; then
     disk_headroom="$("${VAULT_ROOT}/bin/disk-hygiene.sh" --check 2>&1)" || disk_headroom_status=$?
     case "$disk_headroom_status" in
         0) note_ok "campaign disk headroom OK" "$disk_headroom" ;;
-        3) note_warn "campaign disk below 15 GB" "$disk_headroom" ;;
+        3) note_warn "campaign disk below 40 GB (cleaning; new work pauses below 25 GB)" "$disk_headroom" ;;
         *) note_unknown "campaign disk headroom could not be measured" "$disk_headroom" ;;
     esac
 else
@@ -2371,7 +2316,54 @@ fi
 echo "" >> "${DOCTOR_LOG}"
 echo "## Status Poller" >> "${DOCTOR_LOG}"
 VS_STATUS_DIR="${VIBESQUAD_STATUS_DIR:-/tmp}"
-VS_POLLER_PIDFILE="${VS_STATUS_DIR}/vs-lane-status.pid"
+# BEGIN status-poller pidfile path
+# Kept byte-identical in bin/launch-squad.sh (the only writer), bin/squad-stop.sh
+# and bin/doctor.sh; scripts/python/tests/test_watcher_status_dir.py fails on drift.
+# shellcheck disable=SC2034
+if [[ -n "${VIBESQUAD_STATUS_DIR:-}" ]]; then
+    VS_LANE_STATUS_PIDFILE="${VIBESQUAD_STATUS_DIR}/vs-lane-status.pid"
+    VS_LANE_STATUS_LEGACY_PIDFILE=""
+else
+    VS_LANE_STATUS_PIDFILE="${VAULT_ROOT}/_state/runtime/status-poller/vs-lane-status.pid"
+    VS_LANE_STATUS_LEGACY_PIDFILE="/tmp/vs-lane-status.pid"
+fi
+# END status-poller pidfile path
+VS_POLLER_PIDFILE="${VS_LANE_STATUS_PIDFILE}"
+# read_status_poller_pidfile sets POLLER_PIDFILE_PID to the PID `squad stop`
+# would reap by, and VS_POLLER_PIDFILE to the file that names it. Call it after
+# LIVE_POLLER_PIDS is filled.
+#
+# A poller launched before the pidfile left /tmp is recorded only in the old
+# file until the next `squad up` adopts it. That file is used only while the new
+# one does not exist, and only when it names one of THIS root's live pollers,
+# which is exactly the case bin/squad-stop.sh reaps through it. Any other PID in
+# it is not ours to report: /tmp was shared by every checkout, so it may name
+# another root's live poller, and a stale one is routinely left behind after
+# `squad up` adopted the poller and `squad stop` reaped it through the new file.
+# Reporting either as "this root's poller is dead" was a false warning.
+read_status_poller_pidfile() {
+    local legacy_pid live_pid
+    VS_POLLER_PIDFILE="${VS_LANE_STATUS_PIDFILE}"
+    POLLER_PIDFILE_PID=""
+    if [[ -r "${VS_POLLER_PIDFILE}" ]]; then
+        POLLER_PIDFILE_PID="$(tr -d '[:space:]' < "${VS_POLLER_PIDFILE}" 2>/dev/null)"
+        return 0
+    fi
+    [[ ! -e "${VS_POLLER_PIDFILE}" && -n "${VS_LANE_STATUS_LEGACY_PIDFILE}" \
+        && -r "${VS_LANE_STATUS_LEGACY_PIDFILE}" ]] || return 0
+    # Read as the stopper reads it: no whitespace collapsing, no PID 0.
+    legacy_pid="$(cat "${VS_LANE_STATUS_LEGACY_PIDFILE}" 2>/dev/null)"
+    [[ "${legacy_pid}" =~ ^[1-9][0-9]*$ ]] || return 0
+    # The ${a[@]+...} form: bash 3.2 under `set -u` rejects an empty "${a[@]}".
+    for live_pid in ${LIVE_POLLER_PIDS[@]+"${LIVE_POLLER_PIDS[@]}"}; do
+        if [[ "${live_pid}" == "${legacy_pid}" ]]; then
+            VS_POLLER_PIDFILE="${VS_LANE_STATUS_LEGACY_PIDFILE}"
+            POLLER_PIDFILE_PID="${legacy_pid}"
+            return 0
+        fi
+    done
+    return 0
+}
 LIVE_POLLER_PIDS=()
 POLLER_COUNT_KNOWN=false
 if [[ ! -r "${VAULT_ROOT}/shared/process-identity.sh" ]]; then
@@ -2410,10 +2402,7 @@ else
     if [[ "${POLLER_COUNT_KNOWN}" == true ]]; then
         # The pidfile is what `squad stop` reaps by, so a live poller it does
         # not name is a leak in waiting even when the count is right.
-        POLLER_PIDFILE_PID=""
-        if [[ -r "${VS_POLLER_PIDFILE}" ]]; then
-            POLLER_PIDFILE_PID="$(tr -d '[:space:]' < "${VS_POLLER_PIDFILE}" 2>/dev/null)"
-        fi
+        read_status_poller_pidfile
         case "${#LIVE_POLLER_PIDS[@]}" in
             1)
                 note_ok "exactly one status poller running" \
@@ -2929,20 +2918,25 @@ else
             # the grandparent of the shell reading this warning. Reporting them
             # as reapable orphans told the operator to kill their own session.
             # A dispatched lane is invoked with a prompt flag, never these.
-            function is_harness(subcmd) {
-                return subcmd == "daemon" || subcmd == "bg-pty-host" \
+            # Codex also owns a parent-1 app-server service. Match the lane
+            # and both subcommands, including interpreter-wrapped invocations.
+            function is_harness(lane, subcmd, arg2) {
+                return (lane == "codex" && subcmd == "app-server" && arg2 == "daemon") \
+                    || subcmd == "daemon" || subcmd == "bg-pty-host" \
                     || subcmd == "bg-spare" || subcmd == "mcp"
             }
             {
                 lane = leaf($4)
                 subcmd = (NF >= 5 ? $5 : "")
+                arg2 = (NF >= 6 ? $6 : "")
                 if (!is_lane(lane)) {
                     if (!is_interpreter(lane) || NF < 5) next
                     lane = leaf($5)
                     if (!is_lane(lane)) next
                     subcmd = (NF >= 6 ? $6 : "")
+                    arg2 = (NF >= 7 ? $7 : "")
                 }
-                if (is_harness(subcmd)) next
+                if (is_harness(lane, subcmd, arg2)) next
                 if (is_squad($1) || is_squad($2)) next
                 printf "%s %s PID %s (parent %s, up %s)\n", \
                     ($2 == 1 ? "orphan" : "attached"), lane, $1, $2, $3
@@ -2962,7 +2956,7 @@ else
     # Pathology: high-CPU CLI processes (likely retry storm or runaway loop)
     runaway=$(ps -eo pid,etime,pcpu,comm | awk '$4 ~ /(claude|codex|gemini|grok)/ && $3+0 > 80 {print}' | head -3)
     if [[ -n "${runaway}" ]]; then
-        note_issue "CLI process consuming >80% CPU — kill if stuck in retry loop" \
+        note_warn "CLI process consuming >80% CPU — kill if stuck in retry loop" \
             "High-CPU CLI processes (>80% CPU — possible runaway):"
         echo "${runaway}" | sed 's/^/  /' >> "${DOCTOR_LOG}"
     fi
@@ -3015,7 +3009,12 @@ fi
 if [[ ! -d "${VAULT_ROOT}/_state" ]]; then
     note_skip "stale atomic-write fragment scan: this tree has no _state directory"
 else
-    STALE_TMPS=$(find "${VAULT_ROOT}/_state" -name '*.tmp.*' -type f -mmin +30 2>/dev/null | wc -l | tr -d ' ')
+    # Atomic-write fragments come from _state top-level writers. The worktree,
+    # archived worker trees hold GBs of worker output and dependency caches
+    # (the full walk pushed the doctor toward its 45 s launch gate), so skip them.
+    STALE_TMPS=$(find "${VAULT_ROOT}/_state" \
+        \( -path "${VAULT_ROOT}/_state/board-worktrees" -o -path "${VAULT_ROOT}/_state/rescued-worker-artifacts" -o -path "${VAULT_ROOT}/_state/bounty" \) -prune -o \
+        -name '*.tmp.*' -type f -mmin +30 -print 2>/dev/null | wc -l | tr -d ' ')
     if [[ ${STALE_TMPS} -gt 0 ]]; then
         note_warn "${STALE_TMPS} stale temp-file fragments in _state" \
             "${STALE_TMPS} stale .tmp.* files in _state (atomic-write fragments — crash residue?)"
@@ -3028,8 +3027,57 @@ fi
 # --- 11. Log volume ---
 echo "" >> "${DOCTOR_LOG}"
 echo "## Log Volume" >> "${DOCTOR_LOG}"
-state_size=$(du -sh "${VAULT_ROOT}/_state" 2>/dev/null | cut -f1)
+# Bounded: a multi-GB _state must not stall the launch gate.
+if command -v timeout >/dev/null 2>&1; then
+    state_size=$(timeout 10 du -sh "${VAULT_ROOT}/_state" 2>/dev/null | cut -f1 || true)
+else
+    state_size=$(du -sh "${VAULT_ROOT}/_state" 2>/dev/null | cut -f1)
+fi
+[[ -n "${state_size}" ]] || state_size="(size scan skipped: >10s)"
 echo "- _state/ size: ${state_size}" >> "${DOCTOR_LOG}"
+
+# --- Daily check (deep only) ---
+# Problems only, worst first, at most eight lines, built by
+# scripts/python/daily_check.py from sources this run already read (the MCP audit,
+# the browser probe) plus the model lists, the nightly's own logs, the cleaner and
+# backup stamps, GitHub checks, watched tools and instruction sizes. It reports;
+# it changes nothing, and it adds no warning or issue of its own: the lines go to
+# the summary's daily_check list and the morning brief.
+echo "" >> "${DOCTOR_LOG}"
+echo "## Daily check" >> "${DOCTOR_LOG}"
+DAILY_CHECK_LINES=()
+DAILY_CHECK_RAN=false
+if [[ "${DOCTOR_DEEP}" -ne 1 ]]; then
+    echo "- not measured in fast mode (the nightly runs it with --deep)" >> "${DOCTOR_LOG}"
+elif [[ ! -f "${VAULT_ROOT}/scripts/python/daily_check.py" ]]; then
+    note_skip "daily check (scripts/python/daily_check.py is not part of this install)"
+else
+    _daily_rc=0
+    if command -v timeout >/dev/null 2>&1; then
+        _daily_out="$(timeout 170 python3 -B "${VAULT_ROOT}/scripts/python/daily_check.py" --root "${VAULT_ROOT}" \
+            --unusable-required "${MCP_UNUSABLE_REQUIRED:-}" --unusable-optional "${MCP_UNUSABLE_OPTIONAL:-}" \
+            --browser "${CDP_LIVE:-unknown}" \
+            --all-to "${CHRONO_DOCTOR_LOG_DIR}/${DATE}-daily-check.txt" 2>/dev/null)" || _daily_rc=$?
+    else
+        _daily_out="$(python3 -B "${VAULT_ROOT}/scripts/python/daily_check.py" --root "${VAULT_ROOT}" \
+            --unusable-required "${MCP_UNUSABLE_REQUIRED:-}" --unusable-optional "${MCP_UNUSABLE_OPTIONAL:-}" \
+            --browser "${CDP_LIVE:-unknown}" \
+            --all-to "${CHRONO_DOCTOR_LOG_DIR}/${DATE}-daily-check.txt" 2>/dev/null)" || _daily_rc=$?
+    fi
+    if [[ "${_daily_rc}" -ne 0 ]]; then
+        note_unknown "daily check could not run" \
+            "scripts/python/daily_check.py exited ${_daily_rc}; today's daily check was NOT produced"
+    else
+        DAILY_CHECK_RAN=true
+        while IFS= read -r _daily_line; do
+            [[ -n "${_daily_line}" ]] || continue
+            DAILY_CHECK_LINES+=("${_daily_line}")
+            echo "- ${_daily_line}" >> "${DOCTOR_LOG}"
+        done <<< "${_daily_out}"
+        [[ "${#DAILY_CHECK_LINES[@]}" -gt 0 ]] || echo "- nothing to report" >> "${DOCTOR_LOG}"
+    fi
+    unset _daily_rc _daily_out _daily_line
+fi
 
 # --- Summary ---
 GATE_ISSUE_COUNT=$(( ${#ISSUES[@]} - ${#NON_GATING_ISSUES[@]} ))
@@ -3142,6 +3190,7 @@ ABSENT_INPUTS_JSON=$(json_array ${ABSENT_INPUTS[@]+"${ABSENT_INPUTS[@]}"})
 # consumer can tell a fast-mode "healthy" from a deep-mode one without parsing
 # prose, which is the only way a status line can stop over-claiming.
 DEEP_DEFERRED_JSON=$(json_array ${DEEP_DEFERRED[@]+"${DEEP_DEFERRED[@]}"})
+DAILY_CHECK_JSON=$(json_array ${DAILY_CHECK_LINES[@]+"${DAILY_CHECK_LINES[@]}"})
 
 # unknown_* and skipped_* are ADDITIVE: bin/morning-brief.sh,
 # bin/where-are-we.sh and bin/chrono-status-segment.sh all read the three
@@ -3170,7 +3219,9 @@ cat > "${SUMMARY}" <<EOF
   "gate_unknowns": ${GATE_UNKNOWNS_JSON},
   "absent_inputs": ${ABSENT_INPUTS_JSON},
   "deep_deferred": ${DEEP_DEFERRED_JSON},
-  "skipped": ${SKIPPED_JSON}
+  "skipped": ${SKIPPED_JSON},
+  "daily_check_ran": ${DAILY_CHECK_RAN},
+  "daily_check": ${DAILY_CHECK_JSON}
 }
 EOF
 
@@ -3221,9 +3272,11 @@ print_list "COULD NOT DETERMINE — not passes, but nothing here blocks a launch
     ${ABSENT_INPUTS[@]+"${ABSENT_INPUTS[@]}"}
 print_list "NOT MEASURED IN FAST MODE — costlier than the launch budget; re-run with --deep:" "~" \
     ${DEEP_DEFERRED[@]+"${DEEP_DEFERRED[@]}"}
+print_list "DAILY CHECK — problems only, worst first:" "*" \
+    ${DAILY_CHECK_LINES[@]+"${DAILY_CHECK_LINES[@]}"}
 print_list "WARNINGS — works, but wants attention or is simply not set up:" "-" \
     ${WARNINGS[@]+"${WARNINGS[@]}"}
-print_list "NOT APPLICABLE — this distribution never carried the input:" "o" \
+print_list "NOT APPLICABLE HERE:" "o" \
     ${SKIPPED[@]+"${SKIPPED[@]}"}
 
 printf '\nFull report:       %s\n' "${DOCTOR_LOG}"

@@ -625,7 +625,7 @@ class EndToEndSettlementTests(unittest.TestCase):
             "task_id": task_ref,
             "attempt_id": "d-" + "5" * 32,
             "generation": 1,
-            "mode": "project",
+            "mode": "modeless",
             "aperture": "default",
             "focus": None,
             "engagement_start": "2026-08-17T00:00:00Z",
@@ -1069,9 +1069,6 @@ class EndToEndSettlementTests(unittest.TestCase):
         ):
             shutil.copy2(SCRIPTS_ROOT / module, staged / module)
         self.assertFalse((staged / "memory_promotion.py").exists())
-        # Durable notification publication is part of settlement; promotion is
-        # the optional dependency this fixture deliberately withholds.
-        shutil.copytree(SCRIPTS_ROOT / "chrono_state", staged / "chrono_state")
 
         for arguments in (
             ("--task-id", TASK),

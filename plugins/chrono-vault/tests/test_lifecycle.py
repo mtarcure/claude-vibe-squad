@@ -390,7 +390,7 @@ class LifecycleTests(unittest.TestCase):
         ):
             for number, (label, fields, extra_body, artifacts) in enumerate(cases):
                 with self.subTest(case=label):
-                    metadata = {"specialist": "backend-engineer", "target": "retry-component", "status": "complete", "mode": "build", "artifacts": artifacts, **fields}
+                    metadata = {"specialist": "build", "target": "retry-component", "status": "complete", "mode": "build", "artifacts": artifacts, **fields}
                     path = outbox / f"TASK-closure-{number}-response.md"
                     body = "Retry handling preserves useful failure context and records the confirmed behavior for future maintenance. " * 4
                     path.write_text("---\n" + "\n".join(f"{key}: {json.dumps(value)}" for key, value in metadata.items()) + "\n---\n\n" + body + extra_body, encoding="utf-8")

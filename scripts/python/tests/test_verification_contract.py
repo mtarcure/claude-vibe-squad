@@ -23,6 +23,7 @@ from verification_contract import (  # noqa: E402
     _derive_cli,
     author_family_for_lane,
     derive_verification_contract,
+    reconstruct_archived_contract,
     read_packet_contract_echoes,
     read_yaml_frontmatter,
     validate_verification_contract,
@@ -43,11 +44,12 @@ class VerificationContractTests(unittest.TestCase):
     def admission(
         self,
         *,
-        mode: str = "project",
+        mode: str = "modeless",
         result_type: str = "normal",
         to_model: str = "gpt-codex",
     ) -> dict[str, object]:
         run_prefix = {
+            "modeless": "MDL",
             "project": "PRJ",
             "bounty": "BTY",
         }.get(mode, "UNK")
@@ -62,7 +64,7 @@ class VerificationContractTests(unittest.TestCase):
             "result_type": result_type,
             "to_model": to_model,
             "dispatch_kind": "single",
-            "capability": {
+            "capability": None if mode == "modeless" else {
                 "id": capability_id,
                 "card_sha256": "a" * 64,
                 "derived_state": "live",
@@ -78,7 +80,7 @@ class VerificationContractTests(unittest.TestCase):
         result_type: str,
         author_family: str = "openai",
     ) -> dict[str, object]:
-        if mode == "project":
+        if mode in {"modeless", "project"}:
             verification_kinds = ["project_tests", "recipient_contract"]
             bounty_policy = None
             required_phase_ids = [f"S{i}" for i in range(8)]
@@ -124,10 +126,11 @@ class VerificationContractTests(unittest.TestCase):
                 "anti_affinity": "author_family",
                 "subject": "plan_sha256",
             }
-        run_prefix = {"project": "PRJ", "bounty": "BTY"}[mode]
+        run_prefix = {"modeless": "MDL", "project": "PRJ", "bounty": "BTY"}[mode]
         capability_id = {
             "project": "project/web-app",
             "bounty": "bounty/authorized-red-team",
+            "modeless": None,
         }[mode]
         contract = {
             "contract_version": CONTRACT_VERSION,
@@ -168,10 +171,13 @@ class VerificationContractTests(unittest.TestCase):
             "external_delivery_policy": {"allowed": False},
             "bounty_policy": bounty_policy,
         }
+        if mode == "modeless":
+            contract["capability"] = {"id": None, "card_sha256": None, "derived_state": None}
+            contract["expected_gates"] = ["credential_change"]
         return contract
 
     def test_canonical_hash_is_key_order_independent_and_value_sensitive(self) -> None:
-        first = self.expected_contract(mode="project", result_type="normal")
+        first = self.expected_contract(mode="modeless", result_type="normal")
         reordered = dict(reversed(list(first.items())))
         self.assertEqual(
             verification_contract_sha256(first),
@@ -184,7 +190,7 @@ class VerificationContractTests(unittest.TestCase):
             verification_contract_sha256(changed),
         )
 
-    def test_derives_exact_project_and_bounty_schemas(self) -> None:
+    def test_archived_contracts_are_reconstructible_but_never_admitted(self) -> None:
         cases = (
             ("project", "normal"),
             ("bounty", "normal"),
@@ -192,12 +198,13 @@ class VerificationContractTests(unittest.TestCase):
         )
         for mode, result_type in cases:
             with self.subTest(mode=mode, result_type=result_type):
+                admission = self.admission(mode=mode, result_type=result_type)
                 self.assertEqual(
-                    derive_verification_contract(
-                        self.admission(mode=mode, result_type=result_type)
-                    ),
+                    reconstruct_archived_contract(admission),
                     self.expected_contract(mode=mode, result_type=result_type),
                 )
+                with self.assertRaisesRegex(ContractError, "light, build, media or security"):
+                    derive_verification_contract(admission)
 
     def modeless_admission(self) -> dict[str, object]:
         # Ordinary internal work that declared no mode: no capability card, no
@@ -212,7 +219,7 @@ class VerificationContractTests(unittest.TestCase):
             "dispatch_kind": "single",
         }
 
-    def test_modeless_derives_project_shaped_contract_tagged_modeless(self) -> None:
+    def test_modeless_contract_matches_archived_internal_work_except_for_tag(self) -> None:
         contract = derive_verification_contract(self.modeless_admission())
         # The one field that makes the third state visible and un-confusable.
         self.assertEqual(contract["mode"], "modeless")
@@ -236,7 +243,7 @@ class VerificationContractTests(unittest.TestCase):
         # pinned hash moves with the tag. This documents that the divergence that
         # matters (write floor, budget, capability) lives at the OTHER two owners,
         # not in the contract body.
-        project = derive_verification_contract(
+        project = reconstruct_archived_contract(
             {**self.modeless_admission(), "mode": "project"}
         )
         self.assertEqual({**contract, "mode": "project"}, project)
@@ -320,7 +327,7 @@ class VerificationContractTests(unittest.TestCase):
         self.assertIs(contract["deliverable_review_policy"]["required"], True)
         self.assertEqual(
             contract,
-            self.expected_contract(mode="project", result_type="normal"),
+            self.expected_contract(mode="modeless", result_type="normal"),
         )
 
     def test_routine_packet_derives_no_deliverable_review_demand(self) -> None:
@@ -419,7 +426,7 @@ class VerificationContractTests(unittest.TestCase):
     def test_invalid_admissions_are_rejected(self) -> None:
         mutations = {
             "empty run": lambda item: item.update(run_id=""),
-            "project dry run": lambda item: item.update(result_type="dry_run"),
+            "dry run": lambda item: item.update(result_type="dry_run"),
             "unknown mode": lambda item: item.update(mode="content"),
             "unknown gate": lambda item: item.update(
                 runtime_map_gates=["made_up_gate"]
@@ -454,7 +461,7 @@ class VerificationContractTests(unittest.TestCase):
         }
         for name, mutate in mutations.items():
             with self.subTest(name=name):
-                contract = self.expected_contract(mode="project", result_type="normal")
+                contract = self.expected_contract(mode="modeless", result_type="normal")
                 mutate(contract)
                 with self.assertRaises(ContractError):
                     validate_verification_contract(contract)
@@ -484,7 +491,7 @@ class VerificationContractTests(unittest.TestCase):
         return path
 
     def test_packet_contract_echoes_accept_one_or_identical_copies(self) -> None:
-        contract = self.expected_contract(mode="project", result_type="normal")
+        contract = self.expected_contract(mode="modeless", result_type="normal")
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             first = self.write_packet(root, "inbox", contract)
@@ -497,7 +504,7 @@ class VerificationContractTests(unittest.TestCase):
             self.assertEqual([item[0] for item in echoes], [second, first])
 
     def test_packet_contract_echo_accepts_documented_unquoted_write_scope(self) -> None:
-        contract = self.expected_contract(mode="project", result_type="normal")
+        contract = self.expected_contract(mode="modeless", result_type="normal")
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             packet = self.write_packet(
@@ -517,7 +524,7 @@ class VerificationContractTests(unittest.TestCase):
     def test_frontmatter_reader_preserves_sibling_fields_and_raw_yaml_scope(
         self,
     ) -> None:
-        contract = self.expected_contract(mode="project", result_type="normal")
+        contract = self.expected_contract(mode="modeless", result_type="normal")
         with tempfile.TemporaryDirectory() as temp_dir:
             packet = self.write_packet(
                 Path(temp_dir),
@@ -536,7 +543,7 @@ class VerificationContractTests(unittest.TestCase):
             self.assertEqual(frontmatter["verification_contract"], contract)
 
     def test_frontmatter_reader_still_rejects_malformed_required_contract(self) -> None:
-        contract = self.expected_contract(mode="project", result_type="normal")
+        contract = self.expected_contract(mode="modeless", result_type="normal")
         with tempfile.TemporaryDirectory() as temp_dir:
             packet = self.write_packet(Path(temp_dir), "inbox", contract)
             packet.write_text(
@@ -551,13 +558,13 @@ class VerificationContractTests(unittest.TestCase):
                 read_yaml_frontmatter(packet)
 
     def test_json_and_frontmatter_inputs_reject_ambiguous_values(self) -> None:
-        for raw in ('{"mode":"project","mode":"bounty"}', '{"value":1e400}'):
+        for raw in ('{"mode":"modeless","mode":"invalid"}', '{"value":1e400}'):
             with (
                 self.subTest(raw=raw),
                 self.assertRaisesRegex(ContractError, "invalid admission JSON"),
             ):
                 _derive_cli(raw)
-        contract = self.expected_contract(mode="project", result_type="normal")
+        contract = self.expected_contract(mode="modeless", result_type="normal")
         with tempfile.TemporaryDirectory() as temp_dir:
             packet = self.write_packet(Path(temp_dir), "inbox", contract)
             packet.write_text(
@@ -570,7 +577,7 @@ class VerificationContractTests(unittest.TestCase):
                 read_yaml_frontmatter(packet)
 
     def test_packet_contract_echoes_reject_divergent_or_missing_copies(self) -> None:
-        contract = self.expected_contract(mode="project", result_type="normal")
+        contract = self.expected_contract(mode="modeless", result_type="normal")
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             with self.assertRaises(ContractError):

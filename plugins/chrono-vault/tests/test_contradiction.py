@@ -31,6 +31,7 @@ class ContradictionDetectionTests(unittest.TestCase):
             {
                 "CHRONO_VAULT_ROOT": str(self.vault_root),
                 "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
+                "CHRONO_VAULT_AUDIT": "on",
                 "CHRONO_VAULT_CLEARANCE": "internal",
             },
         )

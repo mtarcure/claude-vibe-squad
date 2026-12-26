@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import errno
+from contextlib import redirect_stdout
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -70,6 +74,77 @@ def _success_path_integration_offset(text: str) -> int:
 
 
 class BoardDispatchShellTests(unittest.TestCase):
+    def test_grok_diagnostics_scrub_real_transcripts_and_receipt_excerpts(self) -> None:
+        source = IMPLEMENTATION_SUPERVISOR.read_text(encoding="utf-8")
+        namespace = {
+            "json": json, "hashlib": hashlib, "os": os, "stat": stat, "sys": sys,
+            "subprocess": subprocess,
+            "deny": self.fail, "CLI_DIAGNOSTIC_EXCERPT_BYTES": 2048,
+            "CLI_TRANSPORT_FAILURE_CLASSES": {"cli_nonzero"},
+            "_work_recovery_for_receipt": lambda: {},
+            "_classify_block_reason": lambda reason: "other",
+            "_termination_diagnostics": lambda *args: {},
+            "task_id": "fixture-task", "attempt_id": "fixture-attempt",
+            "handle": SimpleNamespace(worktree_root=Path("/fixture/worktree")),
+            "execution_kind": "lane", "lane": "grok", "launch_mode": "trusted",
+            "authority_sha256": "", "scheduler_snapshot_sha256": "",
+            "capability_projection_sha256": "", "capability_projection": {"skills": []},
+            "capability_enforcement": "fixture", "authorized_mcps": [], "brokered_mcps": [],
+            "_board_stdout_streamed": [False],
+        }
+        # Execute the production sanitizer, transcript writer, and receipt
+        # builder without launching a board worker or reading credentials.
+        for start, end in (
+            ("def grok_cli_diagnostics(", "\n\ndef load_github_mcp_token("),
+            ("def write_board_transcript(", "\n\ncontext_path ="),
+            ("def _cli_text(", "\n\ndef _termination_diagnostics("),
+            ("def block_after_provision(", "\n\ncapability_config_path = None"),
+        ):
+            offset = source.index(start)
+            exec(compile(source[offset:source.index(end, offset)], "board-supervisor.sh", "exec"), namespace)
+        start = source.index('    if execution_kind == "lane" and lane == "grok":\n        stdout, stderr, auth_failed')
+        end = source.index('    # A truncated agy turn exits ZERO.', start)
+        branch = compile(textwrap.dedent(source[start:end]), "board-supervisor.sh", "exec")
+        answer = json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "The supervisor matches 'token expired'"}]}}) + "\n"
+        reason = "Grok sign-in needed: run `grok login` on the host"
+        for banner in ("You are logged in with ", "Signed in as ", "signed in as ",
+                       "Logged out (was signed in as "):
+            for auth_failed in (False, True):
+                with self.subTest(banner=banner, auth_failed=auth_failed):
+                    stderr = "authentication required\n" if auth_failed else "panic: index out of bounds\n"
+                    namespace["completed"] = subprocess.CompletedProcess(
+                        ("fixture-grok",), 1, banner + "fixture@example.test\n" + answer,
+                        banner + "fixture-account-id\n" + stderr,
+                    )
+                    recover = mock.Mock(return_value=None)
+                    namespace["recover_validated_outputs_for_transport_failure"] = recover
+                    receipt_output = io.StringIO()
+                    with tempfile.TemporaryFile() as transcript:
+                        with mock.patch.dict(os.environ, {"BOARD_TRANSCRIPT_FD_VALUE": str(transcript.fileno())}):
+                            with redirect_stdout(receipt_output), self.assertRaises(SystemExit) as caught:
+                                exec(branch, namespace)
+                        self.assertEqual(caught.exception.code, 75)
+                        transcript.seek(0)
+                        log = transcript.read().decode("utf-8")
+                    payload = json.loads(receipt_output.getvalue())
+                    self.assertNotIn("fixture@example.test", log + receipt_output.getvalue())
+                    self.assertNotIn("fixture-account-id", log + receipt_output.getvalue())
+                    self.assertEqual(payload["returncode"], 1)
+                    self.assertEqual(payload["reason"], reason if auth_failed else "fresh lane CLI returned nonzero")
+                    self.assertEqual(payload["failure_class"], "other" if auth_failed else "cli_nonzero")
+                    if auth_failed:
+                        self.assertEqual(payload["cli_stdout_excerpt"], "")
+                        self.assertEqual(payload["cli_stderr_excerpt"], reason + "\n")
+                        self.assertIn(reason, log)
+                    else:
+                        self.assertIn(answer, payload["cli_stdout_excerpt"])
+                        self.assertIn("panic: index out of bounds", payload["cli_stderr_excerpt"])
+                        self.assertIn(answer, log)
+                        self.assertIn("panic: index out of bounds", log)
+                        self.assertIn("[Grok account banner omitted]", log)
+                    recover.assert_called_once_with()
+
     def test_shell_entrypoints_are_syntax_valid(self) -> None:
         for script in (IMPLEMENTATION_SEND_TASK, IMPLEMENTATION_COMPAT_SEND_TASK, SUPERVISOR):
             with self.subTest(script=script.name):
@@ -205,13 +280,41 @@ class BoardDispatchShellTests(unittest.TestCase):
             )
         self.assertLess(time.monotonic() - inherited_pipe_started, 1.0)
 
+        # Grok must not mirror account-bearing output before the receipt path
+        # can normalize the complete auth error. Other lanes keep live output.
+        for lane, expect_mirror in (("grok", False), ("codex", True)):
+            with self.subTest(lane=lane):
+                read_fd, write_fd = os.pipe()
+                try:
+                    namespace["lane"] = lane
+                    namespace["_board_stdout_streamed"] = [False]
+                    with mock.patch.dict(os.environ, {"BOARD_TRANSCRIPT_FD_VALUE": str(write_fd)}):
+                        completed = launcher(canary, (
+                            sys.executable, "-c", "print('Token expired'); print('fixture@example.test')",
+                        ), timeout=1.0)
+                    self.assertIn("Token expired", completed.stdout)
+                    self.assertEqual(bool(select.select([read_fd], [], [], 0)[0]), expect_mirror)
+                    self.assertEqual(namespace["_board_stdout_streamed"][0], expect_mirror)
+                    if lane == "grok":
+                        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                            launcher(canary, (
+                                sys.executable, "-c",
+                                "import time; print('Token expired', flush=True); "
+                                "print('fixture@example.test', flush=True); time.sleep(2)",
+                            ), timeout=0.2)
+                        self.assertIn("Token expired", caught.exception.output)
+                        self.assertFalse(select.select([read_fd], [], [], 0)[0])
+                finally:
+                    os.close(read_fd)
+                    os.close(write_fd)
+
     def test_explicit_pane_mode_is_rejected_before_dispatch(self) -> None:
         packet = """---
 id: TASK-2026-07-23-9994-dryrun
 to_model: gpt-codex
-specialist: systems-engineer
-source_namespace: coding
-mode: project
+specialist: build
+source_namespace: shared
+risk: []
 run_id: PROJ-SWARM-READY-2026-07-19
 result_type: normal
 write_scope: [_state/dryrun/]
@@ -272,7 +375,7 @@ Dry-run dispatch test only.
         self.assertFalse((ROOT / "bin" / "verify.sh").exists())
         self.assertFalse((ROOT / "scripts" / "python" / "verify.py").exists())
 
-    def test_compatibility_wrapper_authors_project_and_calls_board_dispatch_directly(
+    def test_compatibility_wrapper_authors_light_task_and_calls_board_dispatch_directly(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory(prefix="compat-board-route-") as raw:
@@ -282,7 +385,7 @@ Dry-run dispatch test only.
             tools = vault / "tools"
             tools.mkdir()
             body = vault / "body.md"
-            body.write_text("Do the bounded project task.\n", encoding="utf-8")
+            body.write_text("Do the bounded task.\n", encoding="utf-8")
             packet_capture = vault / "packet.md"
             argv_capture = vault / "argv.txt"
             dispatcher_marker = vault / "dispatcher-called"
@@ -298,12 +401,8 @@ Dry-run dispatch test only.
                 "namespace_default_model() { printf 'claude\\n'; }\n",
                 encoding="utf-8",
             )
-            # A high safety level is deliberately present: review is now a
-            # property of this packet's explicit triggers, not this role row.
-            runtime_fields = ["exodia", "shared", "judgment", "high"]
-            runtime_fields.extend(["x", "x", "claude", "x", "x", "x", "x", "x", "x", "gpt-codex"])
-            (vault / "shared" / "specialist-runtime-map.tsv").write_text(
-                "\t".join(runtime_fields) + "\n", encoding="utf-8"
+            (vault / "shared" / "specialist-runtime-map.tsv").write_bytes(
+                (ROOT / "shared" / "specialist-runtime-map.tsv").read_bytes()
             )
             hardened = vault / "bin" / "send-task.sh"
             hardened.write_text(
@@ -335,7 +434,7 @@ Dry-run dispatch test only.
                     str(IMPLEMENTATION_COMPAT_SEND_TASK),
                     "coding",
                     str(body),
-                    "exodia",
+                    "light",
                     "claude",
                 ],
                 env={
@@ -354,40 +453,12 @@ Dry-run dispatch test only.
                 timeout=10,
             )
             self.assertEqual(omitted_mode.returncode, 1, omitted_mode.stderr)
-            self.assertIn("missing required --mode", omitted_mode.stdout)
+            # Nobody has to name a mode since 2026-12-23, so the next missing
+            # requirement is the one that refuses.
+            self.assertNotIn("--mode", omitted_mode.stdout)
+            self.assertIn("missing required REVIEWS declaration", omitted_mode.stdout)
             self.assertFalse(packet_capture.exists())
             self.assertFalse(argv_capture.exists())
-
-            missing_reviews = subprocess.run(
-                [
-                    "bash",
-                    str(IMPLEMENTATION_COMPAT_SEND_TASK),
-                    "coding",
-                    str(body),
-                    "exodia",
-                    "claude",
-                    "--mode",
-                    "project",
-                ],
-                env={
-                    **os.environ,
-                    "ARGV_CAPTURE": str(argv_capture),
-                    "DISPATCH_MARKER": str(dispatcher_marker),
-                    "PACKET_CAPTURE": str(packet_capture),
-                    "PATH": f"{tools}:/usr/bin:/bin",
-                    "TMUX_MARKER": str(tmux_marker),
-                    "UUID_MARKER": str(uuid_marker),
-                    "VAULT_ROOT": str(vault),
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-            self.assertEqual(missing_reviews.returncode, 1, missing_reviews.stderr)
-            self.assertIn("missing required REVIEWS declaration", missing_reviews.stdout)
-            self.assertFalse(dispatcher_marker.exists())
-            self.assertFalse(uuid_marker.exists())
 
             for declaration, expected in (
                 ("", "empty REVIEWS declaration"),
@@ -400,10 +471,8 @@ Dry-run dispatch test only.
                             str(IMPLEMENTATION_COMPAT_SEND_TASK),
                             "coding",
                             str(body),
-                            "exodia",
+                            "light",
                             "claude",
-                            "--mode",
-                            "project",
                         ],
                         env={
                             **os.environ,
@@ -432,10 +501,8 @@ Dry-run dispatch test only.
                     str(IMPLEMENTATION_COMPAT_SEND_TASK),
                     "coding",
                     str(body),
-                    "exodia",
+                    "light",
                     "claude",
-                    "--mode",
-                    "project",
                 ],
                 env={
                     **os.environ,
@@ -461,7 +528,9 @@ Dry-run dispatch test only.
                 len(argv_capture.read_text(encoding="utf-8").splitlines()), 1
             )
             packet = packet_capture.read_text(encoding="utf-8")
-            self.assertIn("mode: project\n", packet)
+            self.assertIn("mode: modeless\n", packet)
+            self.assertIn("specialist: light\n", packet)
+            self.assertIn("source_namespace: shared\n", packet)
             self.assertIn("review_triggers: []\n", packet)
             self.assertIn("mandatory_review: false\n", packet)
             self.assertIn("review_model: none\n", packet)
@@ -477,10 +546,8 @@ Dry-run dispatch test only.
                     str(IMPLEMENTATION_COMPAT_SEND_TASK),
                     "coding",
                     str(body),
-                    "exodia",
+                    "light",
                     "claude",
-                    "--mode",
-                    "project",
                 ],
                 env={
                     **os.environ,
@@ -512,10 +579,8 @@ Dry-run dispatch test only.
                     str(IMPLEMENTATION_COMPAT_SEND_TASK),
                     "coding",
                     str(body),
-                    "exodia",
+                    "light",
                     "claude",
-                    "--mode",
-                    "project",
                     "--dry-run",
                 ],
                 env={
@@ -563,6 +628,7 @@ Dry-run dispatch test only.
                     packet.write_text(
                         "---\n"
                         f"id: {task_id}\n"
+                        "specialist: light\n"
                         f"{declaration_row}"
                         "---\n\n"
                         "Admission control.\n",
@@ -604,7 +670,7 @@ Dry-run dispatch test only.
                 f"id: {task_id}\n"
                 "run_id: none\n"
                 "from: chrono\n"
-                "mode: modeless\n"
+                "risk: []\n"
                 "phase: none\n"
                 "type: TASK\n"
                 "priority: normal\n"
@@ -614,10 +680,10 @@ Dry-run dispatch test only.
                 f"reviews: {declaration}\n"
                 f"return_artifact: {artifact}\n"
                 "compatibility_namespace: coding\n"
-                "specialist: devops-engineer\n"
+                "specialist: build\n"
                 "to_model: gpt-codex\n"
                 "model_override_reason: none\n"
-                "source_namespace: coding\n"
+                "source_namespace: shared\n"
                 "review_model: none\n"
                 "mandatory_review: false\n"
                 "review_triggers: []\n"
@@ -689,9 +755,9 @@ Dry-run dispatch test only.
             state = vault / "_state"
             state.mkdir()
             entry = {
-                "specialist": "devops-engineer",
+                "specialist": "build",
                 "to_model": "gpt-codex",
-                "source_namespace": "coding",
+                "source_namespace": "shared",
                 "return_artifact": (
                     f"departments/coding/outbox/{review_task}-response.md"
                 ),
@@ -739,7 +805,7 @@ Dry-run dispatch test only.
         self,
     ) -> None:
         text = LAUNCH_SQUAD.read_text(encoding="utf-8")
-        self.assertIn("bash ~/Obsidian-Claude-Vibe-Squad/bin/launch-squad.sh", text)
+        self.assertIn("#   bash bin/launch-squad.sh\n", text)
         self.assertIn("Chrono coordinator + live dashboard sidebar", text)
         self.assertIn("watchers/status (outbox notifications + reconciliation)", text)
         for index in range(1, 5):
@@ -837,7 +903,7 @@ Dry-run dispatch test only.
         # Aperture `none` takes the separate branch that forbids every memory tool.
         none_text = prompt("none")
         self.assertNotIn("record_usage", none_text)
-        self.assertIn("Do not call recall, record", none_text)
+        self.assertIn("do not call recall, record", none_text)
         # The `record` example the prompt hands every worker must itself be a
         # well-formed call. It rendered with an unbalanced brace until 2026-08-17
         # (`fields={...}})`), which only the assembled bytes reveal — the source
@@ -850,13 +916,11 @@ Dry-run dispatch test only.
         self.assertEqual(call.count("{"), call.count("}"), call)
         self.assertEqual(call.count("("), call.count(")"), call)
 
-    def test_dispatch_toolkit_is_mode_aware(self) -> None:
-        """Mode-blind injection sent bounty doctrine to every task and mode
-        instructions to none. The toolkit takes a third argument and gates on it."""
-        toolkit = (ROOT / "shared" / "dispatch-toolkit.sh").read_text(encoding="utf-8")
-        self.assertIn('MODE="${3:-unknown}"', toolkit)
-        self.assertIn('case "$MODE" in', toolkit)
-        sender = (ROOT / "bin" / "send-task.sh").read_text(encoding="utf-8")
+    def test_dispatch_toolkit_receives_the_work_type(self) -> None:
+        toolkit = (IMPLEMENTATION_ROOT / "shared" / "dispatch-toolkit.sh").read_text(encoding="utf-8")
+        self.assertIn('SPECIALIST="${4:-}"', toolkit)
+        self.assertIn('map_safety_field "$SPECIALIST" safety_level', toolkit)
+        sender = IMPLEMENTATION_SEND_TASK.read_text(encoding="utf-8")
         self.assertIn(
             'bash "$TOOLKIT" "$MAILBOX_NAMESPACE" "$TO_MODEL" "$MODE" "$SPECIALIST"',
             sender,
@@ -864,8 +928,7 @@ Dry-run dispatch test only.
         self.assertEqual(sender.count('bash "$TOOLKIT"'), 1)
 
     def test_phase_contract_is_target_agnostic(self) -> None:
-        """The contract ships to every bounty lane regardless of target class,
-        so a noun that only fits one class is a defect."""
+        """Keep the optional phase template usable across target classes."""
         contract = (ROOT / "shared" / "templates" / "phase-contract.md").read_text(
             encoding="utf-8"
         )
@@ -883,63 +946,21 @@ Dry-run dispatch test only.
         for chain_noun in ("value-moving entry", "forge", "anvil", "solidity", "token"):
             self.assertNotIn(chain_noun, contract.lower())
 
-    def test_toolkit_delivers_phase_contract_only_for_bounty(self) -> None:
-        """Delivery canary: presence, not quality. Injection used to be mode-blind,
-        so bounty doctrine shipped to non-bounty tasks and mode text to none.
-
-        Verified 2026-08-04 against the recovered systems-engineer implementation:
-        bounty -> 1 occurrence, project -> 0, and the legacy two-argument caller
-        still exits 0.
-        """
-        import subprocess
-
+    def test_toolkit_does_not_inject_a_phase_contract(self) -> None:
         toolkit = ROOT / "shared" / "dispatch-toolkit.sh"
-        marker = "Phase contract — read before acting"
-        bounty = subprocess.run(
-            ["bash", str(toolkit), "security", "claude", "bounty"],
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-            timeout=180,
-        ).stdout
-        project = subprocess.run(
-            ["bash", str(toolkit), "security", "claude", "project"],
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-            timeout=180,
-        ).stdout
-        legacy = subprocess.run(
-            ["bash", str(toolkit), "security", "claude"],
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-            timeout=180,
-        )
-        self.assertIn(marker, bounty)
-        self.assertNotIn(marker, project)
-        self.assertEqual(legacy.returncode, 0, "two-argument callers must not break")
+        for kind in ("light", "build", "media", "security", None):
+            with self.subTest(kind=kind):
+                args = ["bash", str(toolkit), "security", "claude"]
+                if kind is not None:
+                    args.extend(["modeless", kind])
+                proc = subprocess.run(
+                    args, capture_output=True, text=True, cwd=ROOT, timeout=180
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("Phase contract — read before acting", proc.stdout)
 
     def test_toolkit_gates_security_and_research_doctrine_both_ways(self) -> None:
-        """~8 KB of offensive-security + research doctrine (the security toolchain,
-        the verdict-discipline rail, and the research add-ons) shipped on EVERY
-        dispatch. It has no consumer on a plain low/medium-risk task, so it is now
-        injected ONLY where one exists.
-
-        The selector was REJECTED (cross-family review 2026-08-11) for keying on the
-        mailbox namespace: `source_namespace` is a storage location, not a risk signal,
-        so a high-safety role outside the `security` mailbox (e.g. `smart-contract-engineer`,
-        coding namespace) silently lost its toolchain. It now keys on ROLE SAFETY
-        SEMANTICS — `safety_level`/`heightened_risk` from the runtime map, resolved by the
-        specialist passed as the 4th arg — plus bounty mode.
-
-        Pinned BOTH ways. The costly error is a FALSE NEGATIVE — a risky role silently
-        losing its toolchain — so the 'present' side includes the AUDIT case (a security
-        specialist in project mode, kept via SAFETY not namespace), a high-risk coding
-        specialist in project mode (the exact defect), and the legacy no-specialist call
-        (fail-open). The full per-specialist consumer oracle lives in
-        test_toolkit_gate_by_safety.py.
-        """
+        """Check cross-mailbox safety and fail-open behavior for unknown callers."""
         import subprocess
 
         toolkit = ROOT / "shared" / "dispatch-toolkit.sh"
@@ -947,95 +968,51 @@ Dry-run dispatch test only.
         VERDICT = "## Verdict discipline"
         RESEARCH = "## Registry-derived research add-ons"
         # The four blocks that are universal AND must never be gated out.
+        # Shortened 2026-12-23: the universal blocks are now one short rules list.
         UNIVERSAL = (
-            "## Execution efficiency",
-            "## Completion contract",
-            "## Hard constraint: no unauthorized file deletion",
-            "native subagents for bounded parallel sub-work",
-            "subagents: N",
+            "## Rules for every worker",
+            "spec-1.5-no-delete-rule",
+            "## needs_tool",
+            "Never stop a program by its name",
         )
 
-        def render(
-            namespace: str, mode: str | None = None, specialist: str | None = None
-        ) -> str:
-            argv = ["bash", str(toolkit), namespace, "claude"]
-            if mode is not None:
-                argv.append(mode)
-            if specialist is not None:
-                argv.append(specialist)
-            proc = subprocess.run(
-                argv, capture_output=True, text=True, cwd=str(ROOT), timeout=180
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            return proc.stdout
-
-        rows = runtime_rows(ROOT)
-        content_fixture = next(
-            row
-            for _specialist, row in sorted(rows.items())
-            if row["source_namespace"] == "content"
-            and row["safety_level"] in {"low", "medium"}
-            and row["heightened_risk"] == "false"
-        )
-        content_specialist = content_fixture["specialist"]
-
-        # Security toolchain + verdict rail: present iff bounty OR a high-safety /
-        # heightened-risk role OR an unresolvable role (fail-open).
-        for namespace, mode, specialist in (
-            ("security", "bounty", "scout"),
-            # AUDIT case: a security specialist in project mode kept via SAFETY, not namespace.
-            ("security", "project", "security-analyst"),
-            # The exact defect: a high-safety coding role in project mode must keep doctrine.
-            ("coding", "project", "smart-contract-engineer"),
-            ("coding", "bounty", "backend-engineer"),
-            # Legacy no-specialist call: uncertainty must fail OPEN, never silently strip.
-            ("security", None, None),
+        no_registry = "The private tool registry is not included in this checkout."
+        registry = (ROOT / "shared" / "registries" / "skill-tool-registry.tsv").is_file()
+        rendered = {}
+        for namespace, kind in (
+            ("security", "security"),
+            ("coding", "security"),
+            ("security", None),
+            ("coding", "unknown"),
+            ("security", "light"),
+            ("coding", "build"),
+            ("content", "media"),
+            ("sysmgmt", "build"),
+            ("research", "light"),
         ):
-            with self.subTest(security_present=(namespace, mode, specialist)):
-                out = render(namespace, mode, specialist)
-                self.assertIn(SECURITY, out)
-                self.assertIn(VERDICT, out)
-        # Genuinely low/medium, non-heightened roles: the saving is preserved.
-        for namespace, mode, specialist in (
-            ("coding", "project", "backend-engineer"),  # medium
-            ("sysmgmt", "project", "harness-optimizer"),  # medium
-            ("content", "project", content_specialist),
-            ("research", "project", "research"),  # medium: add-ons but NOT the 6 KB toolchain
-        ):
-            with self.subTest(security_absent=(namespace, mode, specialist)):
-                out = render(namespace, mode, specialist)
-                self.assertNotIn(SECURITY, out)
-                self.assertNotIn(VERDICT, out)
+            with self.subTest(namespace=namespace, kind=kind):
+                argv = ["bash", str(toolkit), namespace, "claude"]
+                if kind is not None:
+                    argv.extend(["modeless", kind])
+                proc = subprocess.run(
+                    argv, capture_output=True, text=True, cwd=ROOT, timeout=180
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = proc.stdout
+                rendered[namespace, kind] = out
+                security = kind in {"security", "unknown", None}
+                research = security or namespace == "research"
+                self.assertEqual(SECURITY in out, security)
+                self.assertEqual(VERDICT in out, security)
+                self.assertEqual(RESEARCH in out, research and registry)
+                self.assertEqual(no_registry in out, research and not registry)
+                for block in UNIVERSAL:
+                    self.assertIn(block, out)
 
-        # Research add-ons: research namespace keeps them, as does anything security-doctrine.
-        for namespace, mode, specialist in (
-            ("research", "project", "research"),
-            ("security", "project", "security-analyst"),
-            ("coding", "bounty", "backend-engineer"),
-        ):
-            with self.subTest(research_present=(namespace, mode, specialist)):
-                self.assertIn(RESEARCH, render(namespace, mode, specialist))
-        for namespace, mode, specialist in (
-            ("coding", "project", "backend-engineer"),
-            ("sysmgmt", "project", "harness-optimizer"),
-            ("content", "project", content_specialist),
-        ):
-            with self.subTest(research_absent=(namespace, mode, specialist)):
-                self.assertNotIn(RESEARCH, render(namespace, mode, specialist))
-
-        # The four universal blocks survive a full strip.
-        stripped = render("sysmgmt", "project", "harness-optimizer")
-        for block in UNIVERSAL:
-            self.assertIn(block, stripped)
-
-        # The strip is a real, substantial saving: within ONE specialist (so the mailbox
-        # block is identical), a project task is at least ~8 KB lighter than the same
-        # specialist in bounty mode, which additionally carries the phase contract.
-        self.assertGreater(
-            len(render("coding", "bounty", "backend-engineer"))
-            - len(render("coding", "project", "backend-engineer")),
-            8000,
-        )
+        # The entire supplement must drop out, including every tool description.
+        security_text = rendered["coding", "security"]
+        start = security_text.index(RESEARCH if registry else no_registry)
+        self.assertEqual(rendered["coding", "build"].strip(), security_text[:start].strip())
 
     def test_toolkit_injects_declared_tool_failure_reporting(self) -> None:
         """A declared tool a worker could not invoke must be reported (Hard Rule 9:
@@ -1043,16 +1020,15 @@ Dry-run dispatch test only.
         so it reaches every dispatch, reuses the existing `needs_tool` vocabulary as a
         REPORT FIELD, and invents no new envelope status.
 
-        Rendered — not just present in the source file — for lane/mode combinations that
-        differ in BOTH lane and mode, because the injection must be namespace/mode-blind.
+        Check the rendered rule across different lanes and work types.
         """
         import subprocess
 
         toolkit = ROOT / "shared" / "dispatch-toolkit.sh"
 
-        def render(namespace: str, lane: str, mode: str) -> str:
+        def render(namespace: str, lane: str, kind: str) -> str:
             proc = subprocess.run(
-                ["bash", str(toolkit), namespace, lane, mode],
+                ["bash", str(toolkit), namespace, lane, "modeless", kind],
                 capture_output=True,
                 text=True,
                 cwd=str(ROOT),
@@ -1061,36 +1037,30 @@ Dry-run dispatch test only.
             self.assertEqual(proc.returncode, 0, proc.stderr)
             return proc.stdout
 
-        # Two combinations, differing in lane AND (namespace, mode). Ordinary project
-        # dispatches and bounty dispatches alike must carry the rule.
-        for namespace, lane, mode in (
-            ("sysmgmt", "claude", "project"),
-            ("coding", "gpt-codex", "bounty"),
+        for namespace, lane, kind in (
+            ("sysmgmt", "claude", "build"),
+            ("coding", "gpt-codex", "security"),
         ):
-            with self.subTest(combo=(namespace, lane, mode)):
-                out = render(namespace, lane, mode)
+            with self.subTest(combo=(namespace, lane, kind)):
+                out = render(namespace, lane, kind)
 
-                # It lives INSIDE the Completion contract, before the no-delete rule —
-                # i.e. in the universal block, not somewhere gated out of a plain task.
-                contract = out.index("## Completion contract")
+                # It lives INSIDE the universal rules, before the no-delete marker —
+                # i.e. in the block that reaches every task, not somewhere gated out.
+                rules = out.index("## Rules for every worker")
                 no_delete = out.index("spec-1.5-no-delete-rule")
                 heading = out.index("## needs_tool")
                 self.assertTrue(
-                    contract < heading < no_delete,
-                    "declared-tool reporting must sit within the universal Completion contract",
+                    rules < heading < no_delete,
+                    "declared-tool reporting must sit within the universal rules",
                 )
 
-                # Reuses `needs_tool` and is explicit that it is a field, not a 5th status.
-                self.assertIn("This is a FIELD, not a status", out)
+                # Demands the per-tool data points the report is worthless without.
+                self.assertIn("(tool, call, verbatim error)", out)
 
-                # Demands the three per-tool data points the report is worthless without.
-                self.assertIn("EXACTLY as your adapter declared", out)  # tool name
-                self.assertIn("literal call you attempted", out)  # invocation
-                self.assertIn("VERBATIM error", out)  # verbatim error
-
-                # The essential-vs-fallback distinction rides on the EXISTING status enum.
-                self.assertIn("status: blocked", out)
-                self.assertIn("essential", out)
+                # Nothing-else-will-do versus fallback rides on the EXISTING status enum,
+                # and the report is a field, never a fifth status.
+                self.assertIn("if nothing else will do", out)
+                self.assertIn("`blocked`", out)
 
     def test_board_supervisor_removes_inbox_packet_on_success(self) -> None:
         # F3.2 transport XOR: a successful board dispatch removes its own pane-inbox
@@ -1508,10 +1478,10 @@ Dry-run dispatch test only.
                 self.assertEqual(calls, [])
 
         grok_snapshot, grok_missing = load("grok", [])
-        self.assertEqual(dict(grok_snapshot), {"XAI_API_KEY": "synthetic-xai"})
-        self.assertEqual(project(ambient, grok_snapshot), {**base, "XAI_API_KEY": "synthetic-xai"})
+        self.assertEqual(dict(grok_snapshot), {})
+        self.assertEqual(project(ambient, grok_snapshot), base)
         self.assertEqual(grok_missing, ())
-        self.assertEqual(calls, ["grok"])
+        self.assertEqual(calls, [])
         self.assertEqual(base, {"PATH": "/usr/bin:/bin"})
 
     def test_health_probe_and_launcher_share_one_credential_snapshot(self) -> None:
@@ -1581,7 +1551,11 @@ Dry-run dispatch test only.
         self.assertIn('"credential_missing": list(credential_missing),', receipt_body)
         # The worker is told before it spends a call on a dead tool.
         notice = source.index("## Degraded capability notice (measured at launch)")
-        self.assertLess(notice, source.index("role = compile_role_context("))
+        end = source.index("role = compile_role_context(")
+        self.assertLess(notice, end)
+        # Same place to report a missing tool as rule 1 for every worker.
+        self.assertEqual(source[notice:end].count("under `## needs_tool`"), 2)
+        self.assertNotIn("capability_gap`", source[notice:end])
         self.assertIn(
             "trusted_task_prompt = trusted_task_prompt.rstrip() + degraded_notice",
             source,
@@ -1602,6 +1576,7 @@ Dry-run dispatch test only.
             for lane in routed_lanes(row)
         }
 
+        self.assertEqual(len(entries), 16)
         self.assertEqual(set(entries), expected)
         self.assertEqual(
             len(entries),
@@ -1739,7 +1714,7 @@ Dry-run dispatch test only.
         )
         self.assertIn("int(launch_timeout)", gemini_body)
         self.assertIn("AGY_EXTERNAL_MCP_MAX_CALLS_FIELD", gemini_body)
-        self.assertIn("## Agy global MCP and metered-spend contract", gemini_body)
+        self.assertIn("Calls that cost money or credits: at most ", gemini_body)
         for retired_flag in (
             "--allowed-mcp-server-names",
             "--allowed-tools",
@@ -2100,16 +2075,12 @@ class SplitOutputEnvelopeTests(unittest.TestCase):
         # The split shape is where the lane cannot infer the envelope from its
         # write scope, so the prompt must name the path and lift the prohibition.
         self.assertIn(outbox, split)
-        self.assertIn("SECOND file", split)
-        self.assertIn(
-            "scope violation, because the controller excludes it from integration",
-            split,
-        )
-        self.assertIn("four ways", split)
+        self.assertIn("Also write the envelope", split)
+        self.assertIn("not a scope violation", split)
         # The aliased shape already lists the envelope as its write scope; adding
         # a second item there would tell every single dispatch to write twice.
-        self.assertNotIn("SECOND file", aliased)
-        self.assertIn("three ways", aliased)
+        self.assertNotIn("Also write the envelope", aliased)
+        self.assertIn("It is also your envelope", aliased)
 
     def test_the_launch_prompt_carries_the_split_output_envelope_path(self) -> None:
         outbox = self._outbox_relative()
@@ -2126,7 +2097,7 @@ class SplitOutputEnvelopeTests(unittest.TestCase):
         )
 
         self.assertIn(outbox, prompt)
-        self.assertIn("SECOND file", prompt)
+        self.assertIn("Also write the envelope", prompt)
 
 
 

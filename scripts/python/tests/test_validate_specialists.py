@@ -15,6 +15,7 @@ from scripts.python.validate_specialists import (
     PROFILE_HEADER,
     RUNTIME_HEADER,
     TOOL_HEADER,
+    WORK_TYPES,
     Validator,
     blind_discovery_issues,
 )
@@ -33,13 +34,18 @@ class Fixture:
     def __init__(self, root: Path):
         self.root = root
         self.row = [
-            "sample", "coding", "implementation", "low", "[]", "none",
-            "codex", "codex.primary", "claude", "claude.backup", "claude",
-            "claude.escalate", "escalation.signal.v1", "gemini", "gemini.review",
+            "build", "shared", "implementation", "low", "[]", "none",
+            "codex", "codex.primary", "claude", "claude.backup", "grok",
+            "grok.escalate", "escalation.signal.v1", "gemini", "gemini.review",
             "none", "none", "none", "throughput.never.v1",
             "failover.conservative.v1", "[]", "false", "[]", "[]", "[]",
-            "Fixture notes.", "[]", "1.0", "false",
+            "Fixture notes.", "[work-type]", "1.0", "false",
         ]
+        self.rows = {name: [name, *self.row[1:]] for name in sorted(WORK_TYPES)}
+        self.rows["build"] = self.row
+        self.rows["security"][3] = "high"
+        self.rows["security"][21] = "true"
+        self.rows["security"][12] = "escalation.safety_floor.v1"
         self.runtime_header = RUNTIME_HEADER
         self.tool_rows: list[list[str]] = []
         self._write_static()
@@ -56,6 +62,7 @@ class Fixture:
             line(["claude.escalate", "claude", "claude", "max", "none", "escalation"]),
             line(["codex.primary", "codex", "codex", "high", "none", "primary"]),
             line(["gemini.review", "gemini", "gemini", "high", "none", "review"]),
+            line(["grok.escalate", "grok", "grok", "high", "none", "escalation"]),
         ]))
         self.write("shared/registries/policies.tsv", line(POLICY_HEADER) + "".join([
             line(["escalation.safety_floor.v1", "escalation", "safety floor"]),
@@ -65,7 +72,23 @@ class Fixture:
             line(["throughput.never.v1", "throughput", "never"]),
         ]))
         self.write("shared/api-catalog.md", "# fixture\n")
-        self.write("departments/coding/specialists/sample.md", """# sample
+        self.write("shared/lane-policy.tsv", (REPO_ROOT / "shared/lane-policy.tsv").read_text())
+        self.write("model-lanes/grok/main.yaml", "".join(f"{name}: {{}}\n" for name in WORK_TYPES))
+        for name in WORK_TYPES:
+            self.write(f"model-lanes/gpt-codex/.codex/agents/{name}.toml",
+                       f'name = "{name}"\ndescription = "fixture"\n')
+            self.write(f"model-lanes/grok/.grok/agents/{name}.yaml", f"name: {name}\n")
+            for lane in ("claude", "gemini"):
+                self.write(f"model-lanes/{lane}/.{lane}/agents/{name}.md", f"---\nname: {name}\n---\n")
+
+    def _write_brief(self, name: str, safety: str) -> None:
+        self.write(f"shared/specialists/{name}.md", f"""---
+specialist: {name}
+department: shared
+safety_level: {safety}
+blind_discovery: {"true" if name == "security" else "false"}
+---
+# {name}
 
 ## Tools available to me
 
@@ -85,8 +108,6 @@ On ambiguity.
 
 No unrelated work.
 """)
-        self.write("model-lanes/gpt-codex/.codex/agents/sample.toml",
-                   'name = "sample"\ndescription = "fixture"\n')
 
     def add_tool(self, name: str, *, lanes: str = "codex", state: str = "yes",
                  record_type: str = "mcp-tool") -> None:
@@ -102,13 +123,16 @@ No unrelated work.
         self.tool_rows.append((row + ["—"] * len(TOOL_HEADER))[:len(TOOL_HEADER)])
 
     def flush(self) -> None:
-        self.write("shared/specialist-runtime-map.tsv", line(self.runtime_header) + line(self.row))
+        for name, row in self.rows.items():
+            self._write_brief(name, row[3])
+        self.write("shared/specialist-runtime-map.tsv", line(self.runtime_header) + "".join(
+            line(row[:len(self.runtime_header)]) for row in self.rows.values()))
         self.write("shared/registries/skill-tool-registry.tsv",
                    line(TOOL_HEADER) + "".join(line(row) for row in self.tool_rows))
 
-    def result(self, strict_adapters: bool = False):
+    def result(self):
         self.flush()
-        return Validator(self.root, expected_rows=1, strict_adapters=strict_adapters).run()
+        return Validator(self.root, expected_rows=4).run()
 
 
 class SpecialistValidatorTests(unittest.TestCase):
@@ -126,15 +150,15 @@ class SpecialistValidatorTests(unittest.TestCase):
     def test_clean_fixture_passes_with_compatible_summary(self) -> None:
         findings, summary, code = self.fixture.result()
         self.assertEqual(code, 0)
-        self.assertEqual(summary, "Total: 1  Passed: 1  Failed: 0  Warnings(non-fatal): 0")
-        self.assertEqual([finding.status for finding in findings], ["pass"])
+        self.assertEqual(summary, "Total: 4  Passed: 4  Failed: 0  Warnings(non-fatal): 0")
+        self.assertEqual([finding.status for finding in findings], ["pass"] * 4)
 
     def test_legacy_runtime_schema_defaults_optional_consult_false(self) -> None:
         self.fixture.runtime_header = LEGACY_RUNTIME_HEADER
         self.fixture.row = self.fixture.row[:-1]
         findings, _summary, code = self.fixture.result()
         self.assertEqual(code, 0)
-        self.assertEqual([finding.status for finding in findings], ["pass"])
+        self.assertEqual([finding.status for finding in findings], ["pass"] * 4)
 
     def test_operator_model_consult_requires_boolean_when_present(self) -> None:
         self.fixture.row[-1] = "maybe"
@@ -180,7 +204,7 @@ class SpecialistValidatorTests(unittest.TestCase):
     def test_named_sensitive_exception_is_same_lane_and_tag_specific(self) -> None:
         policy = (REPO_ROOT / "shared/lane-policy.tsv").read_text(encoding="utf-8")
         self.fixture.write("shared/lane-policy.tsv", policy + line(
-            ["throughput_exception", "privacy", "allow", "sample", "fixture"]))
+            ["throughput_exception", "privacy", "allow", "build", "fixture"]))
         self.fixture.row[4] = "[privacy]"
         self.budget_slot("codex", "codex.primary")
         self.assertEqual(self.fixture.result()[2], 0)
@@ -218,14 +242,14 @@ class SpecialistValidatorTests(unittest.TestCase):
 
     def test_retired_lane_has_no_policy_or_adapter_requirement(self) -> None:
         validator = Validator(REPO_ROOT)
-        for specialist in ("summarizer", "kestrel", "sample"):
+        for specialist in WORK_TYPES:
             self.assertFalse(validator.primary_allowed("kimi", specialist))
         self.assertEqual(validator.vocabulary("route_lane"),
                          {"codex", "claude", "gemini", "grok"})
         self.assertFalse(validator.policy_rows("adapter_template", "kimi"))
         self.assertNotIn("kimi", validator.vocabulary("throughput_lane"))
         self.fixture.row[6] = "kimi"
-        self.assertIn("primary-lane-forbidden:kimi:sample", self.issues())
+        self.assertIn("primary-lane-forbidden:kimi:build", self.issues())
         self.assertIn("invalid-routing-lane:kimi", self.issues())
 
     def test_current_map_has_no_kimi_routes_and_independent_reviews(self) -> None:
@@ -324,12 +348,29 @@ class SpecialistValidatorTests(unittest.TestCase):
         self.fixture.row[25] = "An unrelated compliance control is optional."
         self.assertIn("partial-preferred-missing-degradation:partial-tool", self.issues())
 
-    def test_stale_route_name_does_not_match_inside_larger_identifier(self) -> None:
-        mode = self.fixture.root / "shared/modes/project.md"
-        mode.parent.mkdir(parents=True, exist_ok=True)
-        mode.write_text("vibecoding-check delegates to legacy-code-auditor-v2.\n")
-        _findings, _summary, code = self.fixture.result()
-        self.assertEqual(code, 0)
+    def test_only_the_four_types_are_accepted_even_with_a_matching_row_count(self) -> None:
+        self.fixture.row[0] = "unexpected"
+        self.assertIn("expected-work-types:build,light,media,security", self.issues())
+
+    def test_four_distinct_routes_are_required_per_type(self) -> None:
+        self.fixture.row[10:12] = ["claude", "claude.escalate"]
+        self.assertIn("incomplete-work-type-routes:build", self.issues())
+
+    def test_security_must_keep_its_blind_marker_and_high_floor(self) -> None:
+        self.fixture.rows["security"][3] = "medium"
+        self.assertIn("invalid-safety-level:medium", self.issues())
+        path = self.fixture.root / "shared/specialists/security.md"
+        path.write_text(path.read_text().replace("blind_discovery: true", "blind_discovery: false"))
+        findings, _, code = Validator(self.fixture.root).run()
+        self.assertEqual(code, 1)
+        self.assertIn("brief-field-mismatch:blind_discovery:expected-true",
+                      [issue for finding in findings for issue in finding.issues])
+
+    def test_route_references_ignore_pins_but_reject_unknown_work_types(self) -> None:
+        self.fixture.write("chrono/operator-setup.md", "Install sample@sha and mention @light.\n")
+        self.assertEqual(self.fixture.result()[2], 0)
+        self.fixture.write("chrono/operator-setup.md", "Dispatch subagent_type=unexpected.\n")
+        self.assertIn("missing-subagent-reference:unexpected", self.issues())
 
     def test_registry_shape_duplicate_sort_and_foreign_key_failures(self) -> None:
         profile = self.fixture.root / "shared/registries/profiles.tsv"
@@ -343,28 +384,65 @@ class SpecialistValidatorTests(unittest.TestCase):
         self.assertIn("unknown-profile:missing.profile", issues)
         self.assertIn("duplicate-registry-ids:duplicate", issues)
 
-    def test_strict_adapter_mode_fails_missing_adapter(self) -> None:
-        (self.fixture.root / "model-lanes/gpt-codex/.codex/agents/sample.toml").unlink()
-        findings, _summary, code = self.fixture.result(strict_adapters=True)
+    def test_missing_lane_policy_cannot_fall_back_to_another_checkout(self) -> None:
+        (self.fixture.root / "shared/lane-policy.tsv").unlink()
+        self.assertIn("missing-registry", self.issues())
+
+    def test_missing_adapter_fails(self) -> None:
+        (self.fixture.root / "model-lanes/gpt-codex/.codex/agents/build.toml").unlink()
+        findings, _summary, code = self.fixture.result()
         self.assertEqual(code, 1)
-        self.assertIn("missing-codex-agent-adapter:sample",
+        self.assertIn("missing-codex-agent-adapter:build",
                       [issue for finding in findings for issue in finding.issues])
+
+    def test_adapter_identity_must_be_declared_in_its_own_header(self) -> None:
+        for lane in ("claude", "gemini"):
+            with self.subTest(lane=lane):
+                self.fixture.write(f"model-lanes/{lane}/.{lane}/agents/build.md",
+                                   "---\nname: light\n---\nname: build\n")
+                self.assertIn(f"{lane}-agent-name-mismatch:build", self.issues())
+        self.fixture.write("model-lanes/gpt-codex/.codex/agents/build.toml",
+                           'name = "light"\n# name = "build"\n')
+        self.assertIn("codex-agent-name-mismatch:build", self.issues())
+        self.fixture.write("model-lanes/grok/main.yaml", "security: {}\n")
+        self.assertIn("grok-main-missing-subagent:build", self.issues())
+
+    def test_every_adapter_is_checked_in_the_public_distribution(self) -> None:
+        root = self.fixture.root
+        (root / "shared/registries/skill-tool-registry.tsv").unlink()
+        validator = Validator(root)
+        findings, _, code = validator.run()
+        self.assertEqual(code, 0)
+        self.assertEqual([f.issues for f in findings if f.status == "warn"], [["registry-not-published"]])
+        for name in WORK_TYPES:
+            for _, lane, template, _, _ in validator.policy_rows("adapter_template"):
+                with self.subTest(name=name, lane=lane):
+                    path = root / template.format(specialist=name)
+                    data = path.read_bytes()
+                    path.unlink()
+                    try:
+                        findings, _, code = Validator(root).run()
+                        self.assertEqual(code, 1)
+                        self.assertIn(f"missing-{lane}-agent-adapter:{name}",
+                                      [issue for finding in findings for issue in finding.issues])
+                    finally:
+                        path.write_bytes(data)
 
     def test_cli_emits_jsonl_and_stderr_summary(self) -> None:
         self.fixture.flush()
         completed = subprocess.run(
             [sys.executable, os.fspath(SCRIPT), "--root", os.fspath(self.fixture.root),
-             "--expected-runtime-rows", "1", "--quiet"],
+             "--expected-runtime-rows", "4", "--quiet"],
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         records = [json.loads(item) for item in completed.stdout.splitlines()]
-        expected_file = (self.fixture.root /
-                         "departments/coding/specialists/sample.md").resolve()
-        self.assertEqual(records, [{"file": os.fspath(expected_file),
-                                    "status": "pass", "issues": []}])
+        self.assertEqual(records, [
+            {"file": os.fspath((self.fixture.root / f"shared/specialists/{name}.md").resolve()),
+             "status": "pass", "issues": []} for name in sorted(WORK_TYPES)
+        ])
         self.assertEqual(completed.stderr,
-                         "\nTotal: 1  Passed: 1  Failed: 0  Warnings(non-fatal): 0\n")
+                         "\nTotal: 4  Passed: 4  Failed: 0  Warnings(non-fatal): 0\n")
 
     def test_production_registry_has_zero_warning_budget(self) -> None:
         completed = subprocess.run(
@@ -372,10 +450,14 @@ class SpecialistValidatorTests(unittest.TestCase):
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("Warnings(non-fatal): 0", completed.stderr)
-        self.assertFalse(any(json.loads(line)["status"] == "warn"
-                             for line in completed.stdout.splitlines()))
+        warnings = [json.loads(line)["issues"] for line in completed.stdout.splitlines()
+                    if json.loads(line)["status"] == "warn"]
+        expected = [] if (REPO_ROOT / "shared/registries/skill-tool-registry.tsv").is_file() else [["registry-not-published"]]
+        self.assertEqual(warnings, expected)
+        self.assertIn(f"Warnings(non-fatal): {len(expected)}", completed.stderr)
 
+    @unittest.skipUnless((REPO_ROOT / "shared/registries/skill-tool-registry.tsv").is_file(),
+                         "private tool inventory is withheld")
     def test_codex_registry_indexes_exact_meaningful_subcommands(self) -> None:
         path = REPO_ROOT / "shared/registries/skill-tool-registry.tsv"
         with path.open(encoding="utf-8", newline="") as handle:
@@ -424,7 +506,7 @@ class SpecialistValidatorTests(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{fake_bin}:{os.environ['PATH']}",
                 "VALIDATOR_CALL_LOG": os.fspath(call_log),
-                "VAULT_ROOT": os.fspath(REPO_ROOT),
+                "VAULT_ROOT": os.fspath(self.fixture.root),
             }
             base_env.pop("SQUAD_CI_HOST_INDEPENDENT", None)
 
@@ -437,7 +519,7 @@ class SpecialistValidatorTests(unittest.TestCase):
             self.assertEqual(
                 full_calls[-1],
                 f"{REPO_ROOT}/scripts/python/validate_capability_homes.py "
-                f"--repo-root {REPO_ROOT}",
+                f"--repo-root {self.fixture.root}",
             )
             self.assertNotIn("--only", full_calls[-1])
 
@@ -452,21 +534,30 @@ class SpecialistValidatorTests(unittest.TestCase):
             self.assertEqual(
                 ci_calls[-1],
                 f"{REPO_ROOT}/scripts/python/validate_capability_homes.py "
-                f"--repo-root {REPO_ROOT} --only "
+                f"--repo-root {self.fixture.root} --only "
                 "boundary,parity,index,source,required",
             )
             self.assertIn("host-independent CI subset", ci.stderr)
+
+            (self.fixture.root / "shared/registries/skill-tool-registry.tsv").unlink()
+            call_log.write_text("", encoding="utf-8")
+            public = subprocess.run(
+                ["bash", os.fspath(WRAPPER), "--quiet"],
+                env={**base_env, "SQUAD_CI_HOST_INDEPENDENT": "1"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(public.returncode, 0, public.stderr)
+            self.assertIn("private registry absent", public.stderr)
+            self.assertIn("--only boundary,index,source,required,existence",
+                          call_log.read_text(encoding="utf-8").splitlines()[-1])
 
 
 class BlindDiscoveryFrontmatterTests(unittest.TestCase):
     """The blindness marker is the one brief field a typo can silently undo.
 
     `dispatch_context_builder` fails closed on a brief it cannot parse, so a
-    bad *value* costs a role its memory and nothing worse. A misspelled *key*
-    is the dangerous one: the brief parses, the key the floor looks for is
-    absent, and a rediscovery scout quietly keeps its memory. Nothing else in
-    this validator reads specialist frontmatter, so this is the only place
-    that can say so out loud.
+    misspelled key can silently expose memory. The security brief also
+    has a separate assertion requiring an explicit true declaration.
     """
 
     def frontmatter(self, *lines: str) -> str:
@@ -485,7 +576,7 @@ class BlindDiscoveryFrontmatterTests(unittest.TestCase):
                 )
 
     def test_an_absent_declaration_is_accepted(self):
-        # 61 of the 68 shipped briefs say nothing, and that is a real answer.
+        # The marker is optional outside security.
         self.assertEqual(blind_discovery_issues(self.frontmatter("tags: []")), [])
 
     def test_a_misspelled_key_is_rejected(self):

@@ -1,11 +1,8 @@
 //! Outcome accounting, and the non-vacuity gate.
 //!
-//! A prior campaign reported 6.2 million "passing" fuzz calls with zero
-//! successful calls: the harness was bouncing every input off an auth check and
-//! printing that as a clean run. A tool that silently failed to execute and a
-//! tool that found nothing print the same empty output, so this ledger refuses
-//! to report a run as meaningful unless it can name how many calls SUCCEEDED,
-//! and how many distinct instruction kinds were reached.
+//! A harness can report millions of passing calls even when every call
+//! failed before reaching the program logic. Count successful calls and
+//! distinct instruction kinds before treating a run as meaningful.
 
 use std::collections::BTreeMap;
 

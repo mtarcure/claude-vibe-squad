@@ -30,10 +30,9 @@ reviews:
 
   path_filters:
     # Explicit generator markers; fix the generators or their canonical inputs.
-    - "!model-lanes/ROSTER.md"
     - "!shared/registries/recommended-toolchain.tsv"
     - "!model-lanes/generated-specialist-capabilities.json"
-    # generate-specialist-adapters.py target_for(), plus generated lane prompts.
+    # Generated work type adapters and lane prompts.
     # Keep the adapter READMEs, compatibility alias, lane leads and settings visible.
     - "!model-lanes/gpt-codex/.codex/agents/*.toml"
     - "!model-lanes/claude/.claude/agents/!(README).md"
@@ -76,7 +75,7 @@ reviews:
         implemented. Prefer concrete failures over shell style suggestions.
     - path: "**/*.md"
       instructions: >-
-        Markdown here defines executable doctrine, roles, protocols, and
+        Markdown here defines executable doctrine, work types, protocols, and
         standards. Review factual consistency with implementation, referenced
         paths, validators, and canonical registries, especially
         shared/specialist-runtime-map.tsv. Respect historical/proposal labels

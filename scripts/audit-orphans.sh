@@ -8,18 +8,15 @@ failures=0
 declare -a live_contracts=()
 
 add_if_file() {
-    [[ -f "$1" ]] && live_contracts+=("$1")
+    if [[ -f "$1" ]]; then live_contracts+=("$1"); fi
 }
 
 add_if_file "${ROOT}/shared/tool-catalog.md"
 add_if_file "${ROOT}/shared/specialist-runtime-map.tsv"
 
-while IFS= read -r path; do
-    live_contracts+=("$path")
-done < <(
-    find "${ROOT}/departments" "${ROOT}/shared/specialists" \
-        -path '*/specialists/*.md' -type f -print 2>/dev/null | sort
-)
+for path in "${ROOT}"/shared/specialists/*.md; do
+    add_if_file "$path"
+done
 
 report_matches() {
     local label="$1"

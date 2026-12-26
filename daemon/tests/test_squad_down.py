@@ -183,7 +183,7 @@ def _case_squad_up_bootstraps_only_rendered_installed_daemon_plist(
     installed_plist.write_text(
         template.replace("__VAULT_ROOT__", str(REPO)).replace("__HOME__", str(home))
     )
-    env.update({"HOME": str(home), "SQUAD_DAEMON_ENSURE_ONLY": "1"})
+    env.update({"HOME": str(home), "SQUAD_DAEMON_ENSURE_ONLY": "1", "SQUAD_DAEMON": "1"})
 
     result = _run(["/bin/bash", str(LAUNCH_SQUAD)], env)
 
@@ -208,7 +208,7 @@ def _case_squad_up_refuses_unsubstituted_daemon_template(tmp_path: Path) -> None
     installed_dir.mkdir(parents=True)
     installed_plist = installed_dir / f"{DAEMON_LABEL}.plist"
     installed_plist.write_text((REPO / "launchd" / installed_plist.name).read_text())
-    env.update({"HOME": str(home), "SQUAD_DAEMON_ENSURE_ONLY": "1"})
+    env.update({"HOME": str(home), "SQUAD_DAEMON_ENSURE_ONLY": "1", "SQUAD_DAEMON": "1"})
 
     result = _run(["/bin/bash", str(LAUNCH_SQUAD)], env)
 
@@ -231,7 +231,7 @@ def _case_squad_up_positive_control_rejects_false_bootstrap(tmp_path: Path) -> N
     env.update(
         {
             "HOME": str(home),
-            "SQUAD_DAEMON_ENSURE_ONLY": "1",
+            "SQUAD_DAEMON_ENSURE_ONLY": "1", "SQUAD_DAEMON": "1",
             "SQUAD_TEST_BOOTSTRAP_LOADS": "0",
         }
     )

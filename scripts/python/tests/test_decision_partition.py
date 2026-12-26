@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -26,48 +27,37 @@ RECENT_STAMP = "2026-10-20T00:00:00Z"
 # day keeps its 2026-09-19..21 harness rows inside the window and its
 # 2026-07-24 rows outside it.
 FIXTURE_NOW = datetime(2026, 9, 22, 23, 59, 59, tzinfo=timezone.utc)
-RECENT_HARNESS_IDS = {"DEC-969626e6da15", "DEC-45bc970d8d20", "DEC-826bc1b70eab"}
+RECENT_HARNESS_IDS = {"DEC-legacy-harness-13", "DEC-legacy-harness-15", "DEC-legacy-harness-16"}
 
 
-PRODUCT_IDS = {
-    "DEC-217af2dae9d9", "DEC-4ba93d297fac", "DEC-95eaeb0d7670",
-    "DEC-79a9dc0fc097", "DEC-357f6dc2dafa", "DEC-93d386c0b738",
-    "DEC-8f77871fa933",
-}
-HARNESS_IDS = {
-    "DEC-a5b221307538", "DEC-8ce85ea8304a", "DEC-21a60b7392ea",
-    "DEC-60800610769e", "DEC-c067ae7a544c", "DEC-faae54e75561",
-    "DEC-88c1dc934732", "DEC-57d16676bb86", "DEC-685acde8c0c4",
-    "DEC-075565dbed4b", "DEC-b04ede009bec",
-    "DEC-2026-08-18-public-history-acceptance", "DEC-969626e6da15",
-    "DEC-6d136c7c8bf5", "DEC-45bc970d8d20", "DEC-826bc1b70eab",
-}
-ACTIVE_HARNESS_IDS = HARNESS_IDS - {"DEC-a5b221307538", "DEC-6d136c7c8bf5"}
-# Frozen copy of the 2026-09-22 live journal. Tests never read host state.
-# SHA-256: b941db7fe74290ec1580a0f57dbe36425206fa86ed1422d854b8dd2325056ac6
-LIVE_JOURNAL_FIXTURE = r'''{"decision_id": "DEC-a5b221307538", "status": "confirmed", "statement": "Clean-in-place; keep existing private + public repos; no new repo, no history rewrite", "scope": [], "source_turn_ids": ["consolidation-session-2026-07-23"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
-{"decision_id": "DEC-8ce85ea8304a", "status": "confirmed", "statement": "Synthetic fixture decision DEC-8ce85ea8304a.", "scope": [], "source_turn_ids": ["fixture-turn-33"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
-{"decision_id": "DEC-21a60b7392ea", "status": "confirmed", "statement": "Synthetic fixture decision DEC-21a60b7392ea.", "scope": [], "source_turn_ids": ["fixture-turn-34"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
-{"decision_id": "DEC-60800610769e", "status": "confirmed", "statement": "Synthetic fixture decision DEC-60800610769e.", "scope": [], "source_turn_ids": ["fixture-turn-35"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
-{"decision_id": "DEC-c067ae7a544c", "status": "confirmed", "statement": "Synthetic fixture decision DEC-c067ae7a544c.", "scope": [], "source_turn_ids": ["fixture-turn-36"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
-{"decision_id": "DEC-faae54e75561", "status": "confirmed", "statement": "Synthetic fixture decision DEC-faae54e75561.", "scope": [], "source_turn_ids": ["fixture-turn-37"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
-{"decision_id": "DEC-88c1dc934732", "status": "confirmed", "statement": "Synthetic fixture decision DEC-88c1dc934732.", "scope": [], "source_turn_ids": ["fixture-turn-38"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
-{"decision_id": "DEC-57d16676bb86", "status": "confirmed", "statement": "Synthetic fixture decision DEC-57d16676bb86.", "scope": [], "source_turn_ids": ["fixture-turn-39"], "supersedes": [], "timestamp": "2026-07-24T14:56:48Z"}
-{"decision_id": "DEC-685acde8c0c4", "status": "confirmed", "statement": "Synthetic fixture decision DEC-685acde8c0c4.", "scope": [], "source_turn_ids": ["fixture-turn-40"], "supersedes": [], "timestamp": "2026-07-24T14:56:48Z"}
-{"decision_id": "DEC-075565dbed4b", "status": "confirmed", "statement": "Synthetic fixture decision DEC-075565dbed4b.", "scope": [], "source_turn_ids": ["fixture-turn-41"], "supersedes": [], "timestamp": "2026-07-24T15:13:25Z"}
-{"decision_id": "DEC-b04ede009bec", "status": "confirmed", "statement": "Synthetic fixture decision DEC-b04ede009bec.", "scope": [], "source_turn_ids": ["fixture-turn-42"], "supersedes": [], "timestamp": "2026-07-24T16:48:15Z"}
-{"decision_id": "DEC-2026-08-18-public-history-acceptance", "status": "active", "statement": "Synthetic fixture decision DEC-2026-08-18-public-history-acceptance.", "scope": "public_release", "source_turn_ids": ["fixture-turn-43"], "supersedes": "2026-07-28 refs/pull/1/head LOW-severity acceptance", "timestamp": "2026-08-18T21:50:17-07:00"}
-{"decision_id": "DEC-217af2dae9d9", "status": "confirmed", "statement": "Synthetic fixture decision DEC-217af2dae9d9.", "scope": ["example-product"], "source_turn_ids": ["fixture-turn-44"], "supersedes": [], "timestamp": "2026-09-19T20:06:32Z"}
-{"decision_id": "DEC-969626e6da15", "status": "confirmed", "statement": "Synthetic fixture decision DEC-969626e6da15.", "scope": ["repo-policy", "dispatch"], "source_turn_ids": ["fixture-turn-45"], "supersedes": ["DEC-a5b221307538"], "timestamp": "2026-09-19T20:06:32Z"}
-{"decision_id": "DEC-6d136c7c8bf5", "status": "confirmed", "statement": "Synthetic fixture decision DEC-6d136c7c8bf5.", "scope": ["simplification", "dispatch"], "source_turn_ids": ["fixture-turn-46"], "supersedes": [], "timestamp": "2026-09-20T03:33:10Z"}
-{"decision_id": "DEC-45bc970d8d20", "status": "confirmed", "statement": "Synthetic fixture decision DEC-45bc970d8d20.", "scope": ["simplification", "dispatch", "repo-policy"], "source_turn_ids": ["fixture-turn-47"], "supersedes": ["DEC-6d136c7c8bf5"], "timestamp": "2026-09-20T03:41:28Z"}
-{"decision_id": "DEC-826bc1b70eab", "status": "active", "statement": "Synthetic fixture decision DEC-826bc1b70eab.", "scope": "public-export", "source_turn_ids": ["fixture-turn-48"], "supersedes": [], "timestamp": "2026-09-21T01:47:49Z"}
-{"decision_id": "DEC-4ba93d297fac", "status": "confirmed", "statement": "Synthetic fixture decision DEC-4ba93d297fac.", "scope": ["example-product", "chain", "token", "oracle-deployment", "article", "contract"], "source_turn_ids": ["fixture-turn-49"], "supersedes": [], "timestamp": "2026-09-21T15:08:18Z"}
-{"decision_id": "DEC-95eaeb0d7670", "status": "confirmed", "statement": "Synthetic fixture decision DEC-95eaeb0d7670.", "scope": ["example-product", "chain", "oracle-deployment", "denomination", "launch-order"], "source_turn_ids": ["fixture-turn-50"], "supersedes": [], "timestamp": "2026-09-21T16:07:22Z"}
-{"decision_id": "DEC-79a9dc0fc097", "status": "confirmed", "statement": "Synthetic fixture decision DEC-79a9dc0fc097.", "scope": ["example-product", "fulfiller", "operations", "custody", "economics"], "source_turn_ids": ["fixture-turn-51"], "supersedes": [], "timestamp": "2026-09-21T21:51:11Z"}
-{"decision_id": "DEC-357f6dc2dafa", "status": "confirmed", "statement": "Synthetic fixture decision DEC-357f6dc2dafa.", "scope": ["example-product", "fulfiller", "economics", "gas-cap"], "source_turn_ids": ["fixture-turn-52"], "supersedes": [], "timestamp": "2026-09-21T21:52:08Z"}
-{"decision_id": "DEC-93d386c0b738", "status": "confirmed", "statement": "Synthetic fixture decision DEC-93d386c0b738.", "scope": ["example-product", "fulfiller", "retrieval", "abstention", "testnet"], "source_turn_ids": ["fixture-turn-53"], "supersedes": [], "timestamp": "2026-09-21T23:07:51Z"}
-{"decision_id": "DEC-8f77871fa933", "status": "confirmed", "statement": "Synthetic fixture decision DEC-8f77871fa933.", "scope": ["example-product", "positioning", "competitor"], "source_turn_ids": ["fixture-turn-54"], "supersedes": [], "timestamp": "2026-09-22T18:06:04Z"}
+PRODUCT_IDS = {f"DEC-legacy-product-{n}" for n in range(1, 8)}
+HARNESS_IDS = {f"DEC-legacy-harness-{n:02d}" for n in range(1, 17)}
+ACTIVE_HARNESS_IDS = HARNESS_IDS - {"DEC-legacy-harness-01", "DEC-legacy-harness-14"}
+# Shaped like a real journal of 2026-09-22: 23 rows from before a decision said whose
+# it was, with the old field shapes. The ids and the text are made up.
+LIVE_JOURNAL_FIXTURE = r'''{"decision_id": "DEC-legacy-harness-01", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-01.", "scope": [], "source_turn_ids": ["fixture-turn-32"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
+{"decision_id": "DEC-legacy-harness-02", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-02.", "scope": [], "source_turn_ids": ["fixture-turn-33"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
+{"decision_id": "DEC-legacy-harness-03", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-03.", "scope": [], "source_turn_ids": ["fixture-turn-34"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
+{"decision_id": "DEC-legacy-harness-04", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-04.", "scope": [], "source_turn_ids": ["fixture-turn-35"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
+{"decision_id": "DEC-legacy-harness-05", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-05.", "scope": [], "source_turn_ids": ["fixture-turn-36"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
+{"decision_id": "DEC-legacy-harness-06", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-06.", "scope": [], "source_turn_ids": ["fixture-turn-37"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
+{"decision_id": "DEC-legacy-harness-07", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-07.", "scope": [], "source_turn_ids": ["fixture-turn-38"], "supersedes": [], "timestamp": "2026-07-24T04:07:49Z"}
+{"decision_id": "DEC-legacy-harness-08", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-08.", "scope": [], "source_turn_ids": ["fixture-turn-39"], "supersedes": [], "timestamp": "2026-07-24T14:56:48Z"}
+{"decision_id": "DEC-legacy-harness-09", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-09.", "scope": [], "source_turn_ids": ["fixture-turn-40"], "supersedes": [], "timestamp": "2026-07-24T14:56:48Z"}
+{"decision_id": "DEC-legacy-harness-10", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-10.", "scope": [], "source_turn_ids": ["fixture-turn-41"], "supersedes": [], "timestamp": "2026-07-24T15:13:25Z"}
+{"decision_id": "DEC-legacy-harness-11", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-11.", "scope": [], "source_turn_ids": ["fixture-turn-42"], "supersedes": [], "timestamp": "2026-07-24T16:48:15Z"}
+{"decision_id": "DEC-legacy-harness-12", "status": "active", "statement": "Synthetic fixture decision DEC-legacy-harness-12.", "scope": "public_release", "source_turn_ids": ["fixture-turn-43"], "supersedes": "2025-01-01 example release exception", "timestamp": "2026-08-18T21:50:17-07:00"}
+{"decision_id": "DEC-legacy-product-1", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-product-1.", "scope": ["example-product"], "source_turn_ids": ["fixture-turn-44"], "supersedes": [], "timestamp": "2026-09-19T20:06:32Z"}
+{"decision_id": "DEC-legacy-harness-13", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-13.", "scope": ["repo-policy", "dispatch"], "source_turn_ids": ["fixture-turn-45"], "supersedes": ["DEC-legacy-harness-01"], "timestamp": "2026-09-19T20:06:32Z"}
+{"decision_id": "DEC-legacy-harness-14", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-14.", "scope": ["simplification", "dispatch"], "source_turn_ids": ["fixture-turn-46"], "supersedes": [], "timestamp": "2026-09-20T03:33:10Z"}
+{"decision_id": "DEC-legacy-harness-15", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-harness-15.", "scope": ["simplification", "dispatch", "repo-policy"], "source_turn_ids": ["fixture-turn-47"], "supersedes": ["DEC-legacy-harness-14"], "timestamp": "2026-09-20T03:41:28Z"}
+{"decision_id": "DEC-legacy-harness-16", "status": "active", "statement": "Synthetic fixture decision DEC-legacy-harness-16.", "scope": "public-export", "source_turn_ids": ["fixture-turn-48"], "supersedes": [], "timestamp": "2026-09-21T01:47:49Z"}
+{"decision_id": "DEC-legacy-product-2", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-product-2.", "scope": ["example-product", "topic"], "source_turn_ids": ["fixture-turn-49"], "supersedes": [], "timestamp": "2026-09-21T15:08:18Z"}
+{"decision_id": "DEC-legacy-product-3", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-product-3.", "scope": ["example-product", "topic"], "source_turn_ids": ["fixture-turn-50"], "supersedes": [], "timestamp": "2026-09-21T16:07:22Z"}
+{"decision_id": "DEC-legacy-product-4", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-product-4.", "scope": ["example-product", "topic"], "source_turn_ids": ["fixture-turn-51"], "supersedes": [], "timestamp": "2026-09-21T21:51:11Z"}
+{"decision_id": "DEC-legacy-product-5", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-product-5.", "scope": ["example-product", "topic"], "source_turn_ids": ["fixture-turn-52"], "supersedes": [], "timestamp": "2026-09-21T21:52:08Z"}
+{"decision_id": "DEC-legacy-product-6", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-product-6.", "scope": ["example-product", "topic"], "source_turn_ids": ["fixture-turn-53"], "supersedes": [], "timestamp": "2026-09-21T23:07:51Z"}
+{"decision_id": "DEC-legacy-product-7", "status": "confirmed", "statement": "Synthetic fixture decision DEC-legacy-product-7.", "scope": ["example-product", "topic"], "source_turn_ids": ["fixture-turn-54"], "supersedes": [], "timestamp": "2026-09-22T18:06:04Z"}
 '''
 DECISION_REF = re.compile(r"\[(DEC-[^\]]+)\]")
 
@@ -84,6 +74,19 @@ def harness_section(text):
     return text.split("## Active decisions\n", 1)[1].split("\n## ", 1)[0]
 
 
+class LegacyListTests(unittest.TestCase):
+    def test_the_real_lists_are_exact(self):
+        """No row may join them. The real ids stay in decisions.py; this is their fingerprint."""
+        product, harness = decisions.LEGACY_PRODUCT_DECISION_IDS, decisions.LEGACY_HARNESS_DECISION_IDS
+        for ids, count, digest in (
+            (product, 7, "6cc6d257fd98df643728c9e020c2de551f591a1ca7a36faaed514c896743aed5"),
+            (harness, 16, "0e091aa5fa3050703d0273257bdedc08f44e447839acb3d81bcf5a116e01bdea"),
+        ):
+            self.assertEqual(len(ids), count)
+            self.assertEqual(hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest(), digest)
+        self.assertTrue(product.isdisjoint(harness))
+
+
 class DecisionPartitionTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -93,6 +96,8 @@ class DecisionPartitionTests(unittest.TestCase):
         self.capsule = self.base / "resume.md"
         for patch in (
             mock.patch.object(decisions, "DECISIONS_FILE", self.journal),
+            mock.patch.object(decisions, "LEGACY_PRODUCT_DECISION_IDS", frozenset(PRODUCT_IDS)),
+            mock.patch.object(decisions, "LEGACY_HARNESS_DECISION_IDS", frozenset(HARNESS_IDS)),
             mock.patch.object(resume, "CAPSULE_PATH", self.capsule),
             mock.patch.object(resume, "registry_view", return_value={
                 "live": [], "deferred": [], "unclassified": {},
@@ -113,13 +118,13 @@ class DecisionPartitionTests(unittest.TestCase):
         return self.capsule.read_text()
 
     def test_exact_rendered_ids_and_global_cross_home_supersession(self):
-        # The two live legacy rows' IDs and field shapes; prose shortened deliberately.
+        # The field shapes of two legacy rows.
         acceptance = event(
-            "DEC-2026-08-18-public-history-acceptance", status="active",
+            "DEC-legacy-harness-12", status="active",
             scope="public_release",
-            supersedes="2026-07-28 refs/pull/1/head LOW-severity acceptance",
+            supersedes="2025-01-01 example release exception",
         )
-        copyright_row = event("DEC-826bc1b70eab", status="active", scope="public-export")
+        copyright_row = event("DEC-legacy-harness-16", status="active", scope="public-export")
         del acceptance["home"], copyright_row["home"]
         self.write([
             event("DEC-retained"),
@@ -136,28 +141,33 @@ class DecisionPartitionTests(unittest.TestCase):
         self.assertEqual({d["decision_id"] for d in folded}, {
             "DEC-retained", "DEC-product", "DEC-product-successor",
             "DEC-unknown-successor", "DEC-string-successor",
-            "DEC-2026-08-18-public-history-acceptance", "DEC-826bc1b70eab",
+            "DEC-legacy-harness-12", "DEC-legacy-harness-16",
         })
         self.assertEqual({(d.kind, d.field, d.decision_id) for d in folded.diagnostics}, {
             ("unknown_home", "home", "DEC-unknown-successor"),
             ("legacy_normalization", "supersedes", "DEC-string-successor"),
-            ("legacy_normalization", "scope", "DEC-2026-08-18-public-history-acceptance"),
-            ("legacy_normalization", "supersedes", "DEC-2026-08-18-public-history-acceptance"),
-            ("legacy_normalization", "status", "DEC-2026-08-18-public-history-acceptance"),
-            ("legacy_normalization", "scope", "DEC-826bc1b70eab"),
-            ("legacy_normalization", "status", "DEC-826bc1b70eab"),
+            ("legacy_normalization", "scope", "DEC-legacy-harness-12"),
+            ("legacy_normalization", "supersedes", "DEC-legacy-harness-12"),
+            ("legacy_normalization", "status", "DEC-legacy-harness-12"),
+            ("legacy_normalization", "scope", "DEC-legacy-harness-16"),
+            ("legacy_normalization", "status", "DEC-legacy-harness-16"),
         })
         for budget in (3000, 1):
             with self.subTest(budget=budget):
                 text = self.render(budget)
+                # The recent-product block lists the two product rows at the full
+                # budget; at budget 1 it collapses to a count line with no ids.
+                recent_product = (
+                    {"DEC-product", "DEC-product-successor"} if budget == 3000 else set()
+                )
                 self.assertEqual(set(DECISION_REF.findall(text)), {
                     "DEC-retained", "DEC-string-successor", "DEC-unknown-successor",
-                    "DEC-2026-08-18-public-history-acceptance", "DEC-826bc1b70eab",
-                })
+                    "DEC-legacy-harness-12", "DEC-legacy-harness-16",
+                } | recent_product)
                 harness = text.split("## Active decisions\n", 1)[1].split("\n## ", 1)[0]
                 self.assertEqual(set(DECISION_REF.findall(harness)), {
                     "DEC-retained", "DEC-string-successor",
-                    "DEC-2026-08-18-public-history-acceptance", "DEC-826bc1b70eab",
+                    "DEC-legacy-harness-12", "DEC-legacy-harness-16",
                 })
                 self.assertIn("2 active product decision(s)", text)
                 self.assertIn("_state/chrono/decisions.jsonl", text)
@@ -167,8 +177,7 @@ class DecisionPartitionTests(unittest.TestCase):
                 self.assertEqual(text.count("- WARNING DECISION"), 1)
                 self.assertEqual(text.count("- NOTICE DECISION LEGACY_NORMALIZATION"), 3)
 
-    def test_legacy_product_allowlist_is_exact_and_scope_is_not_ownership(self):
-        self.assertEqual(decisions.LEGACY_PRODUCT_DECISION_IDS, PRODUCT_IDS)
+    def test_a_legacy_product_id_decides_and_scope_is_not_ownership(self):
         legacy = [event(did, scope="example-product") for did in sorted(PRODUCT_IDS)]
         for row in legacy:
             del row["home"]
@@ -184,7 +193,7 @@ class DecisionPartitionTests(unittest.TestCase):
             }), "unknown")
         for home in ("harness", "product", "unknown", None):
             self.assertEqual(decisions.decision_home({
-                "decision_id": "DEC-8f77871fa933", "home": home,
+                "decision_id": "DEC-legacy-product-7", "home": home,
             }), home if home in ("harness", "product") else "unknown")
 
     def test_live_journal_fixture_renders_recent_harness_ids_and_counts_the_rest(self):
@@ -225,7 +234,7 @@ class DecisionPartitionTests(unittest.TestCase):
         # Only the legacy row stamped with a `-07:00` offset stays collapsed:
         # the parser reads the Z form `decisions.record` writes and nothing else,
         # so a hand-edited stamp counts as older by design.
-        offset_stamped = "DEC-2026-08-18-public-history-acceptance"
+        offset_stamped = "DEC-legacy-harness-12"
         self.assertTrue(rows[offset_stamped]["timestamp"].endswith("-07:00"))
         text = self.render(now=datetime(2026, 8, 20, tzinfo=timezone.utc))
         harness = harness_section(text)
@@ -256,9 +265,7 @@ class DecisionPartitionTests(unittest.TestCase):
         self.assertIn("- (none in the last 30 days)", harness)
         self.assertIn("- (+3 harness decision(s) older than 30 days", harness)
 
-    def test_legacy_harness_allowlist_is_exact_and_explicit_home_wins(self):
-        self.assertEqual(decisions.LEGACY_HARNESS_DECISION_IDS, HARNESS_IDS)
-        self.assertTrue(HARNESS_IDS.isdisjoint(PRODUCT_IDS))
+    def test_a_legacy_harness_id_decides_and_explicit_home_wins(self):
         for did in sorted(HARNESS_IDS):
             with self.subTest(did=did):
                 self.assertEqual(decisions.decision_home({"decision_id": did}), "harness")
@@ -306,8 +313,11 @@ class DecisionPartitionTests(unittest.TestCase):
         stored = [json.loads(line) for line in self.journal.read_text().splitlines()]
         self.assertEqual([d["home"] for d in stored], ["unknown", "harness", "product"])
         text = self.render()
-        self.assertEqual(set(DECISION_REF.findall(text)), {unknown, harness})
-        self.assertNotIn(product, text)
+        # Product decisions never enter the harness list; they have their own block.
+        self.assertEqual(set(DECISION_REF.findall(harness_section(text))), {harness})
+        recent = text.split(resume.RECENT_PRODUCT_HEADING + "\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(DECISION_REF.findall(recent), [product])
+        self.assertEqual(set(DECISION_REF.findall(text)), {unknown, harness, product})
         self.assertIn("WARNING DECISION UNKNOWN_HOME", text)
 
     def test_record_rejects_invalid_new_fields_before_appending(self):

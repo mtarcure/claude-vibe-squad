@@ -48,9 +48,8 @@ all, so it needs no such seam.
 
 Independently, and IN ADDITION to the watcher-fleet seam above, every
 subprocess also gets: a throwaway SQUAD_SESSION name (never "squad"), an
-isolated TMUX_TMPDIR (a wholly separate tmux server -- confirmed empirically
-that a fresh server correctly captures the launching process's own
-environment, including HOME, into new sessions), an rsync'd isolated
+explicit private -S socket (with TMUX/TMUX_PANE removed, including for
+shell descendants through a PATH wrapper), an rsync'd isolated
 VAULT_ROOT copy of the repo (reflecting this checkout's current file state,
 including uncommitted edits under test), and a fake HOME whose only content
 is a `claude` stub -- vs-welcome.sh `exec`s the coordinator via the
@@ -72,6 +71,11 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+
+try:
+    from .tmux_isolation import PrivateTmux
+except ImportError:  # direct file execution / unittest discover -s
+    from tmux_isolation import PrivateTmux
 
 REPO = Path(__file__).resolve().parents[3]
 LAUNCH_SQUAD = REPO / "bin" / "launch-squad.sh"
@@ -131,10 +135,8 @@ RSYNC_EXCLUDES = [".git", "_state", "tools", "moat", "departments", ".claude", "
 # AF_UNIX socket paths are length-limited (~104 bytes on macOS). Neither the
 # project's own scratchpad convention nor $TMPDIR (macOS: a long
 # /var/folders/.../T/ path) leaves enough headroom once tmux appends its own
-# "/tmux-<uid>/default" suffix, so TMUX_TMPDIR -- and only TMUX_TMPDIR --
-# deliberately lives directly under /tmp instead. Nothing else in this file
-# writes there.
-TMUX_SOCKET_ROOT = Path("/tmp")
+# "/tmux-<uid>/default" suffix. PrivateTmux therefore allocates its explicit
+# socket and wrapper directly under a short /tmp fixture directory.
 
 # LAUNCH_LOCK's path, relative to VAULT_ROOT. Must match bin/launch-squad.sh's
 # own `LAUNCH_LOCK="${VAULT_ROOT}/_state/runtime/vibesquad-launch-${SESSION}.lockdir"`
@@ -221,15 +223,18 @@ class _IsolatedLaunchTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="launch-single-coord-")
         self.addCleanup(self._tmp.cleanup)
-        tmp = Path(self._tmp.name)
+        # repo-root.sh canonicalizes VAULT_ROOT with pwd -P. Match it here so
+        # pgrep assertions and cleanup find our children through /tmp symlinks.
+        tmp = Path(self._tmp.name).resolve()
 
         self.vault_root = _make_isolated_vault_root(tmp / "vault")
         self.marker_file = tmp / "claude-invocations.log"
         self.fake_home = _make_claude_stub_home(tmp / "fake-home", self.marker_file)
 
         self.session = f"test-launch-race-{uuid.uuid4().hex[:10]}"
-        self.tmux_tmpdir = TMUX_SOCKET_ROOT / f"vs-test-tmux-{uuid.uuid4().hex[:10]}"
-        self.tmux_tmpdir.mkdir(parents=True, exist_ok=True)
+        self.private_tmux = PrivateTmux()
+        self.tmux_tmpdir = self.private_tmux.root
+        self.addCleanup(self.private_tmux.close)
         self.addCleanup(self._kill_isolated_tmux_server)
 
         # Plan B Task 8 replaced the live-status poller's old global
@@ -244,9 +249,14 @@ class _IsolatedLaunchTestCase(unittest.TestCase):
         self.addCleanup(self._kill_isolated_status_poller)
 
         self.chrono_vault_root = _make_isolated_chrono_vault(tmp / "chrono-vault")
+        # This suite measures coordinator multiplicity, not stderr capture.
+        # Seatbelt can deny vs-welcome's /dev/fd process substitution. Exercise
+        # its supported bare-exec fallback so the stub stays reachable here.
+        self.unavailable_exit_dir = tmp / "exit-capture-unavailable"
+        self.unavailable_exit_dir.write_text("fixture: capture directory unavailable\n")
 
         real_home = Path.home()
-        self.env = {
+        self.env = self.private_tmux.env({
             **os.environ,
             "HOME": str(self.fake_home),
             "VAULT_ROOT": str(self.vault_root),
@@ -259,7 +269,8 @@ class _IsolatedLaunchTestCase(unittest.TestCase):
             "CHRONO_VAULT_ROOT": str(self.chrono_vault_root),
             "SQUAD_LAUNCHAGENTS_DIR": str(real_home / "Library" / "LaunchAgents"),
             "CLAUDE_STUB_MARKER": str(self.marker_file),
-        }
+            "CHRONO_COORDINATOR_EXIT_DIR": str(self.unavailable_exit_dir),
+        })
 
     def _kill_isolated_status_poller(self) -> None:
         # The poller spawn guard is intentionally NOT under LAUNCH_LOCK (see
@@ -293,17 +304,15 @@ class _IsolatedLaunchTestCase(unittest.TestCase):
         # This tmux server lives on its own socket dir (self.tmux_tmpdir), a
         # server this test created. It never touches the real default-socket
         # tmux server the live "squad" session runs on.
-        subprocess.run(
-            ["tmux", "kill-server"],
-            env={**os.environ, "TMUX_TMPDIR": str(self.tmux_tmpdir)},
+        self.private_tmux.run(
+            "kill-server",
             capture_output=True,
             timeout=10,
         )
 
     def _tmux_sessions(self) -> list[str]:
-        result = subprocess.run(
-            ["tmux", "list-sessions", "-F", "#{session_name}"],
-            env={**os.environ, "TMUX_TMPDIR": str(self.tmux_tmpdir)},
+        result = self.private_tmux.run(
+            "list-sessions", "-F", "#{session_name}",
             capture_output=True,
             text=True,
             timeout=10,
@@ -316,9 +325,8 @@ class _IsolatedLaunchTestCase(unittest.TestCase):
         return [line for line in self.marker_file.read_text().splitlines() if line.strip()]
 
     def _tmux(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["tmux", *args],
-            env={**os.environ, "TMUX_TMPDIR": str(self.tmux_tmpdir)},
+        return self.private_tmux.run(
+            *args,
             capture_output=True,
             text=True,
             timeout=10,
@@ -418,9 +426,13 @@ class LaunchSingleCoordinatorTests(_IsolatedLaunchTestCase):
         # vs-welcome.sh itself sleeps 1s before exec'ing the (stub) coordinator.
         time.sleep(2.0)
         marker_lines = self._marker_lines()
+        if not marker_lines:
+            pane = self._tmux("capture-pane", "-p", "-t", f"{self.session}:chrono")
+            self.fail(f"stub coordinator never executed; private pane: {pane.stdout}; {pane.stderr}")
         self.assertEqual(
             len(marker_lines), 1,
-            f"expected exactly one coordinator exec, got {len(marker_lines)}: {marker_lines}",
+            f"expected exactly one coordinator exec, got {len(marker_lines)}: {marker_lines}; "
+            f"launcher #1 stdout={out1!r} stderr={err1!r}; launcher #2 stdout={out2!r} stderr={err2!r}",
         )
 
     def test_cold_start_still_converges(self) -> None:
@@ -442,16 +454,20 @@ class LaunchSingleCoordinatorTests(_IsolatedLaunchTestCase):
                 timeout=45,
             )
         except subprocess.TimeoutExpired as exc:
-            self.fail(f"squad up did not converge within 45s (possible deadlock): {exc}")
+            self.fail(f"squad up did not converge within 45s (possible deadlock): {exc}; stdout={exc.stdout!r}; stderr={exc.stderr!r}")
 
         self.assertEqual(result.returncode, 0, f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}")
         self.assertIn(self.session, self._tmux_sessions())
 
         time.sleep(2.0)
         marker_lines = self._marker_lines()
+        if not marker_lines:
+            pane = self._tmux("capture-pane", "-p", "-t", f"{self.session}:chrono")
+            self.fail(f"stub coordinator never executed; private pane: {pane.stdout}; {pane.stderr}")
         self.assertEqual(
             len(marker_lines), 1,
-            f"expected exactly one coordinator exec, got {len(marker_lines)}: {marker_lines}",
+            f"expected exactly one coordinator exec, got {len(marker_lines)}: {marker_lines}; "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}",
         )
 
     def test_watcher_fleet_child_never_blocks_on_launch_lock(self) -> None:
@@ -519,7 +535,10 @@ class LaunchSingleCoordinatorTests(_IsolatedLaunchTestCase):
 
         deadline = time.time() + 15
         spawned = False
-        watcher_script = str(self.vault_root / "bin" / "outbox-watcher.sh")
+        # Observe the launcher's own spawn receipt rather than the host-wide
+        # process table, which is unavailable in restricted test lanes.
+        supervisor_pidfile = (self.vault_root / "_state" / "runtime" / "watcher-fleet"
+                              / self.session / "outbox-supervisor.pid")
         while time.time() < deadline:
             if proc.poll() is not None:
                 out, err = proc.communicate(timeout=5)
@@ -527,19 +546,27 @@ class LaunchSingleCoordinatorTests(_IsolatedLaunchTestCase):
                     f"--watcher-fleet-child exited early (rc={proc.returncode}) instead of "
                     f"running its supervisor loops:\nSTDOUT:\n{out}\nSTDERR:\n{err}"
                 )
-            check = subprocess.run(
-                ["pgrep", "-f", watcher_script], capture_output=True, text=True, timeout=5,
-            )
-            if check.returncode == 0 and check.stdout.strip():
-                spawned = True
-                break
+            if supervisor_pidfile.exists():
+                with contextlib.suppress(ValueError, OSError):
+                    supervisor_pid = int(supervisor_pidfile.read_text().strip())
+                    os.kill(supervisor_pid, 0)
+                    spawned = True
+                    break
             time.sleep(0.2)
 
+        diagnostics = ""
+        if not spawned:
+            for label, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+                os.set_blocking(stream.fileno(), False)
+                try:
+                    diagnostics += f"; {label}=" + os.read(stream.fileno(), 65536).decode(errors="replace")
+                except BlockingIOError:
+                    pass
         self.assertTrue(
             spawned,
-            "watcher-fleet-child never spawned its watcher loop within 15s -- it may be "
+            "watcher-fleet-child never recorded a live outbox supervisor within 15s -- it may be "
             "blocked acquiring LAUNCH_LOCK, which it must never touch (this test holds "
-            "that exact lock directory for the whole run)",
+            "that exact lock directory for the whole run)" + diagnostics,
         )
 
 

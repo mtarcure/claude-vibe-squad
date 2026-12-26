@@ -3,7 +3,7 @@
 #
 # Two-phase:
 #   1. Request Chrono settle the active charter + OPEN-WORK ledger and write a transient summary
-#      (60s timeout)
+#      (60s timeout; not asked when it is not safe to type into its window)
 #   2. If Chrono didn't respond, synthesize a baseline summary mechanically
 #      from filesystem state (current.md files + recent dispatch log + outboxes)
 #   3. Kill the squad session
@@ -284,13 +284,26 @@ chrono_responded=0
 if [[ "${orch_shape}" == "pane" ]]; then
     NUDGE_MSG="Operator is closing the squad session. Tick every finished DONE-WHEN item on the active charter and append anything raised and not done to _state/chrono/OPEN-WORK.md; update departments/*/current.md only if live mailbox state changed (chrono/current.md is an archive). Do not write docs/handoffs. If useful, write a transient shutdown summary to ${SUMMARY_FILE} with in-flight task IDs, queued work, and anything next launch should see after regenerating and reading _state/chrono/resume.md. Confirm by appending 'SHUTDOWN SUMMARY DONE' to that file. After confirming, the operator will close the session."
 
-    tmux send-keys -l -t "${orch_ref}" "[vibesquad] ${NUDGE_MSG}"
-    sleep 0.3
-    tmux send-keys -t "${orch_ref}" Enter
+    # The minute starts before the typing, so the check can never make a stop longer.
+    deadline=$(( $(date +%s) + 60 ))
+    # Never type here directly: with a question open in that window the Enter would
+    # answer it, and a half-written message would be sent along with this one, both
+    # in the operator's name. registry_reconciler.type_notice types only when safe.
+    answer="$(python3 "${VAULT_ROOT}/scripts/python/registry_reconciler.py" \
+        --type-notice "${orch_ref}" "[vibesquad] ${NUDGE_MSG}" 2>&1)"
+    case $? in
+        0|4)
+            # 4 is typed but not proven: Chrono may well have it, so wait as well.
+            echo "Waiting up to 60s for Chrono to update state..."
+            ;;
+        *)
+            echo "Chrono was not asked for an update: it is not safe to type into its window now (an open question or a half-written message, for example). Closing without it."
+            orch_shape="pane-not-asked"
+            deadline=0
+            ;;
+    esac
 
     # Poll for summary file with marker — up to 60s
-    echo "Waiting up to 60s for Chrono to update state..."
-    deadline=$(( $(date +%s) + 60 ))
     while [[ $(date +%s) -lt ${deadline} ]]; do
         if [[ -f "${SUMMARY_FILE}" ]] && grep -q "SHUTDOWN SUMMARY DONE" "${SUMMARY_FILE}" 2>/dev/null; then
             chrono_responded=1
@@ -313,6 +326,12 @@ case "${orch_shape}" in
         summary_responded="false"
         summary_orchestrator="pane ${orch_ref} (nudged; no response in 60s)"
         summary_reason="Chrono did not respond to the shutdown request within 60s"
+        ;;
+    pane-not-asked)
+        summary_status="transient-session-closed-orchestrator-unreachable-by-nudge"
+        summary_responded="n/a"
+        summary_orchestrator="pane ${orch_ref} (not nudged; ${answer##*$'\n'})"
+        summary_reason="it was not safe to type into Chrono's window, so Chrono was never asked"
         ;;
     background-job)
         summary_status="transient-session-closed-orchestrator-unreachable-by-nudge"
@@ -592,8 +611,18 @@ pgid_is_protected_chrome() {
 # (Plan B Task 8 is why that would be unsound). Plan B Task 7.
 echo ""
 echo "Reaping live-status poller..."
-VS_LANE_STATUS_STATUS_DIR="${VIBESQUAD_STATUS_DIR:-/tmp}"
-VS_LANE_STATUS_PIDFILE="${VS_LANE_STATUS_STATUS_DIR}/vs-lane-status.pid"
+# BEGIN status-poller pidfile path
+# Kept byte-identical in bin/launch-squad.sh (the only writer), bin/squad-stop.sh
+# and bin/doctor.sh; scripts/python/tests/test_watcher_status_dir.py fails on drift.
+# shellcheck disable=SC2034
+if [[ -n "${VIBESQUAD_STATUS_DIR:-}" ]]; then
+    VS_LANE_STATUS_PIDFILE="${VIBESQUAD_STATUS_DIR}/vs-lane-status.pid"
+    VS_LANE_STATUS_LEGACY_PIDFILE=""
+else
+    VS_LANE_STATUS_PIDFILE="${VAULT_ROOT}/_state/runtime/status-poller/vs-lane-status.pid"
+    VS_LANE_STATUS_LEGACY_PIDFILE="/tmp/vs-lane-status.pid"
+fi
+# END status-poller pidfile path
 
 # pid_is_vs_lane_status_poller() verifies the live process at $1 is still,
 # structurally, the vs-lane-status.sh poller this pidfile named at spawn time --
@@ -620,19 +649,54 @@ VS_LANE_STATUS_IDENTITY_READY=1
 # shellcheck source=../shared/process-identity.sh disable=SC1091
 source "${VAULT_ROOT}/shared/process-identity.sh" || VS_LANE_STATUS_IDENTITY_READY=0
 
+# REAP_PIDFILE_KILLED_PID names the PID the last call actually signalled, or is
+# empty. The legacy reaper below reads it to recognise its own old record.
+REAP_PIDFILE_KILLED_PID=""
 reap_pidfile_process() {
     local pidfile="$1" label="$2" identity_check="$3" pid
+    REAP_PIDFILE_KILLED_PID=""
     [[ -f "${pidfile}" ]] || return 0
     pid="$(cat "${pidfile}" 2>/dev/null)"
     if [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null; then
         if "${identity_check}" "${pid}"; then
             echo "  Killing ${label}: ${pid}"
             kill "${pid}" 2>/dev/null || true
+            REAP_PIDFILE_KILLED_PID="${pid}"
         else
             echo "  NOT killing ${label} pidfile PID ${pid}: alive but no longer identifies as ${label} (stale/recycled PID). Removing the pidfile only." >&2
         fi
     fi
     rm -f "${pidfile}"
+}
+# A poller started before the pidfile moved out of /tmp is recorded only in the
+# old /tmp file. Reap it only when that PID is THIS root's live poller. Any other
+# case leaves the file alone: /tmp was shared by every checkout, so it may name
+# another root's poller, and it is not this stop's to delete.
+#
+# One exception. `squad up` adopts a pre-move poller into the new pidfile but
+# leaves the /tmp file naming it, so after the reap above kills it, the /tmp file
+# names a dead PID that was provably ours. Left behind, it made doctor report a
+# dead poller on every later run. $1 is the PID the new pidfile's reap just
+# killed; when the old file names that same PID, delete it without a signal.
+#
+# The file is read exactly as reap_pidfile_process reads its own, with no
+# whitespace collapsing ("12 34" is not PID 1234), and PID 0 is refused: `kill -0
+# 0` probes this script's own process group, not a process.
+reap_legacy_vs_lane_status_pidfile() {
+    local legacy="${VS_LANE_STATUS_LEGACY_PIDFILE}" just_reaped="${1:-}" pid
+    [[ -n "${legacy}" && -f "${legacy}" ]] || return 0
+    pid="$(cat "${legacy}" 2>/dev/null)"
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ "${pid}" == "${just_reaped}" ]]; then
+        echo "  Removing the old ${legacy}: it named poller ${pid}, reaped above"
+        rm -f "${legacy}"
+        return 0
+    fi
+    kill -0 "${pid}" 2>/dev/null || return 0
+    pid_is_vs_lane_status_poller "${pid}" || return 0
+    echo "  Killing vs-lane-status.sh poller named by the old ${legacy}: ${pid}"
+    kill "${pid}" 2>/dev/null || true
+    rm -f "${legacy}"
 }
 # Refuse only the identity-dependent step, rather than exiting: the rest of this
 # stop (the tmux session, the board specialists, the Chrome profiles) does not
@@ -642,8 +706,15 @@ reap_pidfile_process() {
 # check the PID would destroy the operator's one lead.
 if [[ "${VS_LANE_STATUS_IDENTITY_READY}" == "1" ]]; then
     reap_pidfile_process "${VS_LANE_STATUS_PIDFILE}" "vs-lane-status.sh poller" pid_is_vs_lane_status_poller
+    reap_legacy_vs_lane_status_pidfile "${REAP_PIDFILE_KILLED_PID}"
 else
-    echo "  NOT reaping the vs-lane-status.sh poller: ${VAULT_ROOT}/shared/process-identity.sh failed to load, so its PID cannot be verified and killing by bare PID is unsafe. ${VS_LANE_STATUS_PIDFILE} is left intact -- read it and kill by PID after checking \`ps -o args= -p <pid>\`. Every other phase of this stop continues." >&2
+    # Before the first `squad up` after the move, the old /tmp file may be the
+    # only record, so name whichever files exist rather than one that may not.
+    vs_lane_status_kept="${VS_LANE_STATUS_PIDFILE} is left intact"
+    if [[ -n "${VS_LANE_STATUS_LEGACY_PIDFILE}" && -e "${VS_LANE_STATUS_LEGACY_PIDFILE}" ]]; then
+        vs_lane_status_kept="${vs_lane_status_kept}, and so is the old ${VS_LANE_STATUS_LEGACY_PIDFILE}"
+    fi
+    echo "  NOT reaping the vs-lane-status.sh poller: ${VAULT_ROOT}/shared/process-identity.sh failed to load, so its PID cannot be verified and killing by bare PID is unsafe. ${vs_lane_status_kept} -- read the PID there and kill it after checking \`ps -o args= -p <pid>\`. Every other phase of this stop continues." >&2
 fi
 
 # Phase 3c — snapshot this session's process tree before the kill.
@@ -1052,12 +1123,7 @@ fi
 
 echo ""
 if [[ "${session_closed}" -eq 1 ]]; then
-    echo "✓ Squad closed. Resume next time with: squad"
-    # CLAUDE.md § Session Resume: there is ONE resume contract and it is
-    # regenerate-then-read the bounded capsule. This line used to send the next
-    # session to chrono/current.md, which that same document calls an ARCHIVE,
-    # and to _state/active-tasks.json, which it says never to bulk-read.
-    echo "✓ Resume state: _state/chrono/resume.md — regenerate it first (bash bin/chrono-resume-capsule.sh), then read it"
+    echo "✓ Squad closed. Start again with: bin/squad up"
 else
     echo "✗ tmux session '${SESSION}' is still running after kill-session (exit ${kill_rc})." >&2
     echo "✗ Squad NOT closed. Investigate before assuming a clean restart." >&2

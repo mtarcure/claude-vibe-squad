@@ -1,6 +1,6 @@
 # Public skill catalog used by CI validation.
 # Markdown files in this directory are repo-owned skill writeups. Names below
-# also include external/plugin skills that specialist prompts may reference.
+# also include external/plugin skills that worker briefs may reference.
 a11y-audit
 accessibility-wcag
 agent-architecture-pattern
@@ -12,7 +12,6 @@ async-scraper-pipeline
 axum-tokio-pattern
 binary-doc-to-markdown
 binary-re-pipeline
-bot-evasion-loop
 boundary-design
 brain-trio-amendment-authoring
 color-theory
@@ -80,7 +79,6 @@ nvd-osv-calibration
 osint-platform-audit
 playwright-page-object-model
 playwright-session-recorder
-playwright-stealth-config
 platform-compliance
 player-engagement-psychology
 pre-audit-threat-model
@@ -147,11 +145,9 @@ cross-chain-bridge-audit
 cosmos-sdk-audit-checklist
 known-advisory-backport-check
 visual-verify
-wirework-preflight
 auto-scaffold
 head-tail
 session-rotation
 vibecheck
-wirework-reflect
 take-over-resume
 x-reply-craft

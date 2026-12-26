@@ -31,7 +31,7 @@ while kill -0 "$STREAM" 2>/dev/null; do
       q|Q|$'\033') break ;;
       s|S)
         cleanup
-        printf '\n\033[1;38;5;203mstopping specialist…\033[0m\n'
+        printf '\n\033[1;38;5;203mstopping worker…\033[0m\n'
         env VAULT_ROOT="$VAULT_ROOT" bash "$VAULT_ROOT/bin/vs-cancel-spawn.sh" "$LOG"
         printf '\033[2mpress any key to close\033[0m'; IFS= read -rsn1 _ 2>/dev/null
         break ;;

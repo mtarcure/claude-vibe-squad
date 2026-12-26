@@ -1,84 +1,69 @@
 # Production Readiness
 
-Supported platform is macOS first.
+Supported platform: Apple silicon macOS (tested on macOS 26 to 27.2).
+
+## What public CI checks (and what it does not)
+
+`.github/workflows/public-validate.yml` runs on Ubuntu on pull requests, pushes to `main` outside `docs/` and `_state/`, daily on a schedule, and by manual dispatch. It runs only in `mtarcure/claude-vibe-squad` (skipped on forks) and checks eight things:
+
+1. Shell syntax across tracked `*.sh` files (`bash -n`).
+2. Python syntax compilation across tracked `*.py` files (`python3 -m py_compile`).
+3. Dispatch shell ShellCheck gate (`python3 -B scripts/python/tests/test_sendtask_frontmatter_injection.py --shellcheck`).
+4. Public work types, lane adapters, capability validation, and skill wiring (`bin/validate-specialists.sh`, `scripts/python/lane_adapter_registry.py --check`, `bin/validate-capabilities.sh`, `bin/validate-capabilities.sh --self-test`).
+5. Installed pre-commit hook acceptance of a harmless edit and refusal of a stale version (`docs/install/install-pre-commit-hook.sh`).
+6. Coverage-ledger controls (`python3 tools/coverage-ledger/coverage_ledger.py controls`).
+7. Column integrity of `shared/registries/recommended-toolchain.tsv`.
+8. Security-engagement material scan (`python3 tools/export/target_scan_public.py .`), which looks only for exploit-primitive wording, guard-census record shapes, and campaign-directory citations. It is not a scan for secrets or private data.
+
+Public CI does **not** cover everything. It does not run the Python unit test suite, macOS sandbox probes, provider CLI login checks, local browser checks, or a secret scan. A green public CI run is necessary, not sufficient, to call a release ready.
+
+## How the validators behave outside the maintainer checkout
+
+In a public clone, the private skill-tool registry (`shared/registries/skill-tool-registry.tsv`) is withheld:
+
+- `bin/validate-specialists.sh` runs on a reduced public check set (`index,source,required,existence`) and skips `boundary,parity`, which require the private registry and pinned baseline commit. An injected index or missing-brief defect still fails with exit 1. If the registry is present while the baseline commit is missing, it exits 2.
+- `bin/validate-capabilities.sh` emits a typed `registry-not-published` / `not-applicable` result and exits 0 when the registry is absent and untracked; a tracked-but-missing registry still fails closed. In a public clone, exit 0 proves nothing about the withheld registry; only the skill-wiring check after it tests live files.
 
 ## Release Checklist
 
-The maintainer installation is in daily use, but a public release is not called
-ready until this checklist passes from a fresh checkout with private state kept
-outside the clone.
+Run these on a fresh macOS checkout with private state outside the clone before cutting a release:
 
-This is the maintainer's release checklist. Items marked **(maintainer checkout
-only)** cannot pass in a public clone and are not expected to: they read
-private inputs the public projection deliberately withholds — private history
-and the identifier denylist — or they audit the maintainer's live host state.
-In a public clone, `squad doctor` reports the withheld private inputs as NOT
-APPLICABLE and `.github/workflows/public-validate.yml` validates what the
-public tree actually carries.
-
-This paragraph is the one home of how the two validators behave outside the
-maintainer checkout; `.github/workflows/public-validate.yml` points here.
-`validate-specialists.sh` **passes in both trees**, on different check sets. In a
-public clone the private registry is absent, so it selects
-`index,source,required,existence` and excludes `boundary,parity`; the pinned
-baseline is loaded **only** for those two checks
-(`scripts/python/validate_capability_homes.py`, the `enabled & {"boundary","parity"}`
-guard), so `require_baseline_commit` never runs and its missing commit never
-arises. Measured on a registry-free fresh-history archive: **exit 0, 68 passed**,
-announcing the public subset rather than skipping quietly. The subset is not
-vacuous — an injected generated-index defect exits 1 on `index-freshness`.
-It refuses in exactly one shape: registry **present** and baseline **absent**,
-where it exits 2 naming the missing commit.
-`validate-capabilities.sh` is the mirror case: with the registry absent and
-untracked it emits a typed `registry-not-published` / `not-applicable` result
-and exits 0, so it passes registry-free — vacuously; a tracked-but-missing
-registry still fails closed.
-
+- `python3 scripts/python/validate_release_version.py` (all four version sites agree with `CHANGELOG.md`)
 - `for script in $(git ls-files '*.sh'); do bash -n "$script" || exit 1; done`
-- `python3 -m py_compile scripts/python/*.py bin/*.py`
-- `bash bin/validate-specialists.sh` (passes in a public clone too, on the
-  reduced `index,source,required,existence` set — degradation detail above.
-  Only this checkout exercises `boundary,parity` and the baseline)
-- `bash bin/validate-capabilities.sh` (exits 0 in a public clone with a typed
-  `registry-not-published` skip; only this checkout exercises the registry)
+- `python3 -m py_compile $(git ls-files '*.py')`
+- `bash bin/validate-specialists.sh` (reduced public check set in a public clone; full set in maintainer checkout)
+- `bash bin/validate-capabilities.sh` (maintainer checkout exercises the private registry)
 - `bash bin/test` (maintainer checkout only)
-- `bash bin/doctor.sh`
-- `bash bin/mcp-audit.sh` (maintainer checkout only — audits the maintainer's
-  live CLI and MCP state)
-- `bash bin/product-hygiene.sh --public-export` (maintainer checkout only —
-  requires the private identifier denylist)
-- Dispatch smoke test in a temporary checkout
-- Fresh clone setup test
-- Validate an external `CHRONO_VAULT_ROOT` and prove no note or credential is
-  written into the checkout
-- Complete bounded native-CLI and required-tool probes for all four model lanes:
-  Codex, Claude, Gemini (agy), and Grok
-- Confirm no runtime/private file patterns are staged
+- `bash docs/install/install-pre-commit-hook.sh` and stage a harmless edit to confirm the installed hook passes
+- `bash bin/doctor.sh` (and `bin/squad doctor --deep` for slow checks)
+- `bash bin/mcp-audit.sh` (maintainer checkout only: audits live CLI and MCP state)
+- `bash bin/product-hygiene.sh --public-export` (maintainer checkout only: requires the private denylist)
+- Cold-clone setup check following the front-page Quick start, including `uv sync` and `index.rebuild_index()`
+- External `CHRONO_VAULT_ROOT` check proving no note or credential lands in the checkout
+- Bounded native-CLI probes across `codex`, `claude`, `agy`, and `grok`
 
 ## Public Commands
 
-- `squad up` launches the stack after a first-run autonomy warning and a
-  pre-flight `doctor` health gate that blocks the launch on failure.
-- `squad up --safe` skips that warning and that health gate. It changes no
-  permission setting for the coordinator or for board-spawned workers; the two
-  commands differ only in whether the pre-flight check runs.
-- `squad stop` writes a handoff and stops the tmux session.
-- `squad status` prints canonical live state.
-- `squad doctor` runs health checks.
+- `bin/squad up`: starts Chrono and the board after the first-run warning and pre-flight `doctor` gate.
+- `bin/squad up --safe`: skips the first-run warning and `doctor` gate; permissions are unchanged.
+- `bin/squad restart`: stops the tmux session, verifies it and its status pollers are absent, and relaunches. Detached board workers already running are not stopped or checked; cancel one with `bin/vs-cancel-spawn.sh`.
+- `bin/squad stop`: writes a handoff and stops the tmux session. Detached board workers already running keep running; cancel one with `bin/vs-cancel-spawn.sh`.
+- `bin/squad status`: prints live board state.
+- `bin/squad doctor` (`--deep` for slow checks): runs host and repository health checks.
+- `bin/allowance`: shows remaining Claude, Codex, and Google plan allowance.
 
 ## Script Policy
 
 Keep public entrypoints stable even when implementation moves:
 
-- `bin/squad` is the main user interface.
-- `scripts/send-task.sh` remains Chrono's compatibility entrypoint.
-- `bin/send-task.sh` remains the hardened dispatch primitive.
-- Tiny shell wrappers are acceptable when they give a stable command name around a larger Python implementation.
-- One-off migration scripts should move to `tools/` or `docs/legacy/` after they are no longer needed at runtime.
+- `bin/squad` is the main lifecycle interface.
+- `scripts/send-task.sh` is Chrono's dispatch wrapper.
+- `bin/send-task.sh` is the hardened dispatch primitive.
+- Small shell wrappers are acceptable around Python implementations when they preserve a stable command name.
 
 ## Known Limitations
 
-- V4 fresh-clone acceptance and complete fresh-worker tool parity are still
-  release gates. A maintainer-local success is not treated as public proof.
-- MCP audit can verify stdio server usability, but CLI-specific MCP invocation quality still depends on each CLI's current implementation.
-- Public CI cannot validate private OAuth state or local Chrome CDP sessions.
+- Chrono and workers run with your user privileges, without permission prompts, and without a host sandbox (only Codex's shell and file edits run in a write sandbox; its MCP tools do not). Hostile repository files, web pages, or MCP responses can trigger prompt injection with your local access.
+- Public CI runs on Ubuntu and cannot test macOS `sandbox-exec`, `launchd`, provider OAuth sessions, or Chrome CDP.
+- A maintainer-local pass is not proof of a clean stranger install; fresh-clone acceptance stays a manual release gate.
+- MCP audit checks stdio server liveness, while per-CLI MCP invocation still depends on each upstream CLI.

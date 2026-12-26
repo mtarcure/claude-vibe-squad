@@ -78,7 +78,7 @@ class MemoryApertureTests(unittest.TestCase):
         self,
         aperture: str,
         *,
-        mode: str = "project",
+        mode: str = "modeless",
         focus: str | None = None,
         start: str = "2026-08-08T12:00:00Z",
     ) -> str:
@@ -150,8 +150,8 @@ class MemoryApertureTests(unittest.TestCase):
         bad_policy = self.root / "memory-apertures.tsv"
         bad_policy.write_text(
             clearance.POLICY_PATH.read_text(encoding="utf-8").replace(
-                "memory.cold.v1\tcold\tdeny\tallow\tdeny\tdeny\t-\t-\tnone\tnone\tnone\tcandidate\tinternal\trestricted",
-                "memory.cold.v1\tcold\tdeny\tallow\tdeny\tdeny\t-\t-\tnone\tnone\tnone\tcandidate\tinternal\twide-open",
+                "memory.cold.v1\tcold\tdeny\tallow\tdeny\tdeny\t-\t-\tnone\tnone\tnone\tcandidate\trestricted",
+                "memory.cold.v1\tcold\tdeny\tallow\tdeny\tdeny\t-\t-\tnone\tnone\tnone\tcandidate\twide-open",
             ),
             encoding="utf-8",
         )
@@ -209,11 +209,12 @@ class MemoryApertureTests(unittest.TestCase):
             ("operation-domain", (("rich", "browse", "sometimes"),)),
             ("status-token", (("rich", "statuses", "candidate|unknown"),)),
             ("type-token", (("rich", "note_types", "finding|unknown"),)),
-            ("sensitivity-token", (("rich", "project_write_floor", "secret"),)),
+            ("lower-write-floor", (("rich", "write_floor", "internal"),)),
+            ("sensitivity-token", (("rich", "write_floor", "secret"),)),
             ("unsorted-set", (("rich", "statuses", "verified|candidate"),)),
             ("duplicate-set", (("rich", "note_types", "finding|finding"),)),
             ("denied-read", (("cold", "statuses", "verified"),)),
-            ("denied-record", (("none", "project_write_floor", "internal"),)),
+            ("denied-record", (("none", "write_floor", "internal"),)),
             ("focused-target", (("focused", "focus", "any"),)),
             ("focused-cutoff", (("focused", "written_before", "none"),)),
         )
@@ -270,8 +271,8 @@ class MemoryApertureTests(unittest.TestCase):
             with self.assertRaises(clearance.ClearanceError):
                 mcp_server._kg_alias_record_attempt("role", "target", "class")
 
-    def test_bound_record_is_candidate_task_scoped_and_bounty_restricted(self) -> None:
-        context = self._context("cold", mode="bounty")
+    def test_bound_record_is_candidate_task_scoped_and_always_restricted(self) -> None:
+        context = self._context("cold", mode="modeless")
         with mock.patch.dict(os.environ, {clearance.CONTEXT_ENV: context}):
             with self.assertRaises(clearance.ClearanceError):
                 notes.record(

@@ -7,7 +7,7 @@ status: authored
 
 # chain-construct-smart-contract
 
-Smart-contract specialization of `chain-construct` for **exploit-developer**: build multi-step
+Smart-contract version of `chain-construct` for `security` work: build multi-step
 attack call sequences for on-chain vulnerabilities and prove them with a passing Forge (EVM) or
 LiteSVM/Trident (Solana) reproduction. Follow the generic `chain-construct` method (objective as
 end-state, chain head, state-feeds ordering, prove-don't-assert); this skill adds the
@@ -62,7 +62,7 @@ with `amount = u64::MAX`.
    assertions on the expected final state; a passing test with unclear impact is not a finding.
 5. **Document the chain** — entry point → numbered intermediate steps → final impact →
    preconditions (flash loan available, specific contract state, fork block). This becomes the
-   PoC evidence handed to `impact-validator`.
+   PoC evidence handed to a separate `security` worker who did not write it.
 
 ## When to pivot
 
@@ -106,8 +106,7 @@ forge test --match-contract ReentrancyAttacker -vvvv
 
 ## Recording (chrono-vault)
 
-The task packet's injected memory contract owns the exact call shape, sequence, and fields - see
-`wirework-reflect`. Do not copy a `record(...)` example or add fields (including `source_task`) from
+The task packet's injected memory contract owns the exact call shape, sequence, and fields. Do not copy a `record(...)` example or add fields (including `source_task`) from
 memory; the server binds them, and a baked example violates the run's authenticated schema. Memory is
 best-effort telemetry and never gates the work. What is worth recording here is the task-specific
 outcome: chain primitive, entry point, numbered steps, impact, preconditions, test file, reproduced?.

@@ -28,7 +28,7 @@ belongs in `chrono-vault`.
 
 **Never duplicate truth across layers.** A memory belongs in one authoritative layer. Other layers may point to it. When two durable notes overlap, preserve provenance and mark the older note `superseded` or `archived`; do not delete it.
 
-**Graduation rule**: a memory in `memory.md` graduates to `chrono-vault` when more than one namespace would benefit from it, it would be more useful with wiki-link context, or it is referenced by 3+ tasks. Memory-curator handles graduations weekly.
+**Graduation rule**: a memory in `memory.md` graduates to `chrono-vault` when more than one namespace would benefit from it, it would be more useful with wiki-link context, or it is referenced by 3+ tasks. Chrono handles graduations weekly.
 
 ---
 
@@ -86,7 +86,7 @@ If a memory needs to reference a secret-bearing artifact (e.g., "the .env at pat
 
 ### 7. Conflict resolution between universal and namespace rules
 
-When a namespace rule contradicts a universal rule, the namespace rule wins for that source domain, but memory-curator must surface the conflict to the operator instead of silently auto-applying. Examples that should always surface:
+When a namespace rule contradicts a universal rule, the namespace rule wins for that source domain, but Chrono must surface the conflict to the operator instead of silently auto-applying. Examples that should always surface:
 
 - Security namespace says findings retain indefinitely; universal says "verify >2wk old." Retention wins, and verification still happens. No namespace rule authorizes physical deletion.
 - Research namespace says "primary sources only"; universal says "any sourced citation OK." Namespace rule wins.
@@ -102,7 +102,7 @@ Each namespace `memory.md` may add source-specific rules. Common shapes:
 | Namespace | Likely overrides | Why |
 |------|------------------|-----|
 | Security | Findings never auto-decay; redaction includes per-program disclosure rules; severity classification required per entry | Bug bounty work has long tails; findings retained until paid + 1y |
-| Content | Brand-voice anchors override style universals; audience-specific patterns kept indefinitely | Brand learnings compound over time |
+| Content | Brand voice guidelines override style universals; audience-specific patterns kept indefinitely | Brand learnings compound over time |
 | Research | Source-tier rules (primary > secondary > tertiary); citation freshness per topic; authoritative sources by domain | Source quality varies by field |
 | Coding | Distilled-knowledge-not-transcripts (already enforced); library-version-specific notes | Avoid memory bloat with debug session logs |
 | SysMgmt | Routine timing notes; environmental quirks; system invariants | Mac/launchd-specific |
@@ -121,13 +121,13 @@ Domain overrides:
 
 ---
 
-## Triggers for memory-curator action
+## Curation requests
 
-Memory-curator (under SysMgmt) handles three sweeps:
+Chrono can request one of these checks as a `light` job with explicit memory access.
 
-1. **Nightly light**: structural hygiene (orphan notes, broken links, duplicates, empties) via `brain_cleanup.py`. Proposals only — operator approves.
-2. **Weekly deep**: contradiction detection (semantic, not structural — currently unimplemented; tracked as gap), confidence-decay sweep (entries with confidence <0.3 and age >180d), graduation candidates (memory.md → chrono-vault).
-3. **On-demand**: when a model lead reports "memory contradicted by current state," memory-curator proposes exact lifecycle transitions for the affected notes.
+1. **Structural check**: structural hygiene (orphan notes, broken links, duplicates, empties) via `brain_cleanup.py`. Proposals only — operator approves.
+2. **In-depth review**: contradiction detection (semantic, not structural — currently unimplemented; tracked as gap), confidence-decay sweep (entries with confidence <0.3 and age >180d), graduation candidates (memory.md → chrono-vault).
+3. **On-demand**: when a model lead reports "memory contradicted by current state," Chrono proposes exact lifecycle transitions for the affected notes.
 
 All curation runs write proposals to `_state/cleanup-logs/<date>-brain.md`. **Auto-deletion is forbidden.** A model may propose `superseded`, `invalidated`, or `archived`; the canonical writer applies reviewed transitions. Physical removal requires the separate deletion gate and is never implied by contradiction or age.
 
@@ -149,7 +149,7 @@ All curation runs write proposals to `_state/cleanup-logs/<date>-brain.md`. **Au
 
 - `bin/doctor.sh` should validate every memory.md has the discipline cite at the top (added in Phase 4).
 - **Not wired:** `vibecoding_check.py` has no timestamp+source check on new memory entries. Verified 2026-08-17 against `scripts/python/vibecoding_check.py` — no such `check_*` function exists, and the "added in Phase 3 wire-in" note this bullet used to carry was never true. Treat timestamp+source as a discipline the author owes, not a gate that catches them. What the gate does enforce is stated once, in `shared/lifecycle.md` rule 14.
-- Memory-curator's nightly proposals include a "no-citation" category for retroactive cleanup.
+- Curation proposals include a "no-citation" category for retroactive cleanup.
 
 ---
 

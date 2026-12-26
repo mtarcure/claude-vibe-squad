@@ -17,10 +17,11 @@
 #   Every one of those is invisible to a test and to a state check, and visible
 #   to a live action. That is the entire scope of this program.
 #
-# THREE OUTCOMES, NEVER TWO
+# OUTCOMES
 #   PASS          the probe ran and the capability worked
 #   FAIL          the probe ran and the capability is broken       (exit 1)
 #   NOT MEASURED  the probe did not run, or its oracle is broken   (exit 2)
+#   NOT APPLICABLE  this install omits the optional skills probe
 #
 #   NOT MEASURED is never a pass. This mirrors doctor.sh's COULD NOT DETERMINE
 #   and bin/test's BLOCKED, and it exists because a probe that returns "fine"
@@ -48,7 +49,7 @@
 #   `--mcp-task` may adjudicate both results in one run.
 #
 # USAGE
-#   bin/canary.sh                      probes that run here; 1-3, 6 NOT MEASURED
+#   bin/canary.sh                      local probes, transport and MCP unmeasured
 #   bin/canary.sh --task TASK-ID       adjudicate transport/skills evidence
 #   bin/canary.sh --mcp-task TASK-ID   adjudicate Codex MCP evidence (may combine)
 #   bin/canary.sh --emit-packet ID     print the transport/skills packet
@@ -67,7 +68,7 @@
 #   Never derive the expectation from the observed report being adjudicated.
 #
 # EXIT CODES
-#   0  every probe PASS
+#   0  every applicable probe PASS
 #   1  at least one FAIL
 #   2  no FAIL, but at least one NOT MEASURED   (the default invocation)
 #   64 usage error (EX_USAGE, matching doctor.sh)
@@ -102,6 +103,18 @@ SKILL_SENTINEL='project-scoped skill loading works'
 # These are intentionally different load-path canaries, not identity mirrors.
 # model-lanes/SKILL-HOMES.md owns the lane -> skill-home decision.
 AGENTS_SKILL_SENTINEL='You reached this file.'
+
+# The packet and the evidence reader use the same lane-specific copies.
+canary_skill_file() {
+    local home
+    case "$1" in
+        claude) home=.claude/skills ;;
+        codex|gpt-codex) home=.agents/skills ;;
+        gemini) home=model-lanes/gemini/.agents/skills ;;
+        *) return 1 ;;
+    esac
+    printf '%s/%s/probe-canary/SKILL.md\n' "${CANARY_ROOT}" "${home}"
+}
 
 # Expectations are loaded by the evidence parser from operator-local input.
 # They are deliberately absent from emitted packets: the worker must enumerate
@@ -173,12 +186,17 @@ if [[ -n "${EMIT_PACKET_ID}" && -n "${EMIT_MCP_PACKET_ID}" ]] ||
 fi
 
 # --- Result vocabulary ------------------------------------------------------
-PASSES=(); FAILURES=(); UNMEASURED=()
+PASSES=(); FAILURES=(); UNMEASURED=(); SKIPPED=()
 note_pass() { PASSES+=("$1"); printf '[PASS]         %-12s %s\n' "$1" "$2"; }
 note_fail() { FAILURES+=("$1"); printf '[FAIL]         %-12s %s\n' "$1" "$2"; }
 note_unmeasured() { UNMEASURED+=("$1"); printf '[NOT MEASURED] %-12s %s\n' "$1" "$2"; }
 
 route() {  # route <probe> <STATUS> <detail>
+    if [[ "$1" == skills && "$2" == NOT_APPLICABLE ]]; then
+        SKIPPED+=("$1")
+        printf '[NOT APPLICABLE] %-12s %s\n' "$1" "$3"
+        return
+    fi
     case "$2" in
         PASS) note_pass "$1" "$3" ;;
         FAIL) note_fail "$1" "$3" ;;
@@ -207,19 +225,19 @@ PY
 }
 
 emit_packet() {
-    local id="$1" model
-    model="$(packet_model backend-engineer)" || return 2
+    local id="$1" model skill response_step=2
+    model="$(packet_model build)" || return 2
     cat <<PACKET_EOF
 ---
 id: ${id}
 run_id: ${id}
 to_model: ${model}
-specialist: backend-engineer
-source_namespace: coding
-mode: project
+specialist: build
+source_namespace: shared
+risk: []
 memory_aperture: default
 parallel_safe: true
-direct_lane_work_allowed: true
+direct_lane_work_allowed: false
 review_triggers: []
 reviews: none
 return_artifact: departments/coding/outbox/${id}-response.md
@@ -228,28 +246,30 @@ write_scope: ["departments/coding/outbox/${id}-response.md"]
 
 # Live capability canary
 
-Do exactly three things and nothing else. This packet is deliberately trivial:
-it measures the transport, not the work.
+Do only the following steps to check the dispatch path.
 
 1. Run \`git rev-parse --short HEAD\` and paste the literal output.
-2. Invoke the project skill named \`probe-canary\` through this worker's runtime
+PACKET_EOF
+    if skill="$(canary_skill_file "${model}")" && [[ -f "${skill}" ]]; then
+        response_step=3
+        cat <<'PACKET_EOF'
+2. Invoke the project skill named `probe-canary` through this worker's runtime
    skill mechanism. Report the literal invocation, the resolved base directory,
    and whether its name resolved bare or required a prefix. Quote, **verbatim**,
    the first prose paragraph after its heading (excluding frontmatter).
    Do not paraphrase it or reconstruct it from memory -- the exact wording is
    the measurement. Use the copy this runtime resolves.
-3. Write your response envelope to the return_artifact path above.
-
-If the skill does not resolve, say so and paste the literal error. An absent
-skill is a real result; an invented quotation is not.
+   If the skill does not resolve, say so and paste the literal error.
 PACKET_EOF
+    fi
+    printf '%d. Write your response envelope to the return_artifact path above.\n' "${response_step}"
 }
 
 emit_mcp_packet() {
     local id="$1" model
-    model="$(packet_model systems-engineer)" || return 2
+    model="$(packet_model build)" || return 2
     if [[ "${model}" != gpt-codex ]]; then
-        printf 'canary.sh: systems-engineer no longer maps to the Codex MCP oracle\n' >&2
+        printf 'canary.sh: build no longer maps to the Codex MCP oracle\n' >&2
         return 2
     fi
     cat <<PACKET_EOF
@@ -257,12 +277,12 @@ emit_mcp_packet() {
 id: ${id}
 run_id: ${id}
 to_model: gpt-codex
-specialist: systems-engineer
-source_namespace: coding
-mode: project
+specialist: build
+source_namespace: shared
+risk: []
 memory_aperture: default
 parallel_safe: true
-direct_lane_work_allowed: true
+direct_lane_work_allowed: false
 review_triggers: []
 reviews: none
 return_artifact: departments/coding/outbox/${id}-response.md
@@ -272,7 +292,7 @@ write_scope: ["departments/coding/outbox/${id}-response.md"]
 # Live Codex MCP-surface canary
 
 Do exactly two things and nothing else. This packet measures the MCP surface of
-the systems-engineer@gpt-codex board worker.
+the build@gpt-codex board worker.
 
 1. Enumerate the MCP server namespaces exposed by THIS worker's live tool
    inventory. Do not read an adapter or config file, and do not use a child
@@ -324,6 +344,9 @@ run_evidence_probes() {
     CANARY_MCP_TASK="${MCP_TASK_ID}" \
     CANARY_SENTINEL="${SKILL_SENTINEL}" \
     CANARY_AGENTS_SENTINEL="${AGENTS_SKILL_SENTINEL}" \
+    CANARY_CLAUDE_SKILL="$(canary_skill_file claude)" \
+    CANARY_CODEX_SKILL="$(canary_skill_file codex)" \
+    CANARY_GEMINI_SKILL="$(canary_skill_file gemini)" \
     CANARY_MCP_MARKER="${MCP_SURFACE_MARKER}" \
     "${CHRONO_PY}" -B - <<'PY'
 import json
@@ -335,7 +358,11 @@ from pathlib import Path
 root = Path(os.environ["CANARY_ROOT"])
 task_id = os.environ.get("CANARY_TASK", "").strip()
 mcp_task_id = os.environ.get("CANARY_MCP_TASK", "").strip() or task_id
-sentinel = os.environ["CANARY_SENTINEL"]
+skill_files = {
+    "claude": (Path(os.environ["CANARY_CLAUDE_SKILL"]), os.environ["CANARY_SENTINEL"]),
+    "codex": (Path(os.environ["CANARY_CODEX_SKILL"]), os.environ["CANARY_AGENTS_SENTINEL"]),
+    "gemini": (Path(os.environ["CANARY_GEMINI_SKILL"]), os.environ["CANARY_AGENTS_SENTINEL"]),
+}
 
 def emit(probe, status, detail):
     print(f"{probe}|{status}|{detail}")
@@ -414,6 +441,18 @@ def persisted_task_prompt(entry, tid):
     context, problem = persisted_task_context(entry, tid)
     return (context["task_prompt"], None) if context else (None, problem)
 
+def skill_omitted():
+    """Only a confirmed absence on every lane is a skip."""
+    for path, _ in skill_files.values():
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
 def skill_oracle(entry, context):
     """Resolve the dispatch's home, never default an unknown lane to Claude."""
     authority = context["authority"]
@@ -422,19 +461,13 @@ def skill_oracle(entry, context):
     lane = normalize(authority.get("lane")) or delivered
     if delivered and lane != delivered:
         return None, None, "dispatch context and registry disagree on the lane"
-    homes = {
-        "claude": (".claude/skills", sentinel),
-        "codex": (".agents/skills", os.environ["CANARY_AGENTS_SENTINEL"]),
-        "gemini": ("model-lanes/gemini/.agents/skills", os.environ["CANARY_AGENTS_SENTINEL"]),
-    }
-    if not isinstance(lane, str) or lane not in homes:
+    if not isinstance(lane, str) or lane not in skill_files:
         return None, None, f"skill discovery home is unmeasured for lane {lane!r}"
-    home, expected = homes[lane]
     # Completion prunes the attempt directory and ref. The promoted quotation
     # and bound lane survive, so compare against that lane's discovery home in
     # the working tree under test (including Gemini's cwd bridge). This measures
     # the surviving quotation against the current copy, not a historical snapshot.
-    skill_file = root / home / "probe-canary/SKILL.md"
+    skill_file, expected = skill_files[lane]
     try:
         source = skill_file.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
@@ -533,8 +566,11 @@ else:
 # The oracle is a phrase the lane can only produce by reading the skill file.
 # scripts/python/validate_skill_wiring.py already proves the file is wired and
 # well-formed; wiring is projection. This asks the different question -- did a
-# runtime actually load and execute it.
-if registry is None:
+# runtime actually load and execute it. Public builds omit every copy. A
+# partial installation or a damaged file still needs an explicit verdict.
+if skill_omitted():
+    emit("skills", "NOT_APPLICABLE", "optional skill is not installed")
+elif registry is None:
     emit("skills", "NOT_MEASURED", registry_problem)
 elif not task_id:
     emit("skills", "NOT_MEASURED",
@@ -559,7 +595,7 @@ else:
         emit("skills", "NOT_MEASURED",
              f"{task_id} was never asked to invoke probe-canary "
              "(no such instruction in its task/attempt-bound assembled brief); "
-             "dispatch the packet from --emit-packet to measure this")
+             "check that the lane has the skill before dispatching the packet from --emit-packet")
     else:
         skill_file, expected, oracle_problem = skill_oracle(entry, context)
         if oracle_problem:
@@ -841,9 +877,10 @@ run_self_test() {
 
     printf 'inverted controls (fixtures only, no live state touched)\n'
 
-    # 1. Absent registry: everything registry-derived must be NOT MEASURED.
+    # 1. Absent registry: every installed probe needs a measurement.
     local empty_root="${fixture}/empty"
-    mkdir -p "${empty_root}"
+    mkdir -p "${empty_root}/.agents/skills/probe-canary"
+    printf '%s\n' "${AGENTS_SKILL_SENTINEL}" > "${empty_root}/.agents/skills/probe-canary/SKILL.md"
     local out
     out="$(CANARY_ROOT_UNDER_TEST="${empty_root}" bash "${BASH_SOURCE[0]}" \
         --task TASK-X --no-memory-write 2>&1)"
@@ -1093,23 +1130,23 @@ PY
 
     # Packet regressions are checked against the recipient's runtime map, not
     # a second hardcoded lane. Neither distinct skill answer may leak into it.
-    local packet model specialist
-    for specialist in backend-engineer systems-engineer; do
-        if [[ "${specialist}" == backend-engineer ]]; then
+    local packet model probe
+    for probe in skill mcp; do
+        if [[ "${probe}" == skill ]]; then
             packet="$(emit_packet TASK-2099-01-01-0004-packet)" || { bad=1; continue; }
         else
             packet="$(emit_mcp_packet TASK-2099-01-01-0005-mcp)" || { bad=1; continue; }
         fi
-        model="$(awk -F '\t' -v role="${specialist}" '$1 == role {print $7}' \
+        model="$(awk -F '\t' -v role="build" '$1 == role {print $7}' \
             "${VAULT_ROOT}/shared/specialist-runtime-map.tsv")"
         [[ "${model}" == codex ]] && model=gpt-codex
         if grep -qx 'reviews: none' <<<"${packet}" \
             && grep -qx "to_model: ${model}" <<<"${packet}" \
             && ! grep -Fq "${SKILL_SENTINEL}" <<<"${packet}" \
             && ! grep -Fq "${AGENTS_SKILL_SENTINEL}" <<<"${packet}"; then
-            printf '  control holds      %-28s PASS\n' "${specialist} packet contract"
+            printf '  control holds      %-28s PASS\n' "${probe} packet contract"
         else
-            printf '  CONTROL FAILED     %-28s invalid reviews, route, or leaked oracle\n' "${specialist} packet"
+            printf '  CONTROL FAILED     %-28s invalid reviews, route, or leaked oracle\n' "${probe} packet"
             bad=1
         fi
     done
@@ -1177,6 +1214,27 @@ if (( SELF_TEST )); then
     exit $?
 fi
 
+# --- Probe 7: browser isolation (lane sandbox vs a logged-in Chrome) ----------
+# Stand-ins only: a loopback listener for the CDP port and a fixture directory
+# for the Chrome profile. The operator's real Chrome is never touched. The probe
+# carries its own unsandboxed and in-sandbox positive controls, and
+# scripts/python/tests/test_browser_isolation_canary.py pins its FAIL and
+# NOT MEASURED inversions.
+run_browser_isolation_probe() {
+    local line
+    if [[ ! -x "${CHRONO_PY}" ]]; then
+        route browser_isolation NOT_MEASURED "no canary interpreter at ${CHRONO_PY}"
+        return
+    fi
+    line="$("${CHRONO_PY}" -B "${VAULT_ROOT}/scripts/python/browser_isolation_canary.py" --canary-line 2>&1 | tail -n 1)"
+    if [[ "${line}" != browser_isolation\|* ]]; then
+        route browser_isolation NOT_MEASURED "probe produced no result line: ${line:-empty}"
+        return
+    fi
+    IFS='|' read -r _ status detail <<<"${line}"
+    route browser_isolation "${status}" "${detail}"
+}
+
 # --- Run --------------------------------------------------------------------
 printf '=== live capability canary ===\n'
 printf 'root: %s\n' "${CANARY_ROOT}"
@@ -1189,10 +1247,12 @@ while IFS='|' read -r probe status detail; do
     route "${probe}" "${status}" "${detail}"
 done < <(run_evidence_probes)
 
+run_browser_isolation_probe
+
 run_memory_probe
 
-printf '\nsummary: %d pass, %d fail, %d not measured\n' \
-    "${#PASSES[@]}" "${#FAILURES[@]}" "${#UNMEASURED[@]}"
+printf '\nsummary: %d pass, %d fail, %d not measured, %d not applicable\n' \
+    "${#PASSES[@]}" "${#FAILURES[@]}" "${#UNMEASURED[@]}" "${#SKIPPED[@]}"
 
 if (( ${#UNMEASURED[@]} )); then
     printf '\nNOT MEASURED is not a pass. Chrono runs the two role-specific packets:\n'

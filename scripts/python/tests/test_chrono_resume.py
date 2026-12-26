@@ -71,6 +71,7 @@ class TestChronoResume(unittest.TestCase):
             ),
             # Isolation (fix round 2): see the note in the previous test.
             mock.patch.object(resume, "pending_completions", return_value=[]),
+            mock.patch.object(resume, "_daily_check_lines", return_value=[]),
         ):
             cap = resume.render_capsule("sess-1", max_tokens=200)
         self.assertLessEqual(len(cap) // 4, 200)

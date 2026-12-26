@@ -1,237 +1,111 @@
 # Vibe Squad architecture
 
-Vibe Squad is a Markdown-first, board-native multi-model harness. The operator
-talks to one coordinator, Chrono. Chrono interprets the request, chooses a
-specialist and workflow, assigns write ownership, and decides what must be
-reviewed. Small runtime rails then launch isolated workers, validate mechanical
-contracts, observe processes, and publish results.
+Vibe Squad is a Markdown-first, board-native multi-model harness. You talk to one coordinator, Chrono. Chrono reads your request, writes a fresh brief, picks a work type (`light`, `build`, `media`, or `security`), sets the effort (`quick`, `normal`, or `thorough`), assigns write scope, and requires a second opinion when the work is risky. Small runtime scripts launch each worker in its own git worktree (not a sandbox), check mechanical contracts, watch processes, and settle results.
 
-The default dispatch path needs no HTTP service, database, or model proxy. It is
-made from Markdown packets, local files, short-lived native CLI processes, and
-git worktrees.
+The default dispatch path needs no HTTP server, database, or model proxy. It runs on Markdown packets, local files, short-lived native CLI processes, and git worktrees.
 
 ## The intelligence boundary
 
 Human and model judgment lives in readable, diffable files:
 
-- Chrono's coordinator instructions
-- the Project and Bounty mode documents
-- capability cards and specialist briefs
-- routing, review, safety, and memory guidance
+- [`chrono/CLAUDE.md`](../chrono/CLAUDE.md): how Chrono plans, writes briefs, chooses models, and checks results
+- [`guides/`](../guides/): short craft guides Chrono reads before writing a brief
+- [`shared/specialists/`](../shared/specialists/): the four work types (`light`, `build`, `media`, `security`)
+- [`shared/routing.md`](../shared/routing.md) and [`shared/protocol.md`](../shared/protocol.md): routing, review, safety, and packet rules
 
-There are three engagement states. Ordinary in-house work defaults to `modeless`,
-which takes the narrower authority of the two typed modes, permits no capability
-card, and has no mode file. [Project](../shared/modes/project.md) and
-[Bounty](../shared/modes/bounty.md) are deliberate, operator-approved choices.
-Project contains engineering, research, operations, outreach, and content/media
-capabilities. Bounty contains authorized security research. The
-[engagement-state guide](../README.md#three-engagement-states-one-conversation)
-explains the dispatch defaults and lane wall.
+There are no preset roles and no modes. Chrono picks one of the four work types for each job; its row in [`shared/specialist-runtime-map.tsv`](../shared/specialist-runtime-map.tsv) sets the default CLI/profile, backup, escalation, and cross-family reviewer constraints. `departments/coding` is the canonical mailbox path for compatibility only, never model ownership.
 
-When a typed-mode task uses a capability card, it selects the workflow, gates,
-and overlays for that task. It never selects the model. Chrono selects a specialist;
-the specialist's row in
-[`shared/specialist-runtime-map.tsv`](../shared/specialist-runtime-map.tsv)
-selects the primary CLI/profile, backup, escalation, and reviewer constraints.
-Folder or mailbox names are compatibility storage labels, not model ownership.
-
-Machinery owns facts that should not depend on interpretation: identities,
-hashes, scopes, process birth, exit receipts, publication order, and registry
-fences. It may validate or record a judgment that Chrono made, but it does not
-invent the goal, decomposition, specialist choice, review merit, or acceptance
-decision. There is no general workflow engine that replaces the Markdown
-instructions.
+Machinery owns facts that should not depend on interpretation: identities, hashes, scopes, process birth, exit receipts, publication order, and registry fences. It checks and records Chrono's decisions; it does not invent goals, splits, or acceptance verdicts.
 
 ## Runtime shape
 
 ```text
 operator
-   │
-   ▼
-Chrono in tmux ── selects mode, capability, specialist, scope, and review
-   │
-   ▼
+   |
+   v
+Chrono in tmux --> writes brief, picks work type, speed, scope, and review
+   |
+   v
 Markdown task packet in departments/coding/inbox/
-   │
-   ▼
-detached board supervisor ── one git worktree per attempt
-   │
-   ▼
+   |
+   v
+detached board supervisor --> one git worktree per attempt
+   |
+   v
 fresh `codex` | `claude` | `agy` | `grok` CLI
-   │
-   ├─ writes declared artifact
-   └─ writes response envelope
-            │
-            ▼
+   |
+   +-- writes declared artifact
+   +-- writes response envelope
+            |
+            v
 controller validates outside worktree
-   │
-   ├─ publishes artifact first
-   └─ publishes envelope last
-            │
-            ▼
+   |
+   +-- publishes artifact first
+   +-- publishes envelope last
+            |
+            v
 envelope + fenced receipt publication
-   ├─ supervisor / outbox watcher ── registry reconciler ── settlement
-   │                                      └─ optional tmux ── attended Chrono pane
-   ├─ reconciled registry ── board-notify.sh stdout ── explicit reader
-   └─ outbox/queue files ── explicit read ── later reader
+   +-- supervisor / outbox watcher --> registry reconciler --> settlement
+   |                                       +-- optional tmux --> Chrono pane
+   +-- reconciled registry --> board-notify.sh stdout --> explicit reader
+   +-- outbox/queue files --> explicit read --> later reader
 ```
 
-[`bin/squad`](../bin/squad) is the lifecycle interface. Its launcher creates the
-`chrono` coordinator window and a `watchers/status` window. Specialists are not
-standing tmux panes or permanent agents: each board dispatch starts a fresh CLI
-process and ends it with the attempt. The sidebar and watchers are projections
-of the board; they do not control worker execution.
+[`bin/squad`](../bin/squad) is the lifecycle interface. Its launcher opens Chrono in one tmux window and the board status beside it. Workers are not standing panes or permanent agents: each dispatch starts a fresh CLI process and ends it with the attempt.
 
 ## Native model transport and utility tools
 
-All specialist model inference runs through the provider's native CLI:
-`codex`, `claude`, Antigravity's `agy` for the `gemini` routing lane, or
-`grok`. Each rail uses the auth policy declared in
-`model-lanes/lane-capabilities.tsv`; `agy` uses personal OAuth with provider API
-keys removed. `shared/launch-dependencies.sh` owns the exact required-command
-set used by launch and doctor checks.
-Profiles resolve to exact model and effort settings through
-[`shared/registries/profiles.tsv`](../shared/registries/profiles.tsv).
+All worker model inference runs through native provider CLIs: `codex`, `claude`, Antigravity's `agy` for the `gemini` lane, and `grok`. Each lane follows the auth policy in [`model-lanes/lane-capabilities.tsv`](../model-lanes/lane-capabilities.tsv), stripping provider API keys where subscription or OAuth sign-in is required. [`shared/launch-dependencies.sh`](../shared/launch-dependencies.sh) owns the required-command list checked by launch and doctor. Profiles resolve to exact model and effort settings through [`shared/registries/profiles.tsv`](../shared/registries/profiles.tsv).
 
-MCP servers are tools, not model transports. They can provide private memory,
-research, browser automation, code intelligence, sequential thinking, or
-governed media operations. They never proxy a specialist call to Codex, Claude,
-Gemini, or Grok. Media and other service APIs may consume their own provider
-credits when an approved Project capability invokes them; that is separate from
-the model lane.
+MCP servers are tools, not model transports. They provide optional memory, research, browser, or media tools and never proxy a worker's model call. Paid media or external service APIs bill their own providers separately when invoked.
 
-Each CLI owns its utility registration, and available tools differ by lane.
-[`model-lanes/lane-capabilities.tsv`](../model-lanes/lane-capabilities.tsv) is
-the capability boundary; a globally installed tool is not assumed available to
-every worker. The private Markdown memory vault also lives outside the public
-worktree; see the [Chrono Vault guide](../plugins/chrono-vault/README.md).
+Available tools differ by lane; [`model-lanes/lane-capabilities.tsv`](../model-lanes/lane-capabilities.tsv) lists what each lane is expected to have and is not a runtime boundary. Shell and native tools remain open on every lane, and Gemini (`agy`) and Grok workers expose every MCP server configured on the host. Chrono's private Markdown notes live outside the repository; see the [Chrono Vault guide](../plugins/chrono-vault/README.md).
 
 ## Dispatch and publication
 
-Chrono calls [`scripts/send-task.sh`](../scripts/send-task.sh), which derives
-packet frontmatter from the specialist map and hands the packet to
-[`bin/send-task.sh`](../bin/send-task.sh). The hardened dispatcher validates the
-mode, optional capability card, declared read/write scope, lane/profile, safety
-fields, and immutable verification contract. It registers a fenced delivery
-attempt, writes the packet atomically to the appropriate inbox, builds a trusted
-launch context, and detaches
-[`bin/board-supervisor.sh`](../bin/board-supervisor.sh).
+Chrono calls [`scripts/send-task.sh`](../scripts/send-task.sh), which derives packet frontmatter from the runtime map and passes the packet to [`bin/send-task.sh`](../bin/send-task.sh). The dispatcher validates the work type, risk and review fields, declared read/write scope, lane/profile, and immutable verification contract. It registers a fenced delivery attempt, writes the packet atomically to `departments/coding/inbox/`, builds a trusted launch context, and detaches [`bin/board-supervisor.sh`](../bin/board-supervisor.sh).
 
-The supervisor provisions an attempt-specific worktree, checks the canonical
-specialist and lane adapter, then executes the selected native CLI with only its
-packet and allowed context. The worker writes two outputs inside that worktree:
-the declared `return_artifact` and a small completion envelope. Controller code
-reads and validates both from outside the worker environment. Only validated
-output is promoted, with the artifact published before the envelope. The
-envelope is the outbox/filesystem watcher's publication marker, not a semantic
-completion verdict or a receipt for a headless consumer, so observers never
-treat a half-published result as complete.
+The supervisor creates an attempt worktree, checks the work-type brief and lane adapter, and runs the selected native CLI with the brief as its task. The CLI also loads your own sign-in and settings (Codex receives a copy of your `~/.codex/config.toml` with the rest of `~/.codex` symlinked, and Claude jobs on the squad repository load user settings) and inherits your `HOME`, so every worker can read other files on this Mac. For an external `work_repo`, worker commits stay on `board/<task>` until Chrono inspects and merges them, and Claude/Codex project-config isolation prevents untrusted project settings from running automatically (`agy` and `grok` do not have that startup isolation). For the squad repository itself, in-scope committed work from a `complete` or `needs_review` attempt lands on the bound base branch during integration. This happens before any second opinion; a `REJECT` verdict keeps the task unsettled in the registry and does not undo the Git integration.
 
-[`scripts/python/registry_reconciler.py`](../scripts/python/registry_reconciler.py)
-settles the delivery record from a valid response or a matching terminal
-receipt. Completion observation is explicit: the default watcher fleet starts the
-consolidated outbox watcher, whose best-effort live recipient is only the Chrono
-tmux pane (`bin/outbox-watcher.sh:4-13`); a headless controller must separately
-start [`bin/board-notify.sh`](../bin/board-notify.sh) and consume the target-state
-lines it writes to stdout (`bin/board-notify.sh:38-55`). That stdout observer has
-no persisted cursor or downtime replay and does not report `review-required`
-holds, which the registry classifies as live (`scripts/python/chrono_state/registry.py:23-25`).
-Outbox and queue files are
-durable inputs for a later explicit read, not delivery by existence. Chrono then
-decides whether to accept, manually author an ordinary continuation packet, send
-for review, or surface the result to the operator.
+The worker writes its declared `return_artifact` and completion envelope inside the worktree. Controller code validates both from outside the worker environment and promotes the artifact before the envelope so observers never treat a partial write as complete.
 
-The canonical per-path recipient, timing, and unattended behavior is the
-[Completion recipient contract](../shared/protocol.md#completion-recipient-contract).
-That table is authoritative if this topology summary ever drifts.
+[`scripts/python/registry_reconciler.py`](../scripts/python/registry_reconciler.py) settles the delivery record from a valid response or matching terminal receipt. By default, [`bin/outbox-watcher.sh`](../bin/outbox-watcher.sh) delivers live notices to the Chrono tmux pane. A headless controller must run [`bin/board-notify.sh`](../bin/board-notify.sh) and read its stdout stream (which has no persisted cursor or downtime replay and does not report `review-required` holds, classified as live by [`scripts/python/chrono_state/registry.py`](../scripts/python/chrono_state/registry.py)). The canonical per-path contract is [Completion recipient contract](../shared/protocol.md#completion-recipient-contract).
 
 ## Transcript retention
 
-The authoritative default is `DEFAULT_TRANSCRIPT_RETENTION_DAYS` in
-[`scripts/python/dispatch_log.py`](../scripts/python/dispatch_log.py), currently
-30 days. That library owns the retention behavior and the standalone CLI
-default; this section is the prose home for its relationship to nightly cleanup.
+The authoritative default is `DEFAULT_TRANSCRIPT_RETENTION_DAYS` in [`scripts/python/dispatch_log.py`](../scripts/python/dispatch_log.py) (30 days). [`bin/prune-board-worktrees.sh`](../bin/prune-board-worktrees.sh) passes its own `TRANSCRIPT_RETENTION_DAYS` constant (also 30) as an explicit override.
 
-[`bin/prune-board-worktrees.sh`](../bin/prune-board-worktrees.sh) currently
-passes its separately maintained `TRANSCRIPT_RETENTION_DAYS` as an explicit override.
-That argument controls nightly execution even if the library default changes.
-The library wins as the policy authority; the pruner's copy is implementation
-debt, and equality between the two constants is not enforced by the existing
-literal-value wiring test. Changing this prose does not change either default.
-
-Retention is independent of worktree cleanup. Descriptor-referenced transcripts
-for registry entries in `LIVE_STATUSES` are retained regardless of age.
-Other transcripts become eligible when their file modification time is older
-than the retention cutoff, including those with no live registry entry.
-Report mode does not remove them; removal requires explicit `--apply`.
+Transcript retention is separate from worktree cleanup. Descriptor-referenced transcripts for live registry entries are kept regardless of age; older transcripts become eligible by modification time, and removal requires explicit `--apply`. The optional nightly routine (`bin/run-nightly.sh`) runs the pruner with `--apply`.
 
 ## The process/receipt fact seam
 
-Runtime status is observed rather than copied from a label. Every board attempt
-has a descriptor under `_state/board-dispatch/` binding task ID, attempt ID,
-generation, PID, process group, process-start identity, command hash, launch
-context, log, and receipt path. A dashboard card is `running` only when that
-descriptor and context agree, the exact process identity is still live, and no
-matching terminal receipt exists.
+Every board attempt has a descriptor under `_state/board-dispatch/` binding task ID, attempt ID, generation, PID, process group, process-start identity, command hash, launch context, log, and receipt path. A job counts as `running` only when descriptor and context agree, the exact process identity is live, and no matching terminal receipt exists.
 
-At termination, the controller publishes a fenced receipt containing the same
-attempt identity, a hash of the descriptor, completion time, and terminal
-outcome. A reused PID, stale generation, renamed file, mismatched command, or
-unbound receipt is rejected rather than guessed around. This logic is shared by
-[`scripts/python/board_process_truth.py`](../scripts/python/board_process_truth.py),
-the board snapshot, cancellation, and reconciliation paths.
+At exit, the controller publishes a fenced receipt carrying the same attempt identity, descriptor hash, completion time, and terminal outcome. Reused PIDs, stale generations, mismatched commands, and unbound receipts are rejected. [`scripts/python/board_process_truth.py`](../scripts/python/board_process_truth.py) shares this logic across board snapshots, cancellation, and reconciliation.
 
-This seam is deliberately narrow. A process receipt proves what happened to an
-attempt; it does not prove that the artifact is correct, that a review passed,
-or that the engagement should be accepted. Those remain separate evidence and
-judgment decisions.
+A process receipt proves what happened to an attempt; it does not prove that the work is right or approved.
 
 ## Review, authorization, and memory
 
-Review requirements are pinned at dispatch. When independent review is
-required, the runtime map and dispatcher constrain the reviewer to a different
-provider family; an equal execution/review lane is invalid and fails closed;
-reviewers are read-only unless Chrono serializes a later write task. A
-`mandatory_review` flag is a contract to obtain review, not permission for the
-worker to approve itself.
+Every `build` job declares what it touches (`risk: [money]`, `risk: [live_system]`, or `risk: []`). Every `security` job, and any job marked in `risk` or whose write scope includes a code path matching `payment`, `payout`, `refund`, `signer`, `treasury`, `wallet`, `contracts`, or `deploy`, requires cross-family review (`mandatory_review: true` with a reviewer from another model company; same-family self-review is refused). A report-only review job is exempt. The requirement is checked at dispatch, and Chrono sends the review job itself. Reviewers are told to change nothing and are normally given no write area. They launch with the same CLI flags as other workers, so that limits what is merged, not what the process can do.
 
-Consequential effects remain operator-gated policy, including deletion,
-credential changes, public release, paid media, live outreach, and production
-mutation. The ordinary worker path denies their declared category tokens at
-admission; it does not ask for approval during a later tool call. `read_scope`
-and `write_scope` are declarative while the worker runs, with `write_scope`
-enforced when committed changes are integrated. Deletion has a separate,
-file-exact Git-integration gate. The exact boundary and its residuals live in
-[`shared/protocol.md`](../shared/protocol.md#held-category-authority-and-logical-scopes).
+Consequential actions remain operator-gated policy: `cleanup`, `credential_change`, `delete`, `live_outreach`, `malware_detonation`, `offensive_execution`, `paid_media`, `production_mutation`, and `public_release`. Ordinary workers are denied those declared category tokens at packet admission; the check does not ask for approval or block tool calls while a worker runs. `read_scope` and `write_scope` are declarative while a worker runs, with `write_scope` enforced when committed changes are integrated. Only Codex's shell and file edits run inside a filesystem write sandbox (which also receives the shared Git object store for commits); its MCP tools do not, and `playwright` and `chrome-devtools` are auto-approved. Deletion has a separate file-exact Git-integration gate covering committed tracked-file deletions only, not runtime filesystem deletes. Exact rules live in [`shared/protocol.md`](../shared/protocol.md#held-category-authority-and-logical-scopes).
 
-Recall and recording use the private Chrono Vault as a utility surface. Memory
-can inform a task, but recalled notes are evidence to re-check, not instructions
-or proof of current state. Public code, private memory, credentials, runtime
-mailboxes, and generated state remain separate; see
-[Private configuration](private-config.md).
+Workers start with the vault tools off by default (`memory_aperture: none`); Chrono pastes relevant context into the brief. Only the vault tools are off: every worker still inherits `HOME`, Codex links `~/.codex`, and Claude Code's shared repository auto memory is not disabled. When memory is opened explicitly, recalled notes are evidence to re-check, not instructions. Public code, private notes, credentials, runtime mailboxes, and generated state stay separate; see [Private configuration](private-config.md).
 
 ## Optional support daemon
 
-[`daemon/main.py`](../daemon/main.py) is an optional, explicitly started FastAPI
-support process. It exposes health, bearer-protected read-only task views, an
-event stream, utility-MCP/catalog calls, and a separate Gemini API summarizer.
-`bin/squad up` does not start it, it has no task-submission route, and the board
-does not depend on it. Its metered summarizer is not one of the specialist model lanes.
-
-The dormant automatic-failover subsystem is retired. Operational failures surface
-through the ordinary receipt and reconciliation path. If the operator chooses the
-mapped backup, Chrono manually authors a new ordinary board packet; no flag,
-sentinel, watcher, or daemon launches it.
+[`daemon/main.py`](../daemon/main.py) is an optional, off-by-default FastAPI process on `127.0.0.1:9876` (not started unless `SQUAD_DAEMON=1`). It exposes `/health`, bearer-protected read-only task views (`/tasks`, `/tasks/{task_id}`) reading `daemon/state` rather than the board registry, a WebSocket event stream (`/events`), and a utility-MCP bridge (`POST /mcp/{server}/{tool}`) that can call any tool on `chrono-vault`, `chrono-research-arsenal`, `chrono-media-studio`, and `chrono-recon`, including vault writes and paid media. `bin/squad up` does not require it, it has no task-submission route, and the board does not depend on it.
 
 ## Canonical references
 
 | Concern | Source |
 |---|---|
 | Coordinator behavior | [`chrono/CLAUDE.md`](../chrono/CLAUDE.md) |
-| Modes and capabilities | [`shared/modes/`](../shared/modes/) and [`shared/capabilities/`](../shared/capabilities/) |
+| Craft guides | [`guides/`](../guides/) |
+| Work types | [`shared/specialists/`](../shared/specialists/) |
 | Packet, delivery, and completion contract | [`shared/protocol.md`](../shared/protocol.md) |
-| Routing decisions | [`shared/routing.md`](../shared/routing.md) |
-| Specialist-to-runtime mapping | [`shared/specialist-runtime-map.tsv`](../shared/specialist-runtime-map.tsv) |
+| Routing rules | [`shared/routing.md`](../shared/routing.md) |
+| Work-type default routes | [`shared/specialist-runtime-map.tsv`](../shared/specialist-runtime-map.tsv) |
 | CLI capabilities | [`model-lanes/lane-capabilities.tsv`](../model-lanes/lane-capabilities.tsv) |
-| Session lifecycle | [`CLAUDE.md` § Session Resume](../CLAUDE.md) |
-| Specialist briefs | [`departments/`](../departments/) and [`shared/specialists/`](../shared/specialists/) |
+| Session lifecycle | [`CLAUDE.md`](../CLAUDE.md#session-resume) |

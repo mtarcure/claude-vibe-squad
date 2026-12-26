@@ -1,7 +1,7 @@
 ---
 name: head-tail
 status: authored
-description: Use when a log, build transcript, generated artifact, or dump is too large to read whole and its middle is repetitive—sample bounded first/last slices, report the unread gap, and capture producer status separately. Not for source, briefs, packets, or configuration; their whole-file rule comes from the injected task contract.
+description: Use when a log, build transcript, generated artifact, or dump is too large to read whole and its middle is repetitive—sample bounded first/last slices, report the unread gap, and capture producer status separately. Not for source, briefs, packets, or configuration.
 ---
 
 # Head-Tail
@@ -12,20 +12,17 @@ and version banner, and the end carries the outcome, the error, and the exit sta
 
 ## Canonical efficiency contract
 
-The task packet's injected **Execution efficiency — the cost unit is ROUND-TRIPS** section is the sole
-source for whole-file reads, batching independent operations, avoiding re-reads, and excluding generated
-content with tool-level globs. This skill does not redefine those rules. It adds only the log-specific
-decision test, bounded-sample evidence contract, long-line defense, middle-search rule, and producer-status
-trap that the packet section does not specify.
+Every task packet carries the rule: "Do independent steps together in one go." This skill does not change
+that rule. It adds only the log-specific decision test, bounded-sample evidence contract, long-line defense,
+middle-search rule, and producer-status trap that the rule leaves out.
 
 ## When this is the right tool — and when it is the wrong one
 This technique is **narrow**, and applying it to the wrong file is a measured, expensive mistake.
 
 - **Right:** log files, CI/build output, test-runner transcripts, generated artifacts, data dumps, and
   anything whose middle is repetitive by construction.
-- **Wrong: source files, briefs, packets, and configuration.** Follow the injected whole-file contract;
-  do not use this skill as an exception to it. A large dense file is not a sampling candidate merely
-  because its full read is inconvenient.
+- **Wrong: source files, briefs, packets, and configuration.** A large dense file is not a sampling
+  candidate merely because its full read is inconvenient.
 
 The deciding question is not "is this file long?" but **"is this file's middle repetitive?"** A 3,000-line
 source file is long and dense; a 3,000-line test log is long and repetitive. Only the second is a

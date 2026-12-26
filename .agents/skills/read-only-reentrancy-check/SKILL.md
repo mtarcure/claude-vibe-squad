@@ -12,7 +12,7 @@ through an ERC-721/1155/777 receiver hook or a native-transfer callback and read
 (price, share value, collateral ratio) that returns a skewed value, which a *second* consuming
 protocol trusts to over-borrow, mint, or liquidate.
 
-**Source:** corpus A §III.3 (OWASP SC08 read-only reentrancy) — strategy-to-vault state mismatches in
+**Source:** OWASP SC08 (read-only reentrancy) — strategy-to-vault state mismatches in
 composable lending/AMM stacks.
 **Impact class:** funds theft / vault drain via mispriced valuation (intrinsic).
 **Governing method:** Phase-3a hypothesis lane of `systematic-attacking`; **leads** only into the

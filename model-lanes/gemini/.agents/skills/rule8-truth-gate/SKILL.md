@@ -1,7 +1,7 @@
 ---
 name: rule8-truth-gate
 audience: specialist
-description: "Use at S4 before an investigation, article, campaign, narration, or screen production with external-world assertions may advance: require returned source bundles, enforce the requested recency interval for every decision-critical premise, reject unmapped items, and emit the mandated PASS/needs_tool truth record."
+description: "Use at the verify step, before an investigation, article, campaign, narration, or screen production with external-world assertions may advance: require returned source bundles, enforce the requested recency interval for every decision-critical premise, reject unmapped items, and emit the mandated PASS/needs_tool truth record."
 type: skill
 ---
 
@@ -20,8 +20,8 @@ reviewer supplies evidence later.
    conclusion the deliverable rests on): an inference is NOT exempt because it is framed as reasoning rather than
    quoted — its supporting premises/evidence must map to returned citations, or it is `unverifiable` →
    `needs_tool`. Only a genuine opinion, or non-load-bearing / backgrounded reasoning, passes ungated.
-2. **Ground** each load-bearing web/factual claim: route a grounding worker (Gemini `Google Search grounding`
-   or a research-namespace handoff) that returns a typed evidence bundle of citations/search results. If no
+2. **Ground** each load-bearing web/factual claim: search the web yourself, open the pages, and collect a
+   typed evidence bundle of citations/search results. If no
    grounding tool is **callable** for a load-bearing claim, that is a capability gap → set `needs_tool: true`
    (a separate axis). A claim whose *callable* grounding tool returned nothing supporting is **unresolved
    evidence**, not a missing tool → it drives HOLD/FAIL, not `needs_tool`.
@@ -57,8 +57,7 @@ rule8_truth_gate:
 ```
 
 ## When to invoke
-- The S4 Verify (Rule-8) step of `project/investigation-synthesis`, `project/editorial-longform`,
-  `project/marketing-campaign`, `project/audio-assets`, `project/video`.
+- The verify (Rule-8) step of investigations, long-form editorial, marketing campaigns, audio and video.
 - Any deliverable asserting factual / product / efficacy claims before publish.
 
 ## When NOT to invoke
@@ -74,8 +73,7 @@ rule8_truth_gate:
 - Vendor claims are labeled; no corroboration is fabricated. Quotes keep their context.
 
 ## Notes — source boundary + cross-lane home
-- **Partial fusion:** this gate owns the aggregate S4 release decision and citation-recency policy from
-  the `claim-verification` skill + the retired `citation-audit` skill. It does not emit the exact evidence
+- **Scope:** this gate owns the aggregate release decision and the citation-recency policy. It does not emit the exact evidence
   span and `supported | unsupported | unverifiable` verdict for every individual statement; invoke
   `claim-verification` when that statement-level adjudication is required.
 - **Canonical home:** `.claude/skills/rule8-truth-gate/SKILL.md`. Because its audience is `specialist`,

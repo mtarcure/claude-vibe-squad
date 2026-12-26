@@ -56,9 +56,6 @@ def _normalize_path(path: str) -> str:
 @dataclass(frozen=True)
 class Policy:
     version: int
-    public_bounty_status: str
-    public_bounty_notice: str
-    public_bounty_withheld: tuple[str, ...]
     public_exceptions: tuple[str, ...]
     deny: tuple[str, ...]
     public: tuple[str, ...]
@@ -83,6 +80,26 @@ class Policy:
     def classify(self, path: str) -> str:
         return self.decision(path).classification
 
+    def public_markdown(self, path: str, text: str) -> str:
+        """Omit the two retired README illustrations with their original captions.
+
+        Do not strip ordinary links or new images. The link gate still needs to
+        detect any other reference to a private asset, including these paths.
+        """
+        if path != "README.md":
+            return text
+        for asset, caption in (
+            ("assets/hero/vibe-squad-hero.svg",
+             "One task, one specialist, one fresh CLI in its own git worktree; cross-family review when risky."),
+            ("assets/demo/phase3-swarm.gif",
+             "A live board: seven specialists running in parallel across Claude and Codex."),
+        ):
+            if self.classify(asset) == "private":
+                image = rf"^!\[[^\]\r\n]*\]\({re.escape(asset)}\)(?:\r?\n|$)"
+                note = rf"(?:\r?\n\*{re.escape(caption)}\*(?:\r?\n|$))?"
+                text = re.sub(image + note, "", text, flags=re.MULTILINE)
+        return text
+
 
 @dataclass(frozen=True)
 class PathDecision:
@@ -102,30 +119,6 @@ def _string_list(document: object, key: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _public_bounty_state(document: object) -> tuple[str, str, tuple[str, ...]]:
-    if not isinstance(document, dict):
-        raise PolicyError("policy document must be an object")
-    state = document.get("public_capability_state")
-    if not isinstance(state, dict) or not isinstance(state.get("bounty"), dict):
-        raise PolicyError("policy is missing public_capability_state.bounty")
-    bounty = state["bounty"]
-    status = bounty.get("status")
-    notice = bounty.get("notice")
-    withheld = bounty.get("withheld")
-    if not isinstance(status, str) or not status.strip():
-        raise PolicyError("public bounty capability status must be a non-empty string")
-    if not isinstance(notice, str) or not notice.strip():
-        raise PolicyError("public bounty capability notice must be a non-empty string")
-    if (
-        not isinstance(withheld, list)
-        or not withheld
-        or not all(isinstance(item, str) and item.strip() for item in withheld)
-        or len(withheld) != len(set(withheld))
-    ):
-        raise PolicyError("public bounty withheld components must be unique non-empty strings")
-    return status, notice, tuple(withheld)
-
-
 def load_policy(path: Path | str) -> Policy:
     policy_path = Path(path)
     try:
@@ -138,12 +131,8 @@ def load_policy(path: Path | str) -> Policy:
     exceptions = _string_list(document, "public_exceptions")
     deny = _string_list(document, "deny")
     public = _string_list(document, "public")
-    bounty_status, bounty_notice, bounty_withheld = _public_bounty_state(document)
     return Policy(
         version=1,
-        public_bounty_status=bounty_status,
-        public_bounty_notice=bounty_notice,
-        public_bounty_withheld=bounty_withheld,
         public_exceptions=exceptions,
         deny=deny,
         public=public,

@@ -50,7 +50,7 @@ class RetirementWiringTests(unittest.TestCase):
     def write_source(self, skills):
         self.write(wiring.SOURCE_RELATIVE, json.dumps({
             'schema': 'specialist-lane-capabilities/v1', 'version': 1,
-            'entries': [{'specialist': 'fixture-worker', 'lane': 'gpt-codex',
+            'entries': [{'specialist': 'build', 'lane': 'gpt-codex',
                          'coverage': 'full', 'skills': skills}],
         }))
 
@@ -61,7 +61,7 @@ class RetirementWiringTests(unittest.TestCase):
                           'description: Use when preparing a fixture for a local retirement regression.\n'
                           f'---\n\n{body}\n')
 
-    def demand(self, path='shared/mode-profiles/project/control.md'):
+    def demand(self, path='shared/capabilities/modeless/control.md'):
         return self.write(path, f'Use `{self.name}`.\n')
 
     def check(self):
@@ -81,7 +81,7 @@ class RetirementWiringTests(unittest.TestCase):
                 self.assertEqual(wiring.run(self.root, verbose=False), 1)
 
     def test_archive_row_and_explicit_historical_mentions_pass(self):
-        self.write('shared/modes/project.md', f'Do not use `{self.name}`.\n')
+        self.write('shared/protocol.md', f'Do not use `{self.name}`.\n')
         self.write('shared/skills/_retired/consumer.md', f'Use `{self.name}`.\n')
         self.write('departments/coding/outbox/receipt.md', f'Use `{self.name}`.\n')
         self.write('docs/archive/history.md', f'Use `{self.name}`.\n')
@@ -153,12 +153,12 @@ class RetirementWiringTests(unittest.TestCase):
 
     def test_current_demand_surfaces_and_skill_references_are_enumerated(self):
         surfaces = (
-            'shared/capabilities/project/control.md',
-            'shared/capabilities/public/project/control.md',
-            'shared/mode-profiles/project/control.md',
-            'shared/modes/project.md',
-            'shared/specialists/reviewer.md',
-            'departments/coding/specialists/worker.md',
+            'shared/routing.md',
+            'shared/capabilities/public/modeless/control.md',
+            'shared/capabilities/modeless/control.md',
+            'shared/protocol.md',
+            'shared/specialists/light.md',
+            'shared/specialists/build.md',
             'shared/skills/consumer.md',
         )
         for path in surfaces:
@@ -197,7 +197,7 @@ class RetirementWiringTests(unittest.TestCase):
         self.assertEqual(wiring.run(self.root, verbose=False), 1)
 
     def test_identifier_boundaries_and_negation_do_not_hide_demand(self):
-        self.write('shared/modes/project.md',
+        self.write('shared/protocol.md',
                    f'Use `{self.name}-successor`.\nDo not use `{self.name}`. Use `{self.name}`.\n')
         errors, reports = self.check()
         self.assertEqual(len(errors), 1)
@@ -208,7 +208,7 @@ class RetirementWiringTests(unittest.TestCase):
         self.rows = [dict(self.row(f'shared/skills/_retired/old-{i}.md', 'no'), name=f'old-{i}')
                      for i in range(30)]
         self.write_registry()
-        self.write('shared/modes/project.md', '\n'.join(f'Use `old-{i}`.' for i in range(30)))
+        self.write('shared/protocol.md', '\n'.join(f'Use `old-{i}`.' for i in range(30)))
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             self.assertEqual(wiring.run(self.root), 1)

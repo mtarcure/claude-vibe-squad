@@ -55,9 +55,14 @@ class CompatHealthTests(unittest.TestCase):
         )
         self.env = mock.patch.dict(
             os.environ,
-            {"CHRONO_VAULT_ROOT": str(self.vault_root)},
+            {
+                "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
+            },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
 
     def test_record_finding_without_attempt_is_recallable(self) -> None:
@@ -86,7 +91,7 @@ class CompatHealthTests(unittest.TestCase):
 
     def test_finding_can_inherit_target_and_attack_class_from_attempt(self) -> None:
         attempt_id = mcp_server.record_attempt(
-            role="exploit-developer",
+            role="security",
             target="example-chain",
             attack_class="forged-inbound",
         )
@@ -177,7 +182,7 @@ class CompatHealthTests(unittest.TestCase):
         """
         import sqlite3
 
-        mcp_server.record_attempt("ai-engineer", "memory", "retrieval")
+        mcp_server.record_attempt("build", "memory", "retrieval")
         self.assertTrue(mcp_server.health()["recall_ready"])
 
         with sqlite3.connect(self.vault_root / "index" / "kg.db") as connection:
@@ -190,7 +195,7 @@ class CompatHealthTests(unittest.TestCase):
         self.assertTrue(result["root_valid"])
 
     def test_health_reports_counts_fts_and_planted_legacy_store(self) -> None:
-        mcp_server.record_attempt("ai-engineer", "memory", "retrieval")
+        mcp_server.record_attempt("build", "memory", "retrieval")
         mcp_server.record_finding(
             title="Health fixture finding",
             severity="info",

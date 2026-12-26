@@ -38,11 +38,13 @@ is_mode_spawned_chrome_profile()/pidfile_alive() extraction) and driven
 directly: the pure PID-tree walk with synthetic data, and the two reaping
 bash functions against real-but-throwaway `sleep` processes this test spawns
 and owns itself -- never against tmux, never against anything resembling a
-real specialist or poller.
+real specialist or poller. One exception: Phase 1's request to Chrono is also
+typed into a private tmux server on its own socket (StopAsksChronoInAWindowTests).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -51,6 +53,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from test_outbox_notify_delivery import PrivatePaneFixture
 
 REPO = Path(__file__).resolve().parents[3]
 SQUAD_STOP = REPO / "bin" / "squad-stop.sh"
@@ -1787,9 +1791,10 @@ class SquadStopWiresDiscoveryTests(unittest.TestCase):
 
     def test_nudge_targets_discovered_ref_not_hardcoded_pane(self) -> None:
         # The nudge must go to the DISCOVERED target, and only in the pane
-        # branch -- never unconditionally to a fixed ${SESSION}:chrono.
-        self.assertIn('tmux send-keys -l -t "${orch_ref}"', self.text)
-        self.assertNotIn('tmux send-keys -l -t "${SESSION}:chrono"', self.text)
+        # branch -- never unconditionally to a fixed ${SESSION}:chrono. And only
+        # through the safe entry: this script types nothing itself.
+        self.assertIn('--type-notice "${orch_ref}"', self.text)
+        self.assertNotIn("send-keys", self.text)
 
     def test_vs_welcome_selects_shape_from_tmux_and_records_its_own_pid(self) -> None:
         # Guards the coordinator-side wiring from becoming dead code: vs-welcome
@@ -1814,6 +1819,117 @@ class SquadStopWiresDiscoveryTests(unittest.TestCase):
         # And launch-squad must no longer define a competing writer.
         launch = LAUNCH_SQUAD.read_text(encoding="utf-8")
         self.assertNotIn("write_chrono_coordinator_pidfile()", launch)
+
+
+def _ask_chrono(root: Path, ref: str, env: dict) -> subprocess.CompletedProcess:
+    """Phase 1 from the request to the words for the summary file, extracted verbatim.
+
+    The clock is a file that moves ten seconds per look, so the minute passes at
+    once. A plain tmux call would go to the fixture's tmux, never to the host's.
+    """
+    (root / "clock").write_text("0")
+    script = "\n".join([
+        "set -uo pipefail",
+        'SUMMARY_FILE="$VAULT_ROOT/summary.md"; orch_shape=pane; orch_ref=' + shlex.quote(ref),
+        'tmux() { "$TMUX_BIN" "$@"; }',
+        "sleep() { :; }",
+        'date() { local t=$(( $(cat "$CLOCK") + 10 )); echo "$t" > "$CLOCK"; echo "$t"; }',
+        _extract(SQUAD_STOP, r"\nchrono_responded=0\n.*?(?=\n# Phase 2 )", "phase 1's request to Chrono"),
+        'echo "SUMMARY: $chrono_responded, $summary_responded, $summary_orchestrator, $summary_reason"',
+    ])
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                          env={**env, "VAULT_ROOT": str(root), "CLOCK": str(root / "clock")})
+
+
+class StopAsksChronoTests(unittest.TestCase):
+    """What the stop makes of the safe typing entry's answer, with a stand-in for the entry."""
+
+    def ask(self, answer: int, *, takes: int = 0, reply: bool = False):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        entry = root / "scripts/python/registry_reconciler.py"
+        entry.parent.mkdir(parents=True)
+        entry.write_text(
+            "import json, pathlib, sys\n"
+            f"root = pathlib.Path({str(root)!r})\n"
+            "with open(root / 'calls', 'a') as calls:\n"
+            "    calls.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"(root / 'clock').write_text(str(int((root / 'clock').read_text()) + {takes}))\n"
+            f"print('pane_state=fixture')\nraise SystemExit({answer})\n",
+            encoding="utf-8",
+        )
+        if reply:
+            (root / "summary.md").write_text("SHUTDOWN SUMMARY DONE\n", encoding="utf-8")
+        result = _ask_chrono(root, "%42", {**os.environ, "TMUX_BIN": "/usr/bin/false"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = root / "calls"
+        rows = calls.read_text().splitlines() if calls.exists() else []
+        return result.stdout, [json.loads(row) for row in rows], int((root / "clock").read_text())
+
+    def test_it_waits_for_chrono_only_when_the_request_was_typed(self) -> None:
+        # 0 delivered, 4 typed but not proven, 3 not safe, 1 failed, 2 anything else.
+        for answer, typed in ((0, True), (4, True), (3, False), (1, False), (2, False)):
+            with self.subTest(answer=answer):
+                output, calls, _ = self.ask(answer)
+                self.assertEqual([call[:2] for call in calls], [["--type-notice", "%42"]])
+                self.assertTrue(calls[0][2].startswith("[vibesquad] Operator is closing the squad session."))
+                said, summary = output.splitlines()  # one plain line, then the fixture's own
+                if typed:
+                    self.assertIn("Waiting up to 60s", said)
+                    self.assertIn("0, false, pane %42 (nudged; no response in 60s)", summary)
+                else:
+                    self.assertIn("not safe to type", said)
+                    # The summary file must not claim a question that was never asked.
+                    self.assertIn("0, n/a, pane %42 (not nudged; pane_state=fixture)", summary)
+                    self.assertNotIn("60s", summary)
+
+    def test_chronos_answer_ends_the_wait(self) -> None:
+        output, _, clock = self.ask(0, reply=True)
+        self.assertIn("SUMMARY: 1,", output)
+        self.assertLess(clock, 60)
+
+    def test_the_minute_includes_the_typing(self) -> None:
+        # A stop must never take longer than it did when it typed blindly.
+        self.assertLessEqual(self.ask(4, takes=45)[2], self.ask(4)[2] + 10)
+
+
+class StopAsksChronoInAWindowTests(PrivatePaneFixture):
+    """The same request at a private tmux window (own socket, never `squad`).
+
+    The window runs the fake Claude Code message box of test_outbox_notify_delivery.py.
+    """
+
+    SESSION = "stop-fixture"
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.root / "scripts").symlink_to(REPO / "scripts")
+
+    def ask(self) -> str:
+        result = _ask_chrono(self.root, self.pane, self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_an_idle_window_gets_the_request_once(self) -> None:
+        self.assertIn("Waiting up to 60s", self.ask())
+        self.assertEqual(len(self.submits()), 1)
+        self.assertTrue(self.submits()[0].startswith("[vibesquad] Operator is closing the squad session."))
+        self.assertTrue(self.submits()[0].endswith("the operator will close the session."))
+
+    def test_an_open_question_is_not_answered(self) -> None:
+        self.mode("dialog")
+        output = self.ask()
+        self.assertEqual(self.events(), [], "an Enter here answers the question in the owner's name")
+        self.assertIn("not safe to type", output)
+        self.assertIn("pane_state=dialog", output)
+
+    def test_a_half_written_message_is_not_sent(self) -> None:
+        self.tm("send-keys", "-l", "-t", self.pane, "half typed draft")
+        time.sleep(0.3)
+        self.assertIn("not safe to type", self.ask())
+        self.assertEqual(self.submits(), [])
+        self.assertIn("❯ half typed draft", self.screen())
 
 
 class CoordinatorExitCaptureTests(unittest.TestCase):

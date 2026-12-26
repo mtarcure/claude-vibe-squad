@@ -53,7 +53,7 @@ def task_entry(
 ) -> dict[str, object]:
     return {
         "compatibility_namespace": "coding",
-        "specialist": "systems-engineer",
+        "specialist": "build",
         "to_model": lane,
         "source_namespace": "coding",
         "review_model": "claude",

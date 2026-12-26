@@ -19,7 +19,6 @@ class OrphanAuditTests(unittest.TestCase):
         for relative in (
             "plugins/chrono-vault",
             "shared/specialists",
-            "departments/coding/specialists",
         ):
             (self.root / relative).mkdir(parents=True)
         (self.root / "plugins/chrono-vault/mcp_server.py").write_text(
@@ -31,10 +30,10 @@ class OrphanAuditTests(unittest.TestCase):
             encoding="utf-8",
         )
         (self.root / "shared/specialist-runtime-map.tsv").write_text(
-            "specialist\trequired_tools\nfixture\t[chrono-vault]\n",
+            "specialist\trequired_tools\nbuild\t[chrono-vault]\n",
             encoding="utf-8",
         )
-        (self.root / "departments/coding/specialists/fixture.md").write_text(
+        (self.root / "shared/specialists/build.md").write_text(
             "# Fixture\n\nUse `chrono-vault:recall`.\n",
             encoding="utf-8",
         )
@@ -55,7 +54,7 @@ class OrphanAuditTests(unittest.TestCase):
         clean = self._run(self.root)
         self.assertEqual(clean.returncode, 0, clean.stderr or clean.stdout)
 
-        specialist = self.root / "departments/coding/specialists/fixture.md"
+        specialist = self.root / "shared/specialists/build.md"
         original = specialist.read_text(encoding="utf-8")
         for orphan in (
             "chrono-vault:kg_query",

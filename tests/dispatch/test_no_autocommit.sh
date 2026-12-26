@@ -104,8 +104,8 @@ run_id: none
 # shared/specialist-runtime-map.tsv, or admission demands a
 # model_override_reason. This fixture is not testing overrides.
 to_model: gpt-codex
-specialist: backend-engineer
-source_namespace: coding
+specialist: build
+source_namespace: shared
 compatibility_namespace: coding
 review_model: none
 mandatory_review: false
@@ -118,7 +118,7 @@ write_scope: [departments/coding/outbox/TASK-2099-01-01-0000-test-response.md]
 return_artifact: departments/coding/outbox/TASK-2099-01-01-0000-test-response.md
 parallel_safe: true
 direct_lane_work_allowed: false
-mode: project
+risk: []
 result_type: normal
 memory_aperture: none
 capability: none

@@ -93,7 +93,7 @@ def run_canary(
 
 
 def status_of(output: str, probe: str) -> str:
-    """Return PASS / FAIL / NOT MEASURED for one probe, or '' if absent."""
+    """Return the bracketed outcome for one probe, or '' if absent."""
     for line in output.splitlines():
         if not line.startswith("["):
             continue
@@ -228,7 +228,7 @@ class ThreeOutcomesNeverTwo(unittest.TestCase):
 class SkillsProbeMeasuresFiringNotProjection(unittest.TestCase):
     def test_sentinel_is_live_in_the_skill_file(self) -> None:
         if not SKILL_FILE.is_file():
-            self.skipTest(f"NOT MEASURED: skill oracle is absent: {SKILL_FILE}")
+            self.skipTest("optional skills probe is not installed")
 
         # The oracle rots silently otherwise: reword the skill and the probe
         # keeps running while it can no longer detect anything.
@@ -242,15 +242,63 @@ class SkillsProbeMeasuresFiringNotProjection(unittest.TestCase):
     def test_emitted_packet_never_quotes_the_sentinel(self) -> None:
         # If it did, a lane could satisfy the probe by echoing the packet back
         # without loading the skill, and "projected" would certify as "fired".
-        result = run_canary("--emit-packet", "TASK-2099-01-01-0005-pkt")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = root / ".agents/skills/probe-canary/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(AGENTS_SENTINEL, encoding="utf-8")
+            result = run_canary("--emit-packet", "TASK-2099-01-01-0005-pkt", root=root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(SENTINEL, result.stdout)
         self.assertNotIn(AGENTS_SENTINEL, result.stdout)
         self.assertIn("probe-canary", result.stdout)
+        self.assertIn("3. Write your response envelope", result.stdout)
         self.assertIn("run_id: TASK-2099-01-01-0005-pkt", result.stdout)
         self.assertIn("to_model: gpt-codex", result.stdout)
-        self.assertIn("specialist: backend-engineer", result.stdout)
+        self.assertIn("specialist: build", result.stdout)
         self.assertNotIn(MCP_MARKER, result.stdout)
+
+    def test_install_without_the_skill_still_measures_transport(self) -> None:
+        task = "TASK-2099-01-01-0013-transport"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            packet = run_canary("--emit-packet", task, root=root)
+            self.assertEqual(packet.returncode, 0, packet.stderr)
+            self.assertIn("git rev-parse --short HEAD", packet.stdout)
+            self.assertIn("2. Write your response envelope", packet.stdout)
+            self.assertNotIn("probe-canary", packet.stdout)
+            artifact = root / "departments/coding/outbox" / f"{task}-response.md"
+            artifact.parent.mkdir(parents=True)
+            artifact.write_text("HEAD abc1234\n", encoding="utf-8")
+            receipts = root / "_state/chrono-notify-receipts"
+            receipts.mkdir(parents=True)
+            (receipts / "complete.sent").write_text(task, encoding="utf-8")
+            entry = {
+                "status": "complete",
+                "delivery_lane": "codex",
+                "delivery_attempt_id": "d-transport",
+                "delivery_generation": 1,
+                "return_artifact": str(artifact.relative_to(root)),
+                "delivery_history": [{"event": "board-claimed"}, {"event": "terminal"}],
+            }
+            write_fixture(root, entry, task)
+            write_persisted_prompt(root, entry, task, packet.stdout)
+            result = run_canary("--task", task, "--no-memory-write", root=root)
+            # A controller-only copy cannot supply the worker's skill. A
+            # partial installation still warrants an unmeasured result.
+            controller = root / ".claude/skills/probe-canary/SKILL.md"
+            controller.parent.mkdir(parents=True)
+            controller.write_text(SENTINEL, encoding="utf-8")
+            partial_packet = run_canary("--emit-packet", task, root=root)
+            self.assertEqual(partial_packet.stdout, packet.stdout)
+            partial = run_canary("--task", task, "--no-memory-write", root=root)
+        self.assertEqual(status_of(partial.stdout, "skills"), "NOT MEASURED", partial.stdout)
+        self.assertEqual(status_of(result.stdout, "skills"), "NOT APPLICABLE", result.stdout)
+        self.assertNotIn("probe-canary", result.stdout)
+        self.assertIn("1 not applicable", result.stdout)
+        for probe in ("dispatch", "round_trip", "labelling"):
+            self.assertEqual(status_of(result.stdout, probe), "PASS", result.stdout)
+        self.assertEqual(status_of(result.stdout, "mcp_surface"), "NOT MEASURED", result.stdout)
 
     def test_emitted_mcp_packet_never_quotes_expected_surface(self) -> None:
         result = run_canary(
@@ -258,7 +306,7 @@ class SkillsProbeMeasuresFiringNotProjection(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("to_model: gpt-codex", result.stdout)
-        self.assertIn("specialist: systems-engineer", result.stdout)
+        self.assertIn("specialist: build", result.stdout)
         self.assertIn("run_id: TASK-2099-01-01-0008-mcp-pkt", result.stdout)
         self.assertIn(MCP_MARKER, result.stdout)
         self.assertIn("tool_names", result.stdout)

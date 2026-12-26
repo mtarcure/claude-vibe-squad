@@ -12,20 +12,17 @@ def test_panel_rendering_uses_tmux_markup_and_allowlists_labels(tmp_path: Path):
     vault = tmp_path / "vault"
     activity = vault / "_state" / "runtime" / "lane-activity"
     status = tmp_path / "status"
-    roster = vault / "model-lanes" / "ROSTER.md"
+    runtime_map = vault / "shared" / "specialist-runtime-map.tsv"
     tasks = tmp_path / "tasks.json"
 
     activity.mkdir(parents=True)
-    roster.parent.mkdir(parents=True)
-    roster.write_text(
-        "\n".join(
-            (
-                "- `code-reviewer` (source: `coding`)",
-                "- `test-engineer` (source: `coding`)",
-                "- `security-analyst` (source: `security`)",
-            )
-        )
-        + "\n"
+    runtime_map.parent.mkdir(parents=True)
+    runtime_map.write_text(
+        "specialist\tsource_namespace\n"
+        "light\tshared\n"
+        "build\tshared\n"
+        "security\tshared\n"
+        "intruder#[fg=colour1]\tshared\n"
     )
     tasks.write_text(json.dumps({"tasks": []}))
     (activity / "TASK-render.json").write_text(
@@ -40,13 +37,17 @@ def test_panel_rendering_uses_tmux_markup_and_allowlists_labels(tmp_path: Path):
                 "stale_ttl_seconds": 300,
                 "deadline_at_epoch": 2500,
                 "members": [
-                    {"specialist": "code-reviewer", "state": "running"},
+                    {"specialist": "light", "state": "running"},
                     {
                         "specialist": "intruder#[fg=colour1]\nlabel",
                         "state": "running",
                     },
-                    {"specialist": "test-engineer", "state": "done"},
-                    {"specialist": "security-analyst", "state": "timed_out"},
+                    {"specialist": "intruder#[fg=colour1]", "state": "running"},
+                    {"specialist": "build#[fg=colour1]", "state": "running"},
+                    {"specialist": "media", "state": "running"},  # absent from the map
+                    {"specialist": "shared", "state": "running"},  # second column
+                    {"specialist": "build", "state": "done"},
+                    {"specialist": "security", "state": "timed_out"},
                 ],
             }
         )
@@ -79,9 +80,9 @@ def test_panel_rendering_uses_tmux_markup_and_allowlists_labels(tmp_path: Path):
     assert lane_status == (
         "#[fg=colour74]⣯ #[fg=colour252]16:40"
         "#[fg=colour240] · panel[3]: "
-        "#[fg=colour74]code-reviewer "
-        "#[fg=colour240]test-engineer✓ "
-        "#[fg=colour214]security-analyst#[default]"
+        "#[fg=colour74]light "
+        "#[fg=colour240]build✓ "
+        "#[fg=colour214]security#[default]"
     )
     assert swarm_status == (
         "#[fg=colour252]claude #[fg=colour74]⣯ "
@@ -91,3 +92,11 @@ def test_panel_rendering_uses_tmux_markup_and_allowlists_labels(tmp_path: Path):
     assert "intruder" not in lane_status
     assert "colour1" not in lane_status
     assert "label" not in lane_status
+
+
+def test_an_option_is_refused_instead_of_starting_a_second_loop():
+    """2026-12-24: `--help` started a second status loop beside the live one."""
+    script = Path(__file__).resolve().parents[2] / "bin/vs-lane-status.sh"
+    done = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True, timeout=10)
+    assert done.returncode == 64
+    assert "no options" in done.stderr

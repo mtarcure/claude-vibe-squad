@@ -44,7 +44,7 @@ class DeliveryFixture(unittest.TestCase):
         return {
             "compatibility_namespace": "coding",
             "source_namespace": "coding",
-            "specialist": "systems-engineer",
+            "specialist": "build",
             "to_model": lane,
             "mandatory_review": "false",
             "review_model": "none",

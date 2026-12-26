@@ -41,7 +41,7 @@ SCOPE = ("_state/integration/",)
 BASE_ADMISSION = {
     "task_id": "TASK-2026-07-27-0422-delgate-impl",
     "run_id": "PROJ-BOARD-HARDENING-2026-07-27",
-    "mode": "project",
+    "mode": "modeless",
     "result_type": "normal",
     "to_model": "claude",
     "dispatch_kind": "single",
@@ -230,9 +230,11 @@ class ContractAuthorizationTests(unittest.TestCase):
         with self.assertRaises(vc.ContractError):
             vc.validate_verification_contract(contract)
 
-    def test_directories_globs_and_traversal_are_rejected(self) -> None:
+    def test_globs_traversal_and_malformed_directories_are_rejected(self) -> None:
         for entry in (
-            "src/legacy/",
+            "src/legacy//",
+            "src//",
+            "/",
             "/etc/passwd",
             "src/../../etc/passwd",
             "src/*.py",
@@ -248,6 +250,15 @@ class ContractAuthorizationTests(unittest.TestCase):
                     vc.derive_verification_contract(
                         {**BASE_ADMISSION, "authorized_delete_paths": [entry]}
                     )
+
+    def test_an_explicit_trailing_slash_directory_entry_is_accepted(self) -> None:
+        """Q3: a directory is authorizable, but only by naming it on purpose."""
+
+        contract = vc.derive_verification_contract(
+            {**BASE_ADMISSION, "authorized_delete_paths": ["src/legacy/", "b/one.py"]}
+        )
+        self.assertEqual(contract["authorized_delete_paths"], ["b/one.py", "src/legacy/"])
+        self.assertEqual(contract, vc.validate_verification_contract(dict(contract)))
 
     def test_duplicate_entries_are_rejected(self) -> None:
         with self.assertRaises(vc.ContractError):
@@ -499,14 +510,117 @@ class AuthorizationBoundsTests(DeleteAuthorizationHarness):
                     handle, SCOPE, authorized_delete_paths=("_state/integration",)
                 )
 
-    def test_a_trailing_slash_entry_is_rejected_before_git_sees_it(self) -> None:
+    def test_a_trailing_slash_directory_entry_authorizes_its_tracked_files(self) -> None:
+        """Q3 regression: the 2026-11-08 tidy-up lane named a directory and was
+        stopped at integration with "must name a file"."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo, handle = self._provision(
+                Path(directory),
+                {
+                    "_state/integration/old/a.txt": "a\n",
+                    "_state/integration/old/deep/b.txt": "b\n",
+                    "_state/integration/kept.txt": "keep\n",
+                },
+            )
+            self._worker_rm(
+                handle, "_state/integration/old/a.txt", "_state/integration/old/deep/b.txt"
+            )
+            self._worker_commit(handle, "tidy the old directory")
+
+            receipt = wti.integrate_worktree_commits(
+                handle, SCOPE, authorized_delete_paths=("_state/integration/old/",)
+            )
+
+            self.assertEqual(receipt.status, "integrated")
+            self.assertFalse((repo / "_state/integration/old/a.txt").exists())
+            self.assertFalse((repo / "_state/integration/old/deep/b.txt").exists())
+            self.assertTrue((repo / "_state/integration/kept.txt").is_file())
+
+    def test_a_directory_entry_does_not_authorize_files_outside_it(self) -> None:
+        """Control: the directory form is not authority over its siblings."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo, handle = self._provision(
+                Path(directory),
+                {
+                    "_state/integration/old/a.txt": "a\n",
+                    "_state/integration/kept.txt": "keep\n",
+                },
+            )
+            self._worker_rm(handle, "_state/integration/kept.txt")
+            self._worker_commit(handle, "deletes a sibling of the authorized directory")
+            target_before = self._head(repo)
+
+            with self.assertRaisesRegex(
+                wti.WorktreeIsolationError, "deletes are not authorized"
+            ):
+                wti.integrate_worktree_commits(
+                    handle, SCOPE, authorized_delete_paths=("_state/integration/old/",)
+                )
+            self.assertEqual(self._head(repo), target_before)
+
+    def test_a_directory_entry_outside_the_write_scope_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _repo, handle = self._provision(
+                Path(directory), {"_state/integration/a.txt": "a\n", "other/x.txt": "x\n"}
+            )
+            with self.assertRaisesRegex(wti.WorktreeIsolationError, "outside the declared"):
+                wti.integrate_worktree_commits(
+                    handle, SCOPE, authorized_delete_paths=("other/",)
+                )
+
+    def test_a_trailing_slash_on_a_file_or_a_missing_directory_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             _repo, handle = self._provision(Path(directory))
-
-            with self.assertRaisesRegex(wti.WorktreeIsolationError, "canonical"):
+            with self.assertRaisesRegex(wti.WorktreeIsolationError, "must resolve to a tree"):
                 wti.integrate_worktree_commits(
-                    handle, SCOPE, authorized_delete_paths=("_state/integration/",)
+                    handle, SCOPE, authorized_delete_paths=("_state/integration/doomed.txt/",)
                 )
+            with self.assertRaisesRegex(wti.WorktreeIsolationError, "not tracked"):
+                wti.integrate_worktree_commits(
+                    handle, SCOPE, authorized_delete_paths=("_state/integration/nope/",)
+                )
+
+    def test_a_directory_entry_never_authorizes_bridge_outputs_or_new_files(self) -> None:
+        """A bridge-owned output under the directory is left out of the
+        authorization (it can never be a deletion target), and a file the worker
+        adds under the directory later was never part of the base listing."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            _repo, handle = self._provision(
+                Path(directory),
+                {
+                    "_state/integration/old/a.txt": "a\n",
+                    "_state/integration/old/artifact.md": "bridge\n",
+                },
+            )
+            frozen = wti.freeze_delete_authorization(
+                handle.repo_root,
+                handle.base_commit,
+                ("_state/integration/old/",),
+                (PurePosixPath("_state/integration"),),
+                (PurePosixPath("_state/integration/old/artifact.md"),),
+            )
+            self.assertEqual(
+                [path.as_posix() for path in frozen], ["_state/integration/old/a.txt"]
+            )
+
+    def test_an_oversized_directory_expansion_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _repo, handle = self._provision(
+                Path(directory),
+                {f"_state/integration/many/{n}.txt": "x\n" for n in range(5)},
+            )
+            with unittest.mock.patch.object(wti, "_MAX_EXPANDED_DELETE_FILES", 3):
+                with self.assertRaisesRegex(wti.WorktreeIsolationError, "more than 3"):
+                    wti.freeze_delete_authorization(
+                        handle.repo_root,
+                        handle.base_commit,
+                        ("_state/integration/many/",),
+                        (PurePosixPath("_state/integration"),),
+                        (),
+                    )
 
     def test_patterns_and_pathspec_magic_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

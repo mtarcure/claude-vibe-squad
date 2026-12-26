@@ -119,7 +119,7 @@ class FixtureRegistryCloseTests(unittest.TestCase):
 
     def test_an_open_task_is_closed_as_superseded_with_the_child_reason(self):
         self._seed(
-            {self.PARENT: {"status": "needs_human", "specialist": "planner"}}
+            {self.PARENT: {"status": "needs_human", "specialist": "light"}}
         )
         result = self._close(self.PARENT)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -135,7 +135,7 @@ class FixtureRegistryCloseTests(unittest.TestCase):
         # real id is meaningful. An unknown id is refused (exit != 0) and the
         # registry is left untouched.
         self._seed(
-            {self.PARENT: {"status": "needs_human", "specialist": "planner"}}
+            {self.PARENT: {"status": "needs_human", "specialist": "light"}}
         )
         result = self._close("TASK-2026-10-27-9999-ghost")
         self.assertNotEqual(result.returncode, 0)

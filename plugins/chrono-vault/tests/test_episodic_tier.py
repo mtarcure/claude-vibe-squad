@@ -94,10 +94,13 @@ class EpisodicTierTests(unittest.TestCase):
             os.environ,
             {
                 "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
                 "CHRONO_AUTOCAPTURE_DISTILL": "off",
             },
         )
         self.env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.env.stop)
 
     def _write_response(
@@ -109,7 +112,7 @@ class EpisodicTierTests(unittest.TestCase):
         path.write_text(
             "---\n"
             f"in_response_to: {json.dumps(task_id)}\n"
-            'specialist: "systems-engineer"\n'
+            'specialist: "build"\n'
             'status: "complete"\n'
             'mode: "build"\n'
             f"verdict: {json.dumps(verdict)}\n"
@@ -197,12 +200,17 @@ class EpisodicTierTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CHRONO_AUTOCAPTURE_DISTILL": "on"}):
             result = autocapture.capture_response(str(path), distiller=broken)
 
-        self.assertFalse(result["captured"])
+        # Since 2026-10-31 a failed distillation writes the mechanical note.
+        # The raw capture still never lands in the vault: one semantic note,
+        # and no spool-shaped JSONL anywhere in the vault tree.
+        self.assertTrue(result["captured"], result)
         self.assertTrue(str(result["reason"]).startswith("distillation_failed:"))
         entries = self._spooled_lines()
         self.assertEqual(len(entries), 1)
         self.assertIn("substantive paragraph", entries[0]["raw_body"])
-        self.assertEqual(self._vault_files(), [])
+        note_files = list((self.vault_root / "notes" / "learning").glob("*.md"))
+        self.assertEqual(len(note_files), 1, note_files)
+        self.assertEqual(list(self.vault_root.rglob("*.jsonl")), [])
 
     def test_a_successful_capture_still_writes_only_to_the_vault_notes_tree(
         self,

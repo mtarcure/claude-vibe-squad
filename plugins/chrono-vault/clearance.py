@@ -18,21 +18,10 @@ RESTRICTED = "restricted"
 SENSITIVITIES = frozenset({INTERNAL, RESTRICTED})
 CONTEXT_ENV = "CHRONO_VAULT_CONTEXT"
 CONTEXT_SCHEMA = "chrono-vault-context/v1"
-# The TYPED engagement-mode vocabulary. Pinned 1:1 to shared/modes/*.md by
-# tests/test_mode_vocabulary.py -- adding a value here without a mode document
-# (or vice versa) fails that invariant. `modeless` is deliberately NOT a member:
-# it is an engagement state rather than a typed mode, so it has no doctrine
-# document, the same way project.md records that "advisory is not a third mode".
-MEMORY_ENGAGEMENT_MODES = frozenset({"project", "bounty"})
+# The controller resolves the work type before projecting this context.
+# Reject missing or retired values, even when an aperture is otherwise valid.
 MODELESS_MODE = "modeless"
-# The engagement STATES the boundary admits: the typed modes plus the modeless
-# third state. `modeless` is an AFFIRMATIVE token, so a dropped mode field
-# (`None`, `""`, absent) is not one of these and is rejected rather than silently
-# admitted. There is deliberately NO `modeless_write_floor` column in
-# memory-apertures.tsv: a modeless note's write floor is not a table lookup a new
-# column could widen, it is COMPUTED as the strictest floor any typed mode
-# imposes -- see `apply_record_policy`.
-ACCEPTED_ENGAGEMENT_MODES = MEMORY_ENGAGEMENT_MODES | frozenset({MODELESS_MODE})
+ACCEPTED_ENGAGEMENT_MODES = frozenset({MODELESS_MODE})
 POLICY_PATH = (
     Path(__file__).resolve().parents[2]
     / "shared"
@@ -52,8 +41,7 @@ POLICY_FIELDS = (
     "written_before",
     "read_sensitivity",
     "write_status",
-    "project_write_floor",
-    "bounty_write_floor",
+    "write_floor",
 )
 # `default` is the dispatch default from 2026-08-17 (memory-loop spec §4).
 # It exists because `focused` requires scope=exact plus an engagement_start,
@@ -66,7 +54,7 @@ _POLICY_STATUSES = frozenset(
     {"candidate", "verified", "superseded", "invalidated", "archived"}
 )
 _POLICY_NOTE_TYPES = frozenset({"attempt", "finding", "learning"})
-POLICY_SHA256 = "7f08fcfa1d9773a8bb2bbb6d51c9a03fc7026bad8b9432f5288ce7ecf6720870"
+POLICY_SHA256 = "c0190aa31ae24688c2d38bf993eb0ca6076357d79917cb8560b99a8f2fe4deb6"
 CONTEXT_FIELDS = frozenset(
     {
         "schema",
@@ -156,8 +144,7 @@ def _validate_policy_row(row: dict[str, str]) -> None:
         or row["written_before"] not in {"engagement_start", "none"}
         or row["read_sensitivity"] not in {"context", "none"}
         or row["write_status"] not in {"candidate", "-"}
-        or row["project_write_floor"] not in {*SENSITIVITIES, "-"}
-        or row["bounty_write_floor"] not in {*SENSITIVITIES, "-"}
+        or row["write_floor"] not in {*SENSITIVITIES, "-"}
     ):
         raise ClearanceError("memory aperture policy domain is invalid")
 
@@ -188,13 +175,12 @@ def _validate_policy_row(row: dict[str, str]) -> None:
 
     if row["record"] == "deny":
         if any(row[field] != "-" for field in (
-            "write_status", "project_write_floor", "bounty_write_floor"
+            "write_status", "write_floor"
         )):
             raise ClearanceError("memory aperture denied record carries write policy")
     elif (
         row["write_status"] != "candidate"
-        or row["project_write_floor"] not in SENSITIVITIES
-        or row["bounty_write_floor"] != RESTRICTED
+        or row["write_floor"] != RESTRICTED
     ):
         raise ClearanceError("memory aperture write policy is unsafe")
 
@@ -257,10 +243,7 @@ def validate_memory_context(
         not isinstance(engagement_mode, str)
         or engagement_mode not in ACCEPTED_ENGAGEMENT_MODES
     ):
-        # The diagnostic lists the TYPED modes; modeless is the separately
-        # projected engagement state, not a doctrine mode. Sourcing the message
-        # from the typed vocabulary also keeps it pinned by test_mode_vocabulary.
-        supported = ", ".join(sorted(MEMORY_ENGAGEMENT_MODES))
+        supported = ", ".join(sorted(ACCEPTED_ENGAGEMENT_MODES))
         raise ClearanceError(
             f"unsupported memory engagement mode {engagement_mode!r}; "
             f"expected one of: {supported}"
@@ -362,26 +345,10 @@ def apply_record_policy(note_type: str, fields: dict[str, Any]) -> dict[str, Any
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     result["created_at"] = now
     result["updated_at"] = now
-    policy = context["policy"]
-    mode = context["mode"]
-    if mode == MODELESS_MODE:
-        # Fail closed to the INTERSECTION of every typed mode's write latitude.
-        # A modeless note is one BOTH a project and a bounty engagement would be
-        # allowed to write, so it may only be as disclosive as the stricter
-        # permits: project permits `internal`, bounty forces `restricted`
-        # (pinned by `_validate_policy_row`), and {internal,restricted} ∩
-        # {restricted} = {restricted}. Computed from the row, never a
-        # `modeless_write_floor` lookup, so no future column can widen it. A
-        # modeless note that project would have let be `internal` is therefore
-        # forced to `restricted`.
-        typed_floors = {
-            policy[f"{typed}_write_floor"] for typed in MEMORY_ENGAGEMENT_MODES
-        }
-        floor = RESTRICTED if RESTRICTED in typed_floors else INTERNAL
-    else:
-        floor = policy[f"{mode}_write_floor"]
-    if floor == "restricted":
-        result["sensitivity"] = "restricted"
+    # Never lower the write floor, even if a caller supplies internal.
+    if context["policy"]["write_floor"] != RESTRICTED:
+        raise ClearanceError("memory aperture write policy is unsafe")
+    result["sensitivity"] = RESTRICTED
     focus = context["focus"]
     if focus is not None:
         supplied = result.get("target")

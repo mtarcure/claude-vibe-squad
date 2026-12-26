@@ -1,3 +1,45 @@
 {
-  "hooks": {}
+  "fastMode": false,
+  "enabledPlugins": {
+    "audit-context-building@trailofbits": false,
+    "building-secure-contracts@trailofbits": false,
+    "entry-point-analyzer@trailofbits": false,
+    "fp-check@trailofbits": false,
+    "mutation-testing@trailofbits": false,
+    "property-based-testing@trailofbits": false,
+    "semgrep-rule-creator@trailofbits": false,
+    "spec-to-code-compliance@trailofbits": false,
+    "static-analysis@trailofbits": false,
+    "trailmark@trailofbits": false,
+    "variant-analysis@trailofbits": false
+  },
+  "skillOverrides": {
+    "cross-family-review-routing": "off",
+    "dispatch-packet-authoring": "off",
+    "lane-budget-estimation": "off"
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=\"${CLAUDE_PROJECT_DIR}\"; if [ ! -f \"$p/bin/chrono-resume-capsule.sh\" ]; then p=\"$p/..\"; fi; exec bash \"$p/bin/chrono-resume-capsule.sh\" --stdout",
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=\"${CLAUDE_PROJECT_DIR}\"; if [ ! -f \"$p/bin/chrono-focus-gate.sh\" ]; then p=\"$p/..\"; fi; exec bash \"$p/bin/chrono-focus-gate.sh\" --reminders",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
 }

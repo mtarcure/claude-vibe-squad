@@ -1,5 +1,5 @@
 #!/bin/bash
-# Chrono's open questions only; specialist notices stay in the lane-health badge.
+# Chrono's open questions only. Worker notices stay in the lane-health badge.
 
 set -uo pipefail
 
@@ -16,9 +16,10 @@ from datetime import datetime, timezone
 import re
 import sys
 
-# UTC ISO-8601, including fractional seconds and the equivalent +00:00 suffix.
+# UTC ISO-8601, with or without (fractional) seconds, and the equivalent +00:00
+# suffix. chrono_state/awaiting.py clears the same forms.
 entry = re.compile(
-    r"-\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00))"
+    r"-\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|\+00:00))"
     r"\s*\|([^|]+)\|([^|]+)"
 )
 count = 0
@@ -42,8 +43,9 @@ except OSError:
 
 if count:
     minutes = max(0, int((datetime.now(timezone.utc) - oldest).total_seconds() // 60))
+    age = f"{minutes}m" if minutes < 120 else f"{minutes // 60}h" if minutes < 2880 else f"{minutes // 1440}d"
     print(
-        f"#[fg=colour213,bold]◆ needs you: {count} · oldest {minutes}m#[default] ",
+        f"#[fg=colour213,bold]◆ needs you: {count} · oldest {age}#[default] ",
         end="",
     )
 PY

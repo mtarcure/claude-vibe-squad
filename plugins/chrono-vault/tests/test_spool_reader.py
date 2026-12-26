@@ -52,11 +52,14 @@ class SpoolGraduationTests(unittest.TestCase):
             os.environ,
             {
                 "CHRONO_VAULT_ROOT": str(self.vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(self.vault_root / "audit"),
                 "CHRONO_AUTOCAPTURE_DISTILL": "off",
             },
             clear=False,
         )
         self.environment.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(self.environment.stop)
         self.spool_patch = mock.patch.object(
             autocapture, "_episodic_root", lambda: self.spool_root
@@ -77,7 +80,7 @@ class SpoolGraduationTests(unittest.TestCase):
             "source_task": task,
             "source_artifact_hash": f"sha256:{digest * 64}",
             "response_path": str(self.mailbox_root / f"{task}-response.md"),
-            "specialist": "data-extraction-engineer",
+            "specialist": "light",
             "status": "complete",
             "mode": "research",
             "component": "research",
@@ -101,7 +104,7 @@ class SpoolGraduationTests(unittest.TestCase):
         path.write_text(
             "---\n"
             f"in_response_to: {json.dumps(task)}\n"
-            'specialist: "data-extraction-engineer"\n'
+            'specialist: "light"\n'
             'status: "complete"\n'
             'mode: "research"\n'
             "---\n\n"
@@ -164,12 +167,13 @@ class SpoolGraduationTests(unittest.TestCase):
     def test_failed_row_replay_promotes_without_appending_again(self) -> None:
         path = self._response("TASK-2026-08-26-production-retry")
 
-        def broken(fields, context):
-            raise autocapture.DistillationFailed("lane unavailable")
-
-        with mock.patch.dict(os.environ, {"CHRONO_AUTOCAPTURE_DISTILL": "on"}):
-            failed = autocapture.capture_response(str(path), distiller=broken)
-        self.assertTrue(str(failed["reason"]).startswith("distillation_failed:"))
+        # A distillation failure now writes the mechanical note (2026-10-31),
+        # so the capture that leaves a row with no note is a vault outage.
+        with mock.patch.dict(
+            os.environ, {"CHRONO_VAULT_ROOT": str(self.vault_root / "missing")}
+        ):
+            failed = autocapture.capture_response(str(path))
+        self.assertEqual(failed["reason"], "vault_unavailable")
         self.assertEqual(len(self._spool_rows()), 1)
 
         recovered = autocapture.capture_response(

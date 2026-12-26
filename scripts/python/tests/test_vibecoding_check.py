@@ -23,19 +23,20 @@ if str(PYTHON_SCRIPTS) not in sys.path:
 import vibecoding_check as checker  # noqa: E402
 from verification_contract import (  # noqa: E402
     derive_verification_contract,
+    reconstruct_archived_contract,
     verification_contract_sha256,
 )
 
 
 class SpineFixture:
-    def __init__(self, case: unittest.TestCase, *, lane: str = "gpt-codex", mode: str = "project", result_type: str = "normal") -> None:
+    def __init__(self, case: unittest.TestCase, *, lane: str = "gpt-codex", mode: str = "modeless", result_type: str = "normal") -> None:
         self.case = case
         self.root = Path(tempfile.mkdtemp(prefix="spine-fixture-"))
         case.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.state = self.root / "_state"
         self.state.mkdir()
         self.task_id = "TASK-2026-07-17-9500-spine-fixture"
-        self.run_id = "PRJ-SPINE-FIXTURE" if mode == "project" else "BTY-SPINE-FIXTURE"
+        self.run_id = "MDL-SPINE-FIXTURE" if mode == "modeless" else "BTY-SPINE-FIXTURE"
         self.lane = lane
         self.evidence = self.root / "evidence.txt"
         self.evidence.write_text("fixture evidence\n", encoding="utf-8")
@@ -45,7 +46,10 @@ class SpineFixture:
         subprocess.run(["git", "add", "evidence.txt"], cwd=self.root, check=True)
         subprocess.run(["git", "commit", "-qm", "fixture base"], cwd=self.root, check=True)
 
-        self.contract = derive_verification_contract(
+        # Historic receipt checks remain enforceable even though a new
+        # dispatch cannot request the archived policy.
+        derive = derive_verification_contract if mode == "modeless" else reconstruct_archived_contract
+        self.contract = derive(
             {
                 "task_id": self.task_id,
                 "run_id": self.run_id,
@@ -290,7 +294,7 @@ class TypedAdmissionTests(unittest.TestCase):
             {
                 "task_id": foreign_id,
                 "run_id": "PRJ-FOREIGN",
-                "mode": "project",
+                "mode": "modeless",
                 "to_model": "claude",
                 "dispatch_kind": "single",
                 "capability": None,
@@ -309,11 +313,11 @@ class TypedAdmissionTests(unittest.TestCase):
     def test_unknown_and_six_unsupported_modes_are_operator_surface(self) -> None:
         for mode in (
             "content",
-            "research",
+            "unsupported-a",
             "incident",
             "maintenance",
             "outreach",
-            "triage",
+            "unsupported-b",
             "unknown",
         ):
             with self.subTest(mode=mode):
@@ -345,7 +349,7 @@ class TypedAdmissionTests(unittest.TestCase):
             result = checker.check_citations_resolve({"citations": ["https://example.invalid"]})
         self.assertTrue(result.passed)
         self.assertTrue(result.advisory)
-        report = checker.RunReport("r", "project", "a", "b", [result])
+        report = checker.RunReport("r", "modeless", "a", "b", [result])
         self.assertEqual(report.overall_tier, checker.TIER_OK)
         missing = checker.check_citations_resolve({"citations": ["missing.txt"]})
         self.assertFalse(missing.passed)
@@ -510,7 +514,7 @@ class BountySpineTests(unittest.TestCase):
 
 
 class PositiveCanaryTests(unittest.TestCase):
-    def test_project_canary_complete_trace_bundle_passes(self) -> None:
+    def test_modeless_canary_complete_trace_bundle_passes(self) -> None:
         fixture = SpineFixture(self)
         manifest = fixture.complete_common()
         source = fixture.root / "tiny.py"
@@ -542,7 +546,7 @@ class PositiveCanaryTests(unittest.TestCase):
         self.assertEqual(returncode, checker.TIER_OK, state_record.read_text())
         self.assertIn("verdict: PASS", state_record.read_text(encoding="utf-8"))
 
-    def test_project_canary_failing_tests_write_retry_record(self) -> None:
+    def test_modeless_canary_failing_tests_write_retry_record(self) -> None:
         fixture = SpineFixture(self)
         manifest = fixture.complete_common()
         source = fixture.root / "tiny.py"

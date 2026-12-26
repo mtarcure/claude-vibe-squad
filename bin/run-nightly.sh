@@ -8,7 +8,7 @@
 # named four content phases deleted 2026-08-16 and omitted four that do run. A
 # summary that can disagree with the thing it summarises is worse than no
 # summary (CLAUDE.md hard rule 10: one fact, one home).
-#   Sunday only: the weekly deep run (bin/run-weekly.sh).
+#   (The Sunday weekly deep run is switched off; see the note above morning-brief.)
 #   The local morning brief is produced by bin/morning-brief.sh.
 #   DEPRECATED: dream-light, improvement-extractor, newsletter-format, podcast-script, newsletter-tts, telegram-deliver.
 #
@@ -41,7 +41,7 @@ DAILY_LOG="${LOG_DIR}/${DATE}.log"
 # turn bin/doctor.sh's honest "artifact volume was NOT measured" into a silent
 # measurement of zero.
 mkdir -p "${LOG_DIR}" "${STATE_DIR}/morning-briefs" "${CHRONO_DOCTOR_LOG_DIR}" \
-         "${STATE_DIR}/cleanup-logs" "${STATE_DIR}/dream-logs"
+         "${STATE_DIR}/cleanup-logs"
 
 # Source operator secrets
 if [[ -f "${HOME}/.config/shell/secrets.zsh" ]]; then
@@ -164,28 +164,9 @@ if [[ -d "${snapshot_dir}" ]]; then
     fi
 fi
 
-# --deep, because this is the run that can afford it. bin/launch-squad.sh gates
-# on doctor under SQUAD_DOCTOR_TIMEOUT (45s) and therefore runs the fast path,
-# which declines the ~127s public-export hygiene gate and says so. Nightly is
-# unattended and untimed, so it is where that check keeps running daily instead
-# of becoming a flag nobody passes. run_phase already forwards extra arguments.
-run_phase "doctor"               "${VAULT_ROOT}/bin/doctor.sh" --deep
+# Settle and clean first, check afterwards: until 2026-12-24 the check ran first and
+# reported a cleaning step as failed that passed eleven seconds later.
 run_phase "registry-reconciler"  "${VAULT_ROOT}/bin/registry-reconciler.sh"
-# doctor --deep above already runs and reports the publication audit. Do not
-# invoke product-hygiene a second time here: its default mode is the operator's
-# strict local cleanup-decision gate, while --public-export certifies the
-# projector's candidate tree rather than this private daily-driver checkout.
-run_phase "memory-audit"         "${VAULT_ROOT}/bin/memory-audit.sh"
-# Renders _state/curation-queue.jsonl (the not_useful/incorrect demotion queue) into the
-# nightly log so it is read at a session boundary. Renderer only: it never invalidates.
-# Measured 2026-09-19: 3,209 flags over 1,322 notes and nothing had ever read them.
-run_phase "curation-review"      "${VAULT_ROOT}/bin/curation-review.sh"
-run_phase "sweep-active"         "${VAULT_ROOT}/bin/sweep-active.sh"
-run_phase "browser-keep-alive"   "${VAULT_ROOT}/bin/browser-keep-alive.sh"
-# Check the existing session before kickstart's asynchronous browser startup.
-# The refresh defers for live board browser lanes; set CHRONO_SKIP_CHROME_REFRESH=1
-# to disable it. A successful kickstart is not a post-restart CDP health probe.
-run_phase "chrome-refresh"       "${VAULT_ROOT}/bin/chrome-refresh.sh"
 # Board scratch and settled worktrees. The reaper existed but nothing invoked
 # it -- measured 2026-08-15: 430 orphaned attempt roots and 4.2 GiB in /tmp/vs,
 # because the create path and the teardown path are not the same path (a lane
@@ -193,6 +174,23 @@ run_phase "chrome-refresh"       "${VAULT_ROOT}/bin/chrome-refresh.sh"
 # attempts leak). Its own guard keeps live attempts and rescues unpromoted
 # artifacts, so it is safe to run unattended alongside in-flight lanes.
 run_phase "prune-board-scratch"  "${VAULT_ROOT}/bin/prune-board-worktrees.sh" --apply
+# Archive after pruning so the pruner sees the settled attempts first.
+run_phase "state-archive"        "${VAULT_ROOT}/bin/state-archive.sh" --apply
+# --deep, because this is the run that can afford it. bin/launch-squad.sh gates
+# on doctor under SQUAD_DOCTOR_TIMEOUT (45s) and therefore runs the fast path,
+# which declines the ~127s public-export hygiene gate and says so. Nightly is
+# unattended and untimed, so it is where that check keeps running daily instead
+# of becoming a flag nobody passes. run_phase already forwards extra arguments.
+run_phase "doctor"               "${VAULT_ROOT}/bin/doctor.sh" --deep
+# doctor --deep above already runs and reports the publication audit. Do not
+# invoke product-hygiene a second time here: its default mode is the operator's
+# strict local cleanup-decision gate, while --public-export certifies the
+# projector's candidate tree rather than this private daily-driver checkout.
+run_phase "memory-audit"         "${VAULT_ROOT}/bin/memory-audit.sh"
+# Check the existing session before kickstart's asynchronous browser startup.
+# The refresh defers for live board browser lanes; set CHRONO_SKIP_CHROME_REFRESH=1
+# to disable it. A successful kickstart is not a post-restart CDP health probe.
+run_phase "chrome-refresh"       "${VAULT_ROOT}/bin/chrome-refresh.sh"
 # Append-only logs with no other bound: the daemon's launchd stdout/stderr and
 # the tmux pane captures. Measured 2026-08-17 at 34 MB, 31 MB and 81 MB, all
 # still growing; _state/monitor/monitor-err.log already records "No space left
@@ -203,23 +201,21 @@ run_phase "prune-board-scratch"  "${VAULT_ROOT}/bin/prune-board-worktrees.sh" --
 # file carrying a fresh mtime, and it would count zero failures and call that a
 # clean hour. Rotation is also report-only without --apply.
 run_phase "rotate-logs"          "${VAULT_ROOT}/bin/rotate-logs.sh" --apply
-run_phase "system-cleanup"       "${VAULT_ROOT}/bin/system-cleanup.sh"
 run_phase "uv-cache-prune"       "${VAULT_ROOT}/bin/uv-cache-prune.sh"
-run_phase "brain-cleanup"        "${VAULT_ROOT}/bin/brain-cleanup.sh"
-# The feed/triage/processing/synthesis pipeline was removed 2026-08-16. It was
-# ~3,000 lines encoding a content workflow -- fetch feeds, rank items against
-# operator interests, then "run a Claude analysis pass" (its own words). That is
-# judgment expressed as a program, and judgment belongs in a specialist brief
-# under project mode, which already covers content work. Nothing referenced it
-# from any mode or specialist brief; it was parallel machinery.
-# Sunday: also run weekly deep
+# Switched off 2026-12-23 (scripts stay until the v3 trial ends, then go): the
+# Sunday weekly-deep run (it repeated the nightly), sweep-active (moved 0 tasks in
+# 122 nights), browser-keep-alive (empty output; it also made doctor say "could
+# not run"), system-cleanup (report-only, "files deleted: 0") and brain-cleanup
+# (the same report three nights running).
+
+# Sunday: trim the work list. OPEN-WORK.md grew from 87 KB to 661 KB in a month
+# and could no longer be read whole; compaction keeps every open item.
 if [[ "$(date +%u)" == "7" ]]; then
-    log "=== Sunday: running weekly deep run ==="
-    run_phase "weekly-deep" "${VAULT_ROOT}/bin/run-weekly.sh"
+    run_phase "workboard-compact" "${VAULT_ROOT}/bin/workboard-compact.sh"
 fi
 
 # This is deliberately the LAST phase. A reader placed at its old position
-# could not see weekly-deep or the final phase set and therefore could still
+# could not see the final phase set and therefore could still
 # print a clean night while later work failed. The brief reads this run's FAIL
 # and SKIP records directly; run-nightly supplies a minimal fallback only when
 # the reader itself is the failed phase.

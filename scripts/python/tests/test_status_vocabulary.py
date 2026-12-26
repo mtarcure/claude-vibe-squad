@@ -101,7 +101,7 @@ class StatusVocabularyTests(unittest.TestCase):
         entry, queue = self._reconcile_response(
             {
                 "status": "in-flight",
-                "specialist": "systems-engineer",
+                "specialist": "build",
                 "to_model": "gpt-codex",
                 "review_model": "none",
                 "mandatory_review": "false",
@@ -123,7 +123,7 @@ class StatusVocabularyTests(unittest.TestCase):
         entry, queue = self._reconcile_response(
             {
                 "status": "in-flight",
-                "specialist": "systems-engineer",
+                "specialist": "build",
                 "to_model": "gpt-codex",
                 "review_model": "claude",
                 "mandatory_review": "true",
@@ -145,7 +145,7 @@ class StatusVocabularyTests(unittest.TestCase):
         entry, queue = self._reconcile_response(
             {
                 "status": "in-flight",
-                "specialist": "systems-engineer",
+                "specialist": "build",
                 "to_model": "gpt-codex",
                 "review_model": "none",
                 "mandatory_review": "false",
@@ -165,7 +165,7 @@ class StatusVocabularyTests(unittest.TestCase):
         entry, queue = self._reconcile_response(
             {
                 "status": "in-flight",
-                "specialist": "systems-engineer",
+                "specialist": "build",
                 "to_model": "gpt-codex",
                 "review_model": "none",
                 "mandatory_review": "false",

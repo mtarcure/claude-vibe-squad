@@ -45,8 +45,8 @@ fi
 # kill an unrelated process. But that left the documented tool unable to resolve a
 # stranded descriptor at all, and on 2026-08-09 the only exit was SIGKILL by hand.
 #
-# reap signals nothing. It admits only `process_not_live` and refuses a `mismatch`,
-# so a recycled PID still stays an operator decision rather than being papered over.
+# reap ends only what is certainly left of that job, and names the rest. It admits only
+# `process_not_live` and refuses a `mismatch`, so a recycled PID stays an operator decision.
 if [[ "$#" -eq 2 && "$1" == "--reap" && "$2" == *.log ]]; then
     exec /usr/bin/python3 "$implementation_root/scripts/python/board_process_truth.py" \
         reap "$VAULT_ROOT" "$2"
@@ -57,7 +57,7 @@ usage: vs-cancel-spawn.sh <exact-log-path>          # cancel a live attempt
        vs-cancel-spawn.sh --reap <exact-log-path>   # clear a dead attempt that left no receipt
 
   cancel  signals an exact, verified live process and refuses if its identity changed.
-  --reap  signals nothing; it terminalises an attempt whose process is already gone.
+  --reap  closes an attempt whose supervisor is already gone, and ends what it left running.
           Use it when cancel refuses with "process identity changed before signal".
 USAGE
 exit 2

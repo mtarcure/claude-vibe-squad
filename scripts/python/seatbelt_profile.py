@@ -155,13 +155,15 @@ DEFAULT_LANE_PATH = os.pathsep.join(
 
 
 CANONICAL_SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
-# Exact builds only. 25E253 at introduction. 26A428 (macOS 27.0) passed the full
+# Exact builds only, and only for strict launches: a normal worker does not run
+# in this sandbox, so a new build must not stop it. 25E253 at introduction. 26A428 (macOS 27.0) passed the full
 # docs/design/2026-09-02-worker-sandbox-scope.md section 4 list on 2026-09-27
-# (qualify_macos_build.py, every lane at the time). Strict (blind) launches stay HELD on
+# (qualify_macos_build.py, every lane at the time). 26B123 (macOS 27.2) passed the
+# same list, all eight items and every lane, on 2026-11-09. Strict (blind) launches stay HELD on
 # every build: lane runtimes need sysctl-read to start, and that grant lets a
 # confined lane read other same-user processes' argv and environment through
 # KERN_PROCARGS2, which a sysctl-name deny did not block.
-KNOWN_MACOS_BUILDS = frozenset({"25E253", "26A428"})
+KNOWN_MACOS_BUILDS = frozenset({"25E253", "26A428", "26B123"})
 # This canary proves only that the pinned sandbox-exec binary still compiles a
 # profile and launches a harmless binary. Enforcement is proven separately by
 # the deny-default effect probes; keeping the compatibility canary permissive
@@ -210,6 +212,7 @@ class _LaneLaunchSelection:
     offline_probe: bool
     broker_relay: bool
     denied_subtrees: tuple[Path, ...]
+    any_macos_build: bool
 
 
 _LANE_LAUNCH_SELECTION: ContextVar[_LaneLaunchSelection | None] = ContextVar(
@@ -224,6 +227,7 @@ def scoped_lane_launch_profile(
     offline_probe: bool = False,
     broker_relay: bool = False,
     denied_subtrees: Iterable[Path] = (),
+    any_macos_build: bool = False,
 ):
     """Add one controller-selected lane's exact grants to one compile call.
 
@@ -247,6 +251,7 @@ def scoped_lane_launch_profile(
             offline_probe=offline_probe,
             broker_relay=broker_relay,
             denied_subtrees=denied,
+            any_macos_build=any_macos_build,
         )
     )
     try:
@@ -319,7 +324,10 @@ def verify_sandbox_compatibility(
     build_reader: Callable[[], str] = _read_macos_build,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> HostCompatibility:
-    """Verify the canonical binary, exact host build, and a harmless canary."""
+    """Verify the canonical binary, exact host build, and a harmless canary.
+
+    A launch scope opened with ``any_macos_build`` skips only the build name.
+    """
 
     candidate = Path(sandbox_exec)
     if platform.system() != "Darwin":
@@ -358,7 +366,10 @@ def verify_sandbox_compatibility(
         raise SandboxCompatibilityError(
             f"cannot read macOS build: {exc}"
         ) from exc
-    if macos_build not in allowed_builds:
+    selection = _LANE_LAUNCH_SELECTION.get()
+    if macos_build not in allowed_builds and not (
+        selection and selection.any_macos_build
+    ):
         raise SandboxCompatibilityError(
             f"unrecognized macOS build {macos_build!r}; refusing sandbox launch"
         )

@@ -1,100 +1,56 @@
-"""A5 mode consolidation: every retired domain-mode capability id still resolves.
-
-Stage-1 is resolve-only — the content/outreach/research/maintenance cards were
-folded into `project/`, and legacy ids must keep dispatching to their canonical
-project home with identical gates. These tests pin that contract.
-"""
+"""The offline inspector may only resolve a card in its own namespace."""
 
 from __future__ import annotations
 
+import hashlib
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-PY = REPO_ROOT / "scripts" / "python"
-if str(PY) not in sys.path:
-    sys.path.insert(0, str(PY))
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts/python"))
 
-from validate_capabilities import CAPABILITY_ALIASES, resolve_capability_alias  # noqa: E402
+from validate_capabilities import CAPABILITY_ALIASES, policy_fixture, resolve_capability_alias  # noqa: E402
 from capability_dispatch import resolve_snapshot  # noqa: E402
 
 
 class TestCapabilityAliasResolution(unittest.TestCase):
-    @unittest.skipUnless((REPO_ROOT / "shared/capabilities/project").exists(), "private input is not published")
-    def test_every_legacy_id_maps_to_an_existing_project_card(self) -> None:
-        for legacy_id, canonical in CAPABILITY_ALIASES.items():
-            with self.subTest(legacy_id=legacy_id):
-                self.assertTrue(
-                    canonical.startswith("project/"),
-                    f"{canonical} is not a project id",
-                )
-                card = REPO_ROOT / "shared" / "capabilities" / f"{canonical}.md"
-                self.assertTrue(card.is_file(), f"{legacy_id} -> {canonical}: {card} missing")
+    def test_no_retired_alias_can_grant_another_capability(self) -> None:
+        self.assertEqual(CAPABILITY_ALIASES, {})
+        for mode, reference in (("retired", "sample"), ("retired", "retired/sample"),
+                                ("modeless", "retired/sample"), ("", "retired/sample")):
+            with self.subTest(mode=mode, reference=reference), self.assertRaises(ValueError):
+                resolve_capability_alias(mode, reference)
 
-    def test_resolver_full_id(self) -> None:
-        self.assertEqual(
-            resolve_capability_alias("content", "content/image"),
-            ("project", "project/image", True),
-        )
+    def test_bare_and_qualified_references_preserve_gates_and_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            registry = root / "shared/registries/skill-tool-registry.tsv"
+            registry.parent.mkdir(parents=True)
+            registry.write_text("name\trecord_kind\n", encoding="utf-8")
+            table = "shared/specialist-runtime-map.tsv"
+            (root / table).write_bytes((ROOT / table).read_bytes())
+            card = root / "shared/capabilities/modeless/sample.md"
+            card.parent.mkdir(parents=True)
+            card.write_text(policy_fixture("sample", "live", "—").replace(
+                "gates: []", "gates: [paid_media, public_release]"), encoding="utf-8")
+            for reference in ("sample", "modeless/sample"):
+                with self.subTest(reference=reference):
+                    self.assertEqual(resolve_capability_alias("modeless", reference),
+                                     ("modeless", reference, False))
+                    snap = resolve_snapshot(root, "modeless", reference)
+                    self.assertEqual(snap["capability_id"], "modeless/sample")
+                    self.assertEqual(snap["capability_card_path"], card.relative_to(root).as_posix())
+                    self.assertEqual(snap["capability_card_sha256"], hashlib.sha256(card.read_bytes()).hexdigest())
+                    self.assertEqual(snap["capability_gates"], ["paid_media", "public_release"])
+                    self.assertEqual(snap["dispatch_decision"], "allow")
 
-    def test_resolver_bare_slug_keyed_by_packet_mode(self) -> None:
-        self.assertEqual(
-            resolve_capability_alias("maintenance", "memory-vault-hygiene"),
-            ("project", "project/memory-vault-hygiene", True),
-        )
-
-    def test_retired_capability_ids_are_not_aliased(self) -> None:
-        # P13.64 roster consolidation retired the study-coaching and personal-
-        # operations roles along with their capability cards. An alias whose
-        # target card no longer exists is worse than no alias: it resolves to a
-        # missing file instead of failing where the packet is authored. Pin the
-        # removal so neither id can be re-added without its card.
-        for retired in ("research/learning-study", "maintenance/personal-operations"):
-            with self.subTest(retired=retired):
-                self.assertNotIn(retired, CAPABILITY_ALIASES)
-
-    def test_resolver_passes_non_legacy_through_unchanged(self) -> None:
-        self.assertEqual(
-            resolve_capability_alias("project", "project/web-app"),
-            ("project", "project/web-app", False),
-        )
-        self.assertEqual(
-            resolve_capability_alias("bounty", "bounty/web-api-saas"),
-            ("bounty", "bounty/web-api-saas", False),
-        )
-
-    def test_resolver_rejects_mode_prefix_mismatch(self) -> None:
-        # A5-review P1: a packet mode that disagrees with the reference's prefix must be
-        # REJECTED, not silently aliased into a different mode.
-        with self.assertRaises(ValueError):
-            resolve_capability_alias("bounty", "content/image")
-        with self.assertRaises(ValueError):
-            resolve_capability_alias("project", "content/image")
-
-    def test_resolver_missing_mode_with_prefixed_reference_still_resolves(self) -> None:
-        # No declared mode + a self-describing prefixed legacy id → resolves by its prefix.
-        self.assertEqual(
-            resolve_capability_alias("", "content/image"),
-            ("project", "project/image", True),
-        )
-
-    @unittest.skipUnless((REPO_ROOT / "shared/capabilities/project").exists(), "private input is not published")
-    def test_snapshot_resolves_legacy_and_preserves_gates(self) -> None:
-        snap = resolve_snapshot(REPO_ROOT, "content", "content/image")
-        self.assertEqual(snap["capability_id"], "project/image")
-        self.assertEqual(snap["capability_card_path"], "shared/capabilities/project/image.md")
-        # Gate re-anchoring keeps the pre-fold gates intact through resolution.
-        self.assertIn("paid_media", snap["capability_gates"])
-        self.assertIn("public_release", snap["capability_gates"])
-
-    @unittest.skipUnless((REPO_ROOT / "shared/capabilities/project").exists(), "private input is not published")
-    def test_every_legacy_id_resolves_via_dispatch(self) -> None:
-        for legacy_id, canonical in CAPABILITY_ALIASES.items():
-            with self.subTest(legacy_id=legacy_id):
-                legacy_mode = legacy_id.split("/", 1)[0]
-                snap = resolve_snapshot(REPO_ROOT, legacy_mode, legacy_id)
-                self.assertEqual(snap["capability_id"], canonical)
+    def test_bad_or_missing_pointer_does_not_resolve(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            for reference in ("../sample", "missing", "other/sample", "modeless/nested/sample"):
+                with self.subTest(reference=reference), self.assertRaises(ValueError):
+                    resolve_snapshot(Path(raw), "modeless", reference)
 
 
 if __name__ == "__main__":

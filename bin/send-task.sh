@@ -8,23 +8,23 @@
 # Required frontmatter in task file:
 #   id: TASK-YYYY-MM-DD-HHMM-<hash>
 #   to_model: gpt-codex | claude | gemini | grok
-#   specialist: <canonical specialist>
-#   source_namespace: coding | security | content | sysmgmt | research | shared
+#   specialist: light | build | media | security
+#   source_namespace: shared
 #   return_artifact: <repo-relative path>  — internal expected_result_path
 #   reviews: none | TASK-YYYY-MM-DD-HHMM-<suffix>
 #   parallel_safe: true | false
 #   direct_lane_work_allowed: true | false
 #
 # Optional frontmatter:
-#   mode: project | bounty | modeless — absent means modeless; empty is invalid
+#   Omit mode. The modeless token is reserved for transport.
 #   write_scope: [path1, path2]     — conflict-checked against active tasks
 #   review_triggers: [blast_radius, adversarial_claim, deciding_measurement, architecture] — reasons for review
 #   mandatory_review: true | false — must agree with review_triggers (default: false)
 #   review_model: <lane> | none    — distinct provider family required for mandatory review
 #   model_override_reason: <explanation> — required when to_model differs from the specialist's primary lane
-#   authorized_delete_paths: [path1, path2] — exact paths for deletion/moves; requires operator_approved: true and project/bounty/modeless
+#   authorized_delete_paths: [path1, dir/] — exact file paths, or a directory with ONE trailing slash (expands to the tracked files under it at the base commit); requires operator_approved: true and a pinned contract
 #   per_task_versioning: true       — rewrites return_artifact to include TASK-ID subdir
-#   memory_aperture: rich|focused|default|cold|pool_blind|none (default: default since 2026-08-17 — an omitted field is no longer blind; say cold/pool_blind/none for that)
+#   memory_aperture: rich|focused|default|cold|pool_blind|none (default: none since 2026-12-23 — workers read no memory unless a packet names an aperture)
 #   memory_focus: <exact note target> — required only for focused
 #
 # Exit codes:
@@ -72,7 +72,6 @@ if [[ "$(git -C "$VAULT_ROOT" rev-parse --git-dir 2>/dev/null)" \
 fi
 TOOLKIT="${SQUAD_CODE_ROOT}/shared/dispatch-toolkit.sh"
 RUNTIME_MAP="${SQUAD_CODE_ROOT}/shared/specialist-runtime-map.tsv"
-CAPABILITY_DISPATCH="${SQUAD_CODE_ROOT}/scripts/python/capability_dispatch.py"
 VERIFICATION_CONTRACT_HELPER="${SQUAD_CODE_ROOT}/scripts/python/verification_contract.py"
 DISPATCH_CONTEXT_BUILDER="${SQUAD_CODE_ROOT}/scripts/python/dispatch_context_builder.py"
 if [[ -f "${VAULT_ROOT}/scripts/python/dispatch_context_builder.py" && ! "${VAULT_ROOT}/scripts/python/dispatch_context_builder.py" -ef "$DISPATCH_CONTEXT_BUILDER" ]]; then
@@ -293,16 +292,8 @@ PYEOF
 }
 
 task_frontmatter_has_field() {
-    local field="$1"
-    TASK_FRONTMATTER_JSON_VALUE="$TASK_FRONTMATTER_JSON" \
-        python3 - "$field" <<'PYEOF'
-import json
-import os
-import sys
-
-snapshot = json.loads(os.environ["TASK_FRONTMATTER_JSON_VALUE"])
-raise SystemExit(0 if sys.argv[1] in snapshot["fields"] else 1)
-PYEOF
+    TASK_FRONTMATTER_JSON_VALUE="$TASK_FRONTMATTER_JSON" python3 -c \
+        'import json,os,sys; sys.exit(sys.argv[1] not in json.loads(os.environ["TASK_FRONTMATTER_JSON_VALUE"])["fields"])' "$1"
 }
 
 # One inline-list parser for every path list a packet may carry (write_scope and
@@ -401,18 +392,8 @@ PYEOF
 }
 
 add_review_trigger() {
-    local trigger="$1"
-    REVIEW_TRIGGERS_JSON_VALUE="$REVIEW_TRIGGERS_JSON" REVIEW_TRIGGER_VALUE="$trigger" \
-        python3 - <<'PYEOF'
-import json
-import os
-
-items = json.loads(os.environ["REVIEW_TRIGGERS_JSON_VALUE"])
-trigger = os.environ["REVIEW_TRIGGER_VALUE"]
-if trigger not in items:
-    items.append(trigger)
-print(json.dumps(items, separators=(",", ":")))
-PYEOF
+    python3 -c 'import json,sys; items, new = json.loads(sys.argv[1]), sys.argv[2]
+print(json.dumps(items + [new] * (new not in items), separators=(",", ":")))' "$REVIEW_TRIGGERS_JSON" "$1"
 }
 
 derive_verification_contract_snapshot() {
@@ -422,24 +403,12 @@ derive_verification_contract_snapshot() {
     admission_json="$(
         TASK_ID_VALUE="$TASK_ID" RUN_ID_VALUE="$RUN_ID" MODE_VALUE="$MODE" \
         RESULT_TYPE_VALUE="$RESULT_TYPE" TO_MODEL_VALUE="$TO_MODEL" \
-        CAPABILITY_SNAPSHOT_VALUE="$CAPABILITY_SNAPSHOT_JSON" \
         AUTHORIZED_DELETE_PATHS_VALUE="$AUTHORIZED_DELETE_PATHS_JSON" \
         MANDATORY_REVIEW_VALUE="$MANDATORY_REVIEW" \
         REVIEW_TRIGGERS_VALUE="$REVIEW_TRIGGERS_JSON" \
         MAP_OPERATOR_GATE_VALUE="$MAP_OPERATOR_GATE" python3 - <<'PYEOF'
 import json
 import os
-
-capability_raw = os.environ.get("CAPABILITY_SNAPSHOT_VALUE", "")
-capability = None
-if capability_raw:
-    snapshot = json.loads(capability_raw)
-    capability = {
-        "id": snapshot.get("capability_id"),
-        "card_sha256": snapshot.get("capability_card_sha256"),
-        "derived_state": snapshot.get("capability_derived_state"),
-        "expected_gates": snapshot.get("capability_gates") or [],
-    }
 
 runtime_raw = os.environ.get("MAP_OPERATOR_GATE_VALUE", "")
 try:
@@ -462,7 +431,7 @@ admission = {
     "result_type": os.environ.get("RESULT_TYPE_VALUE", "") or "normal",
     "to_model": os.environ["TO_MODEL_VALUE"],
     "dispatch_kind": "single",
-    "capability": capability,
+    "capability": None,
     "runtime_map_gates": runtime_gates,
     # The producer half of the derived deliverable-review demand. Before this,
     # the contract hardcoded required=True for every dispatch while
@@ -525,8 +494,7 @@ inject_verification_contract() {
 }
 
 assemble_dispatch_packet() {
-# Build the exact bytes that would be published to the inbox: capability
-# snapshot, verification contract, toolkit block, per-task versioning.
+# Assemble the contract, toolkit and versioned paths exactly as published.
 # Extracted so `--dry-run` can preflight the ASSEMBLED packet rather than the
 # raw one. Checking the raw packet would be worse than useless: it carries no
 # `verification_contract` row yet and none of the injected body, so the
@@ -534,8 +502,7 @@ assemble_dispatch_packet() {
 # that never launches. Body left unindented because it embeds heredocs.
 # Sets ACTUAL_TASK_FILE (and RETURN_ARTIFACT under per_task_versioning).
 # ── ITEM 4: inject toolkit + no-delete rule ───────────────────────────────────
-# shared/dispatch-toolkit.sh emits per-namespace tool/specialist roster AND the
-# hard no-delete rule block. Append to a working copy of the task file.
+# Attach the required worker and deletion rules to a working copy.
 
 WORKING_COPY=$(mktemp "${TASK_FILE%.md}.working.md.XXXXXX")
 cp "$TASK_FILE" "$WORKING_COPY"
@@ -556,71 +523,21 @@ if [[ "$REVIEWS_DECLARATION" == "none" ]]; then
     mv "$ORDINARY_COPY" "$WORKING_COPY"
 fi
 
-if [[ -n "$CAPABILITY_SNAPSHOT_JSON" ]]; then
-    CAPABILITY_CARD_PATH="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["capability_card_path"])' <<<"$CAPABILITY_SNAPSHOT_JSON")"
-    CAPABILITY_GATES="$(python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["capability_gates"], separators=(",",":")))' <<<"$CAPABILITY_SNAPSHOT_JSON")"
-    SNAPSHOT_COPY=$(mktemp "${TASK_FILE%.md}.capability.md.XXXXXX")
-    awk \
-        -v capability_id="$CAPABILITY_ID" \
-        -v capability_path="$CAPABILITY_CARD_PATH" \
-        -v capability_sha="$CAPABILITY_HASH" \
-        -v capability_state="$CAPABILITY_STATE" \
-        -v capability_gates="$CAPABILITY_GATES" '
-        NR == 1 && $0 == "---" { in_frontmatter=1; print; next }
-        in_frontmatter && $0 == "---" && !inserted {
-            print "capability_id: " capability_id
-            print "capability_card_path: " capability_path
-            print "capability_card_sha256: " capability_sha
-            print "capability_derived_state: " capability_state
-            print "capability_gates: " capability_gates
-            inserted=1
-            in_frontmatter=0
-        }
-        { print }
-        END { if (!inserted) exit 42 }
-    ' "$WORKING_COPY" > "$SNAPSHOT_COPY" \
-        || die "failed to inject capability snapshot frontmatter"
-    mv "$SNAPSHOT_COPY" "$WORKING_COPY"
-fi
-
 if [[ -n "$VERIFICATION_CONTRACT_SHA256" ]]; then
     inject_verification_contract
 fi
 
-if [[ -x "$TOOLKIT" ]]; then
-    bash "$TOOLKIT" "$MAILBOX_NAMESPACE" "$TO_MODEL" "$MODE" "$SPECIALIST" >> "$WORKING_COPY"
-    info "Toolkit injected for ${MAILBOX_NAMESPACE}/${TO_MODEL}"
-fi
-
-if [[ -n "$CAPABILITY_SNAPSHOT_JSON" ]]; then
-    cat >> "$WORKING_COPY" <<EOF
-
-## Dispatched Capability Snapshot — immutable completion contract
-
-- Capability ID: \`${CAPABILITY_ID}\`
-- Card SHA-256 at dispatch: \`${CAPABILITY_HASH}\`
-- Validator-derived state at dispatch: \`${CAPABILITY_STATE}\`
-- Gates at dispatch: \`${CAPABILITY_GATES}\`
-
-The active-task registry evaluates this dispatched snapshot, not a later version of the card. Your response envelope MUST echo this exact frontmatter field:
-
-\`\`\`yaml
-capability_card_sha256: ${CAPABILITY_HASH}
-\`\`\`
-
-If the current card changes while this task is running, reconciliation reports that drift separately; it does not silently rewrite this task's contract.
-EOF
-fi
+[[ -f "$TOOLKIT" ]] || die "missing worker rules: $TOOLKIT"
+bash "$TOOLKIT" "$MAILBOX_NAMESPACE" "$TO_MODEL" "$MODE" "$SPECIALIST" >> "$WORKING_COPY" \
+    || die "failed to assemble worker rules for $SPECIALIST"
+info "Toolkit injected for ${MAILBOX_NAMESPACE}/${TO_MODEL}"
 
 if [[ -n "$VERIFICATION_CONTRACT_SHA256" ]]; then
     cat >> "$WORKING_COPY" <<EOF
 
-## Dispatcher-pinned Verification Contract v1
+## Verification contract
 
-- Author family: \`${AUTHOR_FAMILY}\`
-- Contract SHA-256: \`${VERIFICATION_CONTRACT_SHA256}\`
-
-The run manifest MUST echo both \`verification_contract\` and \`verification_contract_sha256\` exactly. These fields are dispatcher-owned and immutable for this task.
+Echo \`verification_contract\` and \`verification_contract_sha256\` from the frontmatter exactly in your run manifest (author family \`${AUTHOR_FAMILY}\`).
 EOF
 fi
 
@@ -683,8 +600,6 @@ ranked_route_selection() {
 
 validate_native_adapter() {
     local model="$1" specialist="$2" adapter agent_name
-    [[ "$specialist" == "none" ]] && return 0
-    [[ "$model" == "none" ]] && return 0
     case "$model" in
         gpt-codex)
             adapter="${VAULT_ROOT}/model-lanes/gpt-codex/.codex/agents/${specialist}.toml"
@@ -906,10 +821,8 @@ if ! $MODE_PRESENT; then
     MODE="modeless"
 fi
 CAPABILITY=$(task_frontmatter_field "capability")
-CAPABILITY_DEGRADATION_ACK=$(task_frontmatter_field "capability_degradation_ack")
 MEMORY_APERTURE=$(task_frontmatter_field "memory_aperture")
 MEMORY_FOCUS=$(task_frontmatter_field "memory_focus")
-CAPABILITY_SNAPSHOT_JSON=""
 CAPABILITY_PRESENT=false
 AUTHOR_FAMILY=""
 VERIFICATION_CONTRACT_JSON=""
@@ -932,6 +845,21 @@ CANONICAL_TASK_ID_PATTERN='^TASK-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}-[A-Za-z0-9]
 if [[ ! "$TASK_ID" =~ $CANONICAL_TASK_ID_PATTERN ]]; then
     die "invalid task id '${TASK_ID}': must match TASK-YYYY-MM-DD-HHMM-<suffix> (alphanumeric/hyphen)"
 fi
+# Mirror dispatch_context_builder.resolve_dispatch_fields before staging, registration
+# or any lookup that might obscure the migration message with a missing file.
+WORK_TYPE_HINT="Use specialist: light, build, media or security and omit mode."
+case "$SPECIALIST" in
+    light|build|media|security) ;;
+    "") die "Task file missing 'specialist' frontmatter. $WORK_TYPE_HINT" ;;
+    *) die "unknown specialist '${SPECIALIST}'. $WORK_TYPE_HINT" ;;
+esac
+if [[ "$MODE" != "modeless" ]]; then
+    if [[ -n "$AUTHORIZED_DELETE_PATHS_RAW" && "$AUTHORIZED_DELETE_PATHS_RAW" != "[]" ]]; then
+        die "authorized_delete_paths requires a contract-bearing packet. $WORK_TYPE_HINT"
+    fi
+    [[ -n "$MODE" ]] || die "task packet has an empty mode field. $WORK_TYPE_HINT"
+    die "unsupported mode '${MODE}'. $WORK_TYPE_HINT"
+fi
 # This must precede every side effect below (mailbox creation, registration and
 # launch). `none` is the deliberate ordinary-work sentinel; only a task id has
 # review-target authority. Packet prose and specialist names never substitute.
@@ -947,7 +875,6 @@ fi
 if [[ "$REVIEWS_DECLARATION" == "$TASK_ID" ]]; then
     die "review task may not target itself: ${TASK_ID}"
 fi
-[[ -z "$SPECIALIST" ]] && die "Task file missing 'specialist' frontmatter: $TASK_FILE"
 [[ -z "$PARALLEL_SAFE" ]] && die "Task file missing 'parallel_safe' frontmatter: $TASK_FILE"
 if [[ -z "$DIRECT_LANE_WORK_ALLOWED" ]]; then
     DIRECT_LANE_WORK_ALLOWED="$LEGACY_LEAD_DIRECT_ALLOWED"
@@ -958,7 +885,7 @@ fi
 # cross-packet provenance field is the inert, fixed-width swarm_spec_sha256 pin.
 for RESERVED_DISPATCH_FIELD in \
     capability_id capability_card_path capability_card_sha256 \
-    capability_derived_state capability_gates \
+    capability_derived_state capability_gates capability_snapshot capability_state \
     author_family verification_contract verification_contract_sha256 \
     dispatch_kind swarm_parent_id swarm_spec swarm_role swarm_member_result \
     swarm_diff_path fanout_parent_id fanout_member_id panel_id panel_mode \
@@ -972,39 +899,10 @@ if [[ -n "$SWARM_SPEC_SHA256" && ! "$SWARM_SPEC_SHA256" =~ ^[0-9a-f]{64}$ ]]; th
     die "swarm_spec_sha256 must be a lowercase SHA-256 digest"
 fi
 if $CAPABILITY_PRESENT && [[ -z "$CAPABILITY" ]]; then
-    die "task packet carries an empty capability field; use a valid slug or 'none'"
+    die "task packet carries an empty capability field; omit it or use 'none'"
+elif $CAPABILITY_PRESENT && [[ "$CAPABILITY" != "none" ]]; then
+    die "modeless dispatch cannot carry a capability card"
 fi
-# A5 mode consolidation (10 → 2): resolve a legacy domain-mode capability id
-# (content/outreach/research/maintenance) to its canonical folded project id up
-# front, so a retired-mode packet dispatches through the project lifecycle with
-# its re-anchored gates intact. capability_dispatch.py resolves too, so this is
-# fail-open: on any resolver error the originals are kept and the callee still
-# canonicalizes. The single source of truth is validate_capabilities.CAPABILITY_ALIASES.
-if $CAPABILITY_PRESENT && [[ -n "$CAPABILITY" && "$CAPABILITY" != "none" ]]; then
-    CAP_ALIAS_LINE="$(
-        VAULT_ROOT="$VAULT_ROOT" ALIAS_MODE="$MODE" ALIAS_CAP="$CAPABILITY" python3 - <<'PYEOF' 2>/dev/null || true
-import os, sys
-sys.path.insert(0, os.path.join(os.environ["VAULT_ROOT"], "scripts", "python"))
-try:
-    from validate_capabilities import resolve_capability_alias
-    mode, ref, aliased = resolve_capability_alias(
-        os.environ.get("ALIAS_MODE", ""), os.environ.get("ALIAS_CAP", "")
-    )
-    if aliased:
-        print(f"{mode}\t{ref}")
-except Exception:
-    pass
-PYEOF
-    )"
-    if [[ -n "$CAP_ALIAS_LINE" ]]; then
-        CANON_MODE="${CAP_ALIAS_LINE%%$'\t'*}"
-        CANON_CAP="${CAP_ALIAS_LINE#*$'\t'}"
-        info "legacy capability id resolved: mode=${MODE} capability=${CAPABILITY} -> mode=${CANON_MODE} capability=${CANON_CAP}"
-        MODE="$CANON_MODE"
-        CAPABILITY="$CANON_CAP"
-    fi
-fi
-
 # Temporary bridge: older prepared packets may still carry to_lead,
 # owning_lead, or primary_runtime. New packets use model-lane fields and let
 # this dispatcher choose the one board mailbox independently of role location.
@@ -1042,20 +940,14 @@ fi
 [[ -z "$SOURCE_NAMESPACE" ]] && die "Task file missing 'source_namespace' frontmatter: $TASK_FILE"
 
 case "$TO_MODEL" in
-    gpt-codex|claude|gemini|grok|none) ;;
-    *) die "invalid to_model '${TO_MODEL}'. Expected gpt-codex|claude|gemini|grok|none." ;;
+    gpt-codex|claude|gemini|grok) ;;
+    *) die "invalid to_model '${TO_MODEL}'. Expected gpt-codex|claude|gemini|grok." ;;
 esac
 case "$REVIEW_MODEL" in
     gpt-codex|claude|gemini|grok|none) ;;
     *) die "invalid review_model '${REVIEW_MODEL}'. Expected gpt-codex|claude|gemini|grok|none." ;;
 esac
-# Legacy modes remain warnings here; the contract/launch boundary decides.
-case "$MODE" in
-    bounty|project|modeless) ;;
-    "") printf 'WARNING: task packet has an empty mode field; expected bounty|project|modeless. No verification contract will be derived and the launch will fail.\n' >&2 ;;
-    *) printf 'WARNING: mode %s is not bounty|project|modeless. If no verification contract is derived, the launch fails with a misleading "missing verification_contract" error.\n' "$MODE" >&2 ;;
-esac
-[[ -n "$MEMORY_APERTURE" ]] || MEMORY_APERTURE="default" # validation-only mirror of resolve_memory_aperture() in scripts/python/dispatch_context_builder.py; pinned by scripts/python/tests/test_dispatch_memory_default.py
+[[ -n "$MEMORY_APERTURE" ]] || MEMORY_APERTURE="none" # validation-only mirror of resolve_memory_aperture() in scripts/python/dispatch_context_builder.py; pinned by scripts/python/tests/test_dispatch_memory_default.py
 case "$MEMORY_APERTURE" in
     rich|focused|default|cold|pool_blind|none) ;;
     *) die "invalid memory_aperture '${MEMORY_APERTURE}'" ;;
@@ -1108,26 +1000,10 @@ if [[ "$MANDATORY_REVIEW" == "true" ]]; then
     [[ "$REVIEW_MODEL" != "$TO_MODEL" ]] \
         || die "mandatory_review:true requires review_model to differ from to_model"
 fi
-if [[ "$REVIEW_CLASS" == "security-finding" ]]; then
-    [[ "$MANDATORY_REVIEW" == "true" ]] \
-        || die "review_class: security-finding requires mandatory_review:true"
-    [[ "$REVIEW_MODEL" != "none" && "$REVIEW_MODEL" != "$TO_MODEL" ]] \
-        || die "review_class: security-finding requires a distinct review_model lane"
-elif [[ "$REVIEW_CLASS" == "factual" ]]; then
-    [[ "$MANDATORY_REVIEW" == "true" ]] \
-        || die "review_class: factual requires mandatory_review:true"
-    [[ "$REVIEW_MODEL" != "none" && "$REVIEW_MODEL" != "$TO_MODEL" ]] \
-        || die "review_class: factual requires a distinct review_model lane"
-fi
-
-
-if [[ "$SPECIALIST" == "none" && "$DIRECT_LANE_WORK_ALLOWED" != "true" ]]; then
-    die "specialist:none requires direct_lane_work_allowed:true with an explicit body rationale"
-fi
-
 if ! WRITE_SCOPE_JSON="$(parse_inline_path_list "$WRITE_SCOPE_RAW" write_scope 2>&1)"; then
     die "invalid write_scope: ${WRITE_SCOPE_JSON}"
 fi
+refuse_spaces_between_paths WRITE_SCOPE "$WRITE_SCOPE_JSON"
 
 # Normalize retired per-namespace response declarations before registry
 # admission; the trusted context builder also normalizes the worker packet.
@@ -1191,6 +1067,7 @@ if ! AUTHORIZED_DELETE_PATHS_JSON="$(
 )"; then
     die "invalid authorized_delete_paths: ${AUTHORIZED_DELETE_PATHS_JSON}"
 fi
+refuse_spaces_between_paths AUTHORIZED_DELETE_PATHS "$AUTHORIZED_DELETE_PATHS_JSON"
 
 # Resolve one binding fact: an explicit field wins by presence; otherwise a
 # detailed phase is derived. The canonical validator rejects free-form phases,
@@ -1201,40 +1078,35 @@ if ! PLAN_ITEM_IDS_JSON="$(parse_inline_path_list "$PLAN_ITEM_IDS_RAW" plan_item
     die "invalid plan_item_ids: ${PLAN_ITEM_IDS_JSON}"
 fi
 
-if [[ "$SPECIALIST" != "none" ]]; then
-    if ! {
-        find "$VAULT_ROOT/departments" -path "*/specialists/${SPECIALIST}.md" -type f -print -quit
-        find "$VAULT_ROOT/shared/specialists" -maxdepth 1 -name "${SPECIALIST}.md" -type f -print -quit 2>/dev/null
-    } | grep -q .; then
-        die "unknown specialist '${SPECIALIST}'. Use chrono/SPECIALIST-INDEX.md and canonical markdown names."
+[[ -f "$VAULT_ROOT/shared/specialists/${SPECIALIST}.md" ]] \
+    || die "missing work type brief shared/specialists/${SPECIALIST}.md"
+
+# Runtime-map columns: source_namespace=2 safety_level=4 primary_lane=7
+MAP_MODEL="$(map_field "$SPECIALIST" 7 || true)"
+[[ "$MAP_MODEL" == "codex" ]] && MAP_MODEL="gpt-codex"
+MAP_BACKUP="$(map_field "$SPECIALIST" 9 || true)"
+[[ "$MAP_BACKUP" == "codex" ]] && MAP_BACKUP="gpt-codex"
+[[ -n "$MAP_BACKUP" ]] || MAP_BACKUP="none"
+MAP_OPERATOR_GATE="$(map_field "$SPECIALIST" 21 || true)"
+[[ -n "$MAP_OPERATOR_GATE" ]] || die "specialist '${SPECIALIST}' has no operator_gate in shared/specialist-runtime-map.tsv"
+MAP_NAMESPACE="$(map_field "$SPECIALIST" 2 || true)"
+MAP_SAFETY="$(map_field "$SPECIALIST" 4 || true)"
+
+[[ -z "$MAP_MODEL" ]] && die "specialist '${SPECIALIST}' is missing from shared/specialist-runtime-map.tsv"
+[[ -z "$MAP_SAFETY" ]] && die "specialist '${SPECIALIST}' has no safety_level in shared/specialist-runtime-map.tsv"
+ROUTE_RANKING="$(ranked_route_selection "$SPECIALIST" "$TO_MODEL" || true)"
+
+if [[ "$TO_MODEL" != "$MAP_MODEL" ]]; then
+    # Match preflight's unquoting of the trimmed scalar before rejecting placeholder reasons.
+    override_reason="$MODEL_OVERRIDE_REASON"
+    if [[ "$override_reason" == \"*\" || "$override_reason" == \'*\' ]]; then
+        override_reason="${override_reason:1:${#override_reason}-2}"
     fi
-
-    # New 28-col schema (2026-07-13): source_namespace=2 safety_level=4 primary_lane=7
-    MAP_MODEL="$(map_field "$SPECIALIST" 7 || true)"
-    [[ "$MAP_MODEL" == "codex" ]] && MAP_MODEL="gpt-codex"
-    MAP_BACKUP="$(map_field "$SPECIALIST" 9 || true)"
-    [[ "$MAP_BACKUP" == "codex" ]] && MAP_BACKUP="gpt-codex"
-    [[ -n "$MAP_BACKUP" ]] || MAP_BACKUP="none"
-    MAP_OPERATOR_GATE="$(map_field "$SPECIALIST" 21 || true)"
-    [[ -n "$MAP_OPERATOR_GATE" ]] || die "specialist '${SPECIALIST}' has no operator_gate in shared/specialist-runtime-map.tsv"
-    MAP_NAMESPACE="$(map_field "$SPECIALIST" 2 || true)"
-    MAP_SAFETY="$(map_field "$SPECIALIST" 4 || true)"
-
-    [[ -z "$MAP_MODEL" ]] && die "specialist '${SPECIALIST}' is missing from shared/specialist-runtime-map.tsv"
-    [[ -z "$MAP_SAFETY" ]] && die "specialist '${SPECIALIST}' has no safety_level in shared/specialist-runtime-map.tsv"
-    ROUTE_RANKING="$(ranked_route_selection "$SPECIALIST" "$TO_MODEL" || true)"
-
-    if [[ "$TO_MODEL" != "$MAP_MODEL" ]]; then
-        # Match preflight's unquoting of the trimmed scalar before rejecting placeholder reasons.
-        override_reason="$MODEL_OVERRIDE_REASON"
-        if [[ "$override_reason" == \"*\" || "$override_reason" == \'*\' ]]; then
-            override_reason="${override_reason:1:${#override_reason}-2}"
-        fi
-        if [[ "$override_reason" =~ ^[[:space:]]*([Nn][Oo][Nn][Ee])?[[:space:]]*$ ]]; then
-            die "unsafe model override for '${SPECIALIST}': to_model=${TO_MODEL}, map=${MAP_MODEL}. Add a non-placeholder model_override_reason (empty or none is not a reason)."
-        fi
-        # Preflight owns the Unicode/content rule so the two gates cannot drift.
-        if ! MODEL_OVERRIDE_REASON_VALUE="$MODEL_OVERRIDE_REASON" python3 - "$DISPATCH_PREFLIGHT" <<'PYEOF'
+    if [[ "$override_reason" =~ ^[[:space:]]*([Nn][Oo][Nn][Ee])?[[:space:]]*$ ]]; then
+        die "unsafe model override for '${SPECIALIST}': to_model=${TO_MODEL}, map=${MAP_MODEL}. Add a non-placeholder model_override_reason (empty or none is not a reason)."
+    fi
+    # Preflight owns the Unicode/content rule so the two gates cannot drift.
+    if ! MODEL_OVERRIDE_REASON_VALUE="$MODEL_OVERRIDE_REASON" python3 - "$DISPATCH_PREFLIGHT" <<'PYEOF'
 import os
 from pathlib import Path
 import sys
@@ -1244,46 +1116,45 @@ from dispatch_preflight import has_explanatory_override_reason
 
 raise SystemExit(0 if has_explanatory_override_reason(os.environ["MODEL_OVERRIDE_REASON_VALUE"]) else 1)
 PYEOF
-        then
-            die "unsafe model override for '${SPECIALIST}': to_model=${TO_MODEL}, map=${MAP_MODEL}. Add an explanatory model_override_reason (punctuation-only or a disguised placeholder is not a reason)."
-        fi
+    then
+        die "unsafe model override for '${SPECIALIST}': to_model=${TO_MODEL}, map=${MAP_MODEL}. Add an explanatory model_override_reason (punctuation-only or a disguised placeholder is not a reason)."
     fi
-    # A sanctioned override may intentionally target the mapped backup. There
-    # is then no distinct cross-family hop left, so degrade to backup:none.
-    [[ "$TO_MODEL" == "$MAP_BACKUP" ]] && MAP_BACKUP="none"
-    if [[ "$SOURCE_NAMESPACE" != "$MAP_NAMESPACE" && "$MAP_NAMESPACE" != "shared" ]]; then
-        die "source_namespace '${SOURCE_NAMESPACE}' does not match model map (${MAP_NAMESPACE})"
-    fi
-    if [[ "$MANDATORY_REVIEW" == "true" ]]; then
-        info "cross-family review required by ${REVIEW_TRIGGERS_JSON}: ${SPECIALIST} (${TO_MODEL}) will stay review-required until a ${REVIEW_MODEL} review response lands."
+fi
+# A sanctioned override may intentionally target the mapped backup. There
+# is then no distinct cross-family hop left, so degrade to backup:none.
+[[ "$TO_MODEL" == "$MAP_BACKUP" ]] && MAP_BACKUP="none"
+if [[ "$MAP_NAMESPACE" != "shared" || "$SOURCE_NAMESPACE" != "$MAP_NAMESPACE" ]]; then
+    die "source_namespace '${SOURCE_NAMESPACE}' does not match model map (${MAP_NAMESPACE})"
+fi
+if [[ "$MANDATORY_REVIEW" == "true" ]]; then
+    info "cross-family review required by ${REVIEW_TRIGGERS_JSON}: ${SPECIALIST} (${TO_MODEL}) will stay review-required until a ${REVIEW_MODEL} review response lands."
+fi
+
+# Prepared packets must pass the same profile registry and override-reason
+# checks as the builder, before any staging or host admission.
+if task_frontmatter_has_field "route_profile"; then
+    if ! ROUTE_PROFILE_ERROR="$(python3 - "$DISPATCH_CONTEXT_BUILDER" "$VAULT_ROOT" "$TASK_FILE" 2>&1 <<'PYEOF'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from dispatch_context_builder import DispatchContextError, MODEL_TO_LANE, _runtime_row, _unquote, packet_profile_id, parse_task_packet
+
+try:
+    root = Path(sys.argv[2])
+    fields, _ = parse_task_packet(Path(sys.argv[3]))
+    packet_profile_id(root, _runtime_row(root, _unquote(fields.get("specialist", ""))),
+                      MODEL_TO_LANE[_unquote(fields.get("to_model", ""))], fields)
+except DispatchContextError as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(1)
+PYEOF
+    )"; then
+        die "invalid route_profile: ${ROUTE_PROFILE_ERROR}"
     fi
 fi
 
 validate_native_adapter "$TO_MODEL" "$SPECIALIST"
-
-if $CAPABILITY_PRESENT && [[ "$CAPABILITY" != "none" ]]; then
-    [[ -f "$CAPABILITY_DISPATCH" ]] \
-        || die "missing capability dispatch validator: ${CAPABILITY_DISPATCH}"
-    if ! CAPABILITY_SNAPSHOT_JSON="$(
-        python3 "$CAPABILITY_DISPATCH" \
-            --root "$VAULT_ROOT" \
-            --mode "$MODE" \
-            --capability "$CAPABILITY" \
-            --ack "$CAPABILITY_DEGRADATION_ACK"
-    )"; then
-        die "task capability pointer is invalid"
-    fi
-    CAPABILITY_DECISION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["dispatch_decision"])' <<<"$CAPABILITY_SNAPSHOT_JSON")"
-    CAPABILITY_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["capability_id"])' <<<"$CAPABILITY_SNAPSHOT_JSON")"
-    CAPABILITY_STATE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["capability_derived_state"])' <<<"$CAPABILITY_SNAPSHOT_JSON")"
-    CAPABILITY_HASH="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["capability_card_sha256"])' <<<"$CAPABILITY_SNAPSHOT_JSON")"
-    if [[ "$CAPABILITY_DECISION" == "hold" ]]; then
-        CAPABILITY_HOLD_REASON="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hold_reason"])' <<<"$CAPABILITY_SNAPSHOT_JSON")"
-        echo "WARNING: capability dispatch HOLD: ${CAPABILITY_HOLD_REASON}" >&2
-        die "typed capability degradation acknowledgement required"
-    fi
-    info "Capability snapshot: id=${CAPABILITY_ID} state=${CAPABILITY_STATE} sha256=${CAPABILITY_HASH}"
-fi
 
 validate_task_capabilities "$TASK_FILE" "$TO_MODEL" \
     || die "task references unavailable or unverified live capability"
@@ -1359,13 +1230,13 @@ message = "predispatch notice: `return_artifact` is always promoted; another wri
 print(message + f"{len(extra)} undeclared write_scope path(s) will NOT be promoted: " + ", ".join(extra) + ". Sweep the attempt worktree before settling this task.")
 PYWARN
 }
-# Warn before low disk produces unrelated toolchain failures.
+# Warn before low disk pauses new work.
 warn_low_disk() {
     local free_mb
     free_mb=$(df -Pm "$VAULT_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')
     [[ "$free_mb" =~ ^[0-9]+$ ]] || return 0   # fail-open: unreadable df never blocks a dispatch
-    if (( free_mb < 2048 )); then
-        printf 'predispatch notice: only %s MB free on the volume holding %s. Toolchains that link binaries (go test, forge, cargo) fail silently below ~2 GB and the lane will report UNDETERMINED for an unrelated reason. Reclaim before dispatching.\n' \
+    if (( free_mb < 40960 )); then
+        printf 'predispatch notice: only %s MB free on the volume holding %s. Cleaning runs below 40 GB; new work pauses below 25 GB (host admission waits, then refuses) until space is freed.\n' \
             "$free_mb" "$VAULT_ROOT"
     fi
 }
@@ -1374,15 +1245,11 @@ warn_low_disk
 validate_unpromoted_write_scope \
     || die "dispatch refused: undeclared git-ignored write_scope would be silently unpromotable"
 
-if [[ "$MODE" == "project" || "$MODE" == "bounty" || "$MODE" == "modeless" ]]; then
-    derive_verification_contract_snapshot
-    info "Verification contract: version=verification-contract/v1 sha256=${VERIFICATION_CONTRACT_SHA256}"
-    if [[ "$AUTHORIZED_DELETE_PATHS_JSON" != "[]" ]]; then
-        info "Deletion authorization pinned into the contract: ${AUTHORIZED_DELETE_PATHS_JSON}"
-    fi
-elif [[ "$AUTHORIZED_DELETE_PATHS_JSON" != "[]" ]]; then
-    # Without a derived contract deletion approval cannot bind; refuse rather than drop it.
-    die "authorized_delete_paths requires a contract-bearing packet (mode: project, bounty, or modeless); got mode='${MODE}'"
+# Every admitted packet must bind its review and deletion authority.
+derive_verification_contract_snapshot
+info "Verification contract: version=verification-contract/v1 sha256=${VERIFICATION_CONTRACT_SHA256}"
+if [[ "$AUTHORIZED_DELETE_PATHS_JSON" != "[]" ]]; then
+    info "Deletion authorization pinned into the contract: ${AUTHORIZED_DELETE_PATHS_JSON}"
 fi
 
 DEPARTMENTS_ROOT="${VAULT_ROOT}/departments"
@@ -1473,27 +1340,27 @@ if $DRY_RUN; then
 fi
 
 # ── ITEM 5: write_scope conflict detection ────────────────────────────────────
-# Parse write_scope (YAML inline list or empty). Scan active-tasks.json for
-# any in-flight task claiming an overlapping path. Refuse dispatch on conflict.
-# Brief authors who leave write_scope: [] skip conflict check (no scope declared).
-
+# Match registration by canonical checkout. A null or absent root means the squad.
+WORK_REPO_ROOT=""
+if [[ "$TASK_FRONTMATTER_JSON" == *'"work_repo"'* && "$WRITE_SCOPE_JSON" != "[]" ]]; then
+    WORK_REPO_ROOT="$(TASK_FIELDS="$TASK_FRONTMATTER_JSON" python3 - "$SQUAD_CODE_ROOT" "$VAULT_ROOT" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "scripts/python"))
+from dispatch_context_builder import resolve_work_repo
+binding = resolve_work_repo(Path(sys.argv[2]), json.loads(os.environ["TASK_FIELDS"])["fields"])
+print(binding[0] if binding else "")
+PYEOF
+    )" || die "write_scope check failed: cannot resolve work_repo"
+fi
 if [[ -f "$ACTIVE_REGISTRY" ]]; then
     info "Reconciling active-task registry with landed responses..."
     "${VAULT_ROOT}/bin/registry-reconciler.sh" \
         || echo "WARNING: Active-task registry reconciliation failed (non-blocking)" >&2
 fi
-
 if [[ "$WRITE_SCOPE_JSON" != "[]" ]]; then
-    # Without the authoritative registry, absence of conflicts is normally
-    # unmeasured -- but a checkout that has NEVER dispatched has no descriptors
-    # either, and there an absent registry genuinely measures zero in-flight
-    # tasks. Refusing that case would deadlock the first dispatch on a fresh
-    # clone, which a public release creates by the hundred.
+    # A missing registry is safe only on a checkout with no prior dispatches.
     if [[ ! -f "$ACTIVE_REGISTRY" ]]; then
-        # Derive the descriptor directory from the registry's OWN location
-        # rather than from VAULT_ROOT: the two always live side by side, and
-        # this guard must not inherit the root-resolution fragility it exists
-        # to compensate for.
         registry_dir="$(dirname -- "$ACTIVE_REGISTRY")"
         if [[ -d "${registry_dir}/board-dispatch" ]] \
            && compgen -G "${registry_dir}/board-dispatch/*.json" >/dev/null; then
@@ -1504,11 +1371,10 @@ if [[ "$WRITE_SCOPE_JSON" != "[]" ]]; then
     fi
     info "Checking write_scope for conflicts..."
     if ! CONFLICT_RESULT=$(
+        WORK_REPO_ROOT_VALUE="${WORK_REPO_ROOT:-}" \
         WRITE_SCOPE_JSON_VALUE="$WRITE_SCOPE_JSON" \
-        python3 - "$ACTIVE_REGISTRY" "$TASK_ID" <<'PYEOF'
-import json
-import os
-import sys
+        python3 - "$ACTIVE_REGISTRY" <<'PYEOF'
+import json, os, sys
 
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
@@ -1521,14 +1387,15 @@ if not isinstance(registry, dict):
     sys.exit(2)
 
 scope_paths = json.loads(os.environ["WRITE_SCOPE_JSON_VALUE"])
-task_id = sys.argv[2]
-
+work_root = os.environ["WORK_REPO_ROOT_VALUE"] or None
 conflicts = []
 for active_id, active in registry.items():
     if not isinstance(active, dict):
         print(f"registry schema invalid: task {active_id} must be an object")
         sys.exit(2)
     if active.get("status") != "in-flight":
+        continue
+    if active.get("work_repo_root") != work_root:
         continue
     active_scopes = active.get("write_scope", [])
     if not isinstance(active_scopes, list) or any(not isinstance(p, str) for p in active_scopes):
@@ -1626,7 +1493,6 @@ if REGISTRY_ENTRY_JSON="$(
     DIRECT_LANE_WORK_ALLOWED_VALUE="$DIRECT_LANE_WORK_ALLOWED" \
     RETURN_ARTIFACT_VALUE="$RETURN_ARTIFACT" \
     SWARM_SPEC_SHA256_VALUE="$SWARM_SPEC_SHA256" \
-    CAPABILITY_SNAPSHOT_VALUE="$CAPABILITY_SNAPSHOT_JSON" \
     AUTHOR_FAMILY_VALUE="$AUTHOR_FAMILY" VERIFICATION_CONTRACT_VALUE="$VERIFICATION_CONTRACT_JSON" \
     VERIFICATION_CONTRACT_SHA256_VALUE="$VERIFICATION_CONTRACT_SHA256" \
     TASK_FRONTMATTER_JSON_VALUE="$TASK_FRONTMATTER_JSON" \
@@ -1695,18 +1561,6 @@ entry = {
 }
 if spec_pin := os.environ.get("SWARM_SPEC_SHA256_VALUE", ""):
     entry["swarm_spec_sha256"] = spec_pin
-snapshot_raw = os.environ.get("CAPABILITY_SNAPSHOT_VALUE", "")
-if snapshot_raw:
-    snapshot = json.loads(snapshot_raw)
-    for key in (
-        "capability_id",
-        "capability_card_path",
-        "capability_card_sha256",
-        "capability_derived_state",
-        "capability_gates",
-        "capability_degradation_ack",
-    ):
-        entry[key] = snapshot[key]
 contract_raw = os.environ.get("VERIFICATION_CONTRACT_VALUE", "")
 if contract_raw:
     entry["author_family"] = os.environ["AUTHOR_FAMILY_VALUE"]
@@ -1942,7 +1796,13 @@ PYEOF
 
 echo "✓ Dispatched ${TASK_ID} → ${TO_MODEL}/${SPECIALIST} (unified ${MAILBOX_NAMESPACE} mailbox)"
 
-# Print the watcher command required by sessions without a board alert.
+# The board's own notice wakes Chrono's window. Every other session has to look for itself.
+# shellcheck source=../shared/chrono-pane.sh disable=SC1091
+if [[ -n "${TMUX_PANE:-}" ]] && source "${VAULT_ROOT}/shared/chrono-pane.sh" 2>/dev/null \
+    && chrono_pane_has_coordinator "${TMUX_PANE}" 2>/dev/null; then
+    echo "  The board wakes you when it ends: attach no watcher."
+    return 0
+fi
 cat <<WATCHER
   ATTACH A WATCHER — this session gets no board alert when the lane lands:
     OUT=${VAULT_ROOT}/departments/${MAILBOX_NAMESPACE}/outbox/${TASK_ID}-response.md

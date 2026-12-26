@@ -117,10 +117,11 @@ class InflightBoundTests(unittest.TestCase):
         captured = log.read_text(encoding="utf-8") if log.exists() else ""
         return result, captured.splitlines()
 
-    def test_the_default_dispatches_and_terminates(self) -> None:
-        """The baseline: unset knob, every response captured, no hang."""
-        _result, dispatched = self._run(None, dispatches=4)
-        self.assertEqual(len(dispatched), 4, dispatched)
+    def test_the_default_is_off(self) -> None:
+        """v3 switches the note-taker off: an unset knob dispatches nothing."""
+        result, dispatched = self._run(None, dispatches=4)
+        self.assertEqual(dispatched, [], "unset must dispatch nothing")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_an_explicit_bound_dispatches_and_terminates(self) -> None:
         _result, dispatched = self._run("2", dispatches=6)
@@ -138,26 +139,26 @@ class InflightBoundTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_malformed_value_falls_back_loudly_instead_of_hanging(self) -> None:
-        """A typo must not switch memory capture off, and must not hang.
+        """A typo must not hang, and must not switch the note-taker ON.
 
         `[[ -ge ]]` reads an unparseable operand as 0, so `bogus` hit the
-        same infinite loop `0` did. The safe direction for a malformed
-        throttle is "keep capturing under the default", said out loud.
+        same infinite loop `0` did. The default is now off, so the safe
+        direction for a malformed throttle is "stay off", said out loud.
         """
         result, dispatched = self._run("bogus", dispatches=4)
-        self.assertEqual(len(dispatched), 4, "a typo must not disable capture")
+        self.assertEqual(dispatched, [], "a typo must not turn capture on")
         self.assertIn("CHRONO_AUTOCAPTURE_MAX_INFLIGHT", result.stderr)
         self.assertIn("bogus", result.stderr)
 
     def test_a_negative_value_falls_back_loudly_instead_of_hanging(self) -> None:
         result, dispatched = self._run("-1", dispatches=4)
-        self.assertEqual(len(dispatched), 4, dispatched)
+        self.assertEqual(dispatched, [], dispatched)
         self.assertIn("CHRONO_AUTOCAPTURE_MAX_INFLIGHT", result.stderr)
 
     def test_an_empty_value_falls_back_to_the_default(self) -> None:
-        """`FOO=` is `${FOO:-8}`'s default case, not a malformed one."""
+        """`FOO=` is `${FOO:-0}`'s default case, not a malformed one."""
         result, dispatched = self._run("", dispatches=4)
-        self.assertEqual(len(dispatched), 4, dispatched)
+        self.assertEqual(dispatched, [], dispatched)
         self.assertNotIn("is not a whole number", result.stderr)
 
     def test_the_watcher_still_calls_this_function(self) -> None:

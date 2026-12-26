@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate or check thin native adapters for every ranked route of a specialist."""
+"""Generate or check the native adapters for one or more work types."""
 
 from __future__ import annotations
 
@@ -15,22 +15,17 @@ sys.path.insert(0, str(REPO / "scripts" / "python"))
 from lane_adapter_registry import (  # noqa: E402
     AdapterValidationError,
     render_grok_prompt,
-    render_adapter as render_registry_adapter,
-    upsert_capability_projection,
+    ROUTE_FIELDS,
+    _runtime_rows,
+    _target,
+    canonical_brief,
+    render_adapter,
     validate_adapter_file,
 )
-from specialist_capability_source import atomic_write_text  # noqa: E402
+from specialist_capability_source import LANES, WORK_TYPES, atomic_write_text  # noqa: E402
 
 
-RUNTIME_MAP = REPO / "shared" / "specialist-runtime-map.tsv"
 PROFILE_REGISTRY = REPO / "shared" / "registries" / "profiles.tsv"
-ROUTE_FIELDS = (
-    "primary_lane",
-    "backup_lane",
-    "escalate_lane",
-    "review_lane",
-    "throughput_lane",
-)
 
 
 def normalize_lane(lane: str) -> str:
@@ -112,13 +107,6 @@ def adapter_model_pin(text: str) -> str:
     return pins[0] if len(pins) == 1 else ""
 
 
-def canonical_brief(row: dict[str, str]) -> Path:
-    namespace = row["source_namespace"]
-    if namespace == "shared":
-        return Path("shared") / "specialists" / f"{row['specialist']}.md"
-    return Path("departments") / namespace / "specialists" / f"{row['specialist']}.md"
-
-
 def ranked_lanes(row: dict[str, str]) -> list[str]:
     lanes: list[str] = []
     for field in ROUTE_FIELDS:
@@ -129,25 +117,6 @@ def ranked_lanes(row: dict[str, str]) -> list[str]:
         if lane not in lanes:
             lanes.append(lane)
     return lanes
-
-
-def target_for(lane: str, specialist: str) -> Path:
-    targets = {
-        "claude": REPO / "model-lanes" / "claude" / ".claude" / "agents" / f"{specialist}.md",
-        "gpt-codex": REPO / "model-lanes" / "gpt-codex" / ".codex" / "agents" / f"{specialist}.toml",
-        "gemini": REPO / "model-lanes" / "gemini" / ".gemini" / "agents" / f"{specialist}.md",
-        "grok": REPO / "model-lanes" / "grok" / ".grok" / "agents" / f"{specialist}.yaml",
-    }
-    return targets[lane]
-
-
-def render(lane: str, row: dict[str, str]) -> str:
-    return render_registry_adapter(REPO, lane, row["specialist"])
-
-
-def load_rows() -> dict[str, dict[str, str]]:
-    with RUNTIME_MAP.open(newline="", encoding="utf-8") as handle:
-        return {row["specialist"]: row for row in csv.DictReader(handle, delimiter="\t")}
 
 
 def register_yaml_specialist(lane: str, specialist: str) -> None:
@@ -177,7 +146,7 @@ def adapter_is_valid(
         return False, ["missing"]
     try:
         validate_adapter_file(REPO, lane, target)
-    except AdapterValidationError as exc:
+    except (AdapterValidationError, ValueError) as exc:
         return False, [str(exc)]
     if lane == "grok":
         profile_id, expected_model = routed_profile_model(lane, row, profiles)
@@ -194,23 +163,29 @@ def adapter_is_valid(
         )
         if registration not in main:
             return False, [f"{lane}-main-registration-missing"]
+        prompt = REPO / "model-lanes/grok/.grok/prompts" / f"{row['specialist']}.md"
+        if prompt.read_bytes() != render_grok_prompt(REPO, row["specialist"]).encode():
+            return False, ["stale-grok-prompt"]
+    expected = render_adapter(REPO, lane, row["specialist"])
+    if target.read_bytes() != pin_routed_model(lane, row, profiles, expected).encode():
+        return False, ["stale-generated-adapter"]
     return True, []
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Check ranked-route adapter coverage, or create missing thin adapters."
+        description="Check work type adapters or regenerate them from the capability source."
     )
-    parser.add_argument("specialists", nargs="+", help="canonical specialist IDs")
-    parser.add_argument("--write", action="store_true", help="create missing adapters")
+    parser.add_argument("specialists", nargs="+", choices=WORK_TYPES, help="work types")
+    parser.add_argument("--write", action="store_true", help="regenerate adapters")
     parser.add_argument(
         "--lane",
-        choices=("gpt-codex", "claude", "gemini", "grok"),
+        choices=LANES,
         help="limit generation/checking to one ranked lane",
     )
     args = parser.parse_args()
 
-    rows = load_rows()
+    rows = _runtime_rows(REPO)
     profiles = load_profiles()
     failed = False
     for specialist in args.specialists:
@@ -224,18 +199,15 @@ def main() -> int:
             print(json.dumps({"specialist": specialist, "status": "canonical-brief-missing"}))
             failed = True
             continue
-        for lane in ranked_lanes(row):
+        lanes = ranked_lanes(row)
+        if set(lanes) != set(LANES):
+            raise AdapterValidationError(f"{specialist}: expected a route for each lane")
+        for lane in lanes:
             if args.lane and lane != args.lane:
                 continue
-            target = target_for(lane, specialist)
+            target = _target(REPO, lane, specialist)
             if args.write:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.is_file():
-                    updated = upsert_capability_projection(
-                        REPO, lane, specialist, target.read_text(encoding="utf-8")
-                    )
-                else:
-                    updated = render(lane, row)
+                updated = render_adapter(REPO, lane, specialist)
                 updated = pin_routed_model(lane, row, profiles, updated)
                 if not target.is_file() or target.read_text(encoding="utf-8") != updated:
                     atomic_write_text(target, updated)
@@ -264,4 +236,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError) as exc:
+        sys.exit(f"adapter generation failed: {exc}")

@@ -8,8 +8,8 @@ set -uo pipefail
 source "$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/.." && pwd -P)/shared/repo-root.sh"
 # shellcheck source=doctor-log-home.sh disable=SC1091
 source "${VAULT_ROOT}/bin/doctor-log-home.sh" || exit $?
-DATE="$(date -u +%Y-%m-%d)"
-DAY_OF_WEEK="$(date -u +%A)"
+DATE="${MORNING_BRIEF_DATE:-${DATE:-$(date -u +%Y-%m-%d)}}"
+DAY_OF_WEEK="${MORNING_BRIEF_DAY_OF_WEEK:-${DAY_OF_WEEK:-$(LC_ALL=C date -u +%A)}}"
 BRIEF="${VAULT_ROOT}/_state/morning-briefs/${DATE}.md"
 DAILY_LOG="${VAULT_ROOT}/_state/nightly-failures/${DATE}.log"
 
@@ -53,33 +53,14 @@ fi
 # Pull info from earlier phase logs
 DOCTOR_SUMMARY="${CHRONO_DOCTOR_LOG_DIR}/${DATE}-summary.json"
 DOCTOR_REPORT="${CHRONO_DOCTOR_LOG_DIR}/${DATE}.md"
-# The dream journal is written by the separate chrono repo (~/chrono, via
-# `chrono dream run` at 05:00), which publishes into the vault under chrono/:
-# the machine log is chrono/_state/dream-logs/<date>.log and the readable
-# markdown view is chrono/dreams/<date>.md. This pointed at
-# ${VAULT_ROOT}/_state/dream-logs/<date>.md -- wrong path segment and wrong
-# extension -- so the brief silently showed no dream insight from the day the
-# dream system moved. The stale in-repo _state/dream-logs/ stops at 2026-06-26,
-# which dates the break. Fall back to the old path so an older vault still renders.
-#
-# 2026-08-16: the path segment was fixed above but the ROOT was not. "the vault"
-# is CHRONO_VAULT_ROOT (~/Obsidian-Chrono), not VAULT_ROOT (this repo). Measured:
-# ${CHRONO_VAULT_ROOT}/chrono/dreams holds 182 entries incl. today's, while
-# ${VAULT_ROOT}/chrono/dreams holds 0 -- so every brief since the move printed
-# "(no dream pass yet)" while the pass was running nightly and being discarded.
-# run-nightly.sh:55 exports CHRONO_VAULT_ROOT with a default, so this is safe
-# under launchd, which passes only PATH.
-DREAM_LOG="${CHRONO_VAULT_ROOT}/chrono/dreams/${DATE}.md"
-if [[ ! -f "${DREAM_LOG}" && -f "${VAULT_ROOT}/_state/dream-logs/${DATE}.md" ]]; then
-    DREAM_LOG="${VAULT_ROOT}/_state/dream-logs/${DATE}.md"
-fi
-
 # Compute simple stats
 ISSUES_COUNT=0
 WARNINGS_COUNT=0
 HEALTHY_COUNT=0
 UNKNOWN_COUNT=0
 SKIPPED_COUNT=0
+DAILY_CHECK_RAN=false
+DAILY_CHECK_LIST=""
 ISSUES_LIST=""
 WARNINGS_LIST=""
 UNKNOWNS_LIST=""
@@ -91,6 +72,8 @@ if [[ -f "${DOCTOR_SUMMARY}" ]]; then
         HEALTHY_COUNT=$(jq -r '.healthy_count // 0' "${DOCTOR_SUMMARY}" 2>/dev/null || echo 0)
         UNKNOWN_COUNT=$(jq -r '.unknown_count // 0' "${DOCTOR_SUMMARY}" 2>/dev/null || echo 0)
         SKIPPED_COUNT=$(jq -r '.skipped_count // 0' "${DOCTOR_SUMMARY}" 2>/dev/null || echo 0)
+        DAILY_CHECK_RAN=$(jq -r '.daily_check_ran // false' "${DOCTOR_SUMMARY}" 2>/dev/null || echo false)
+        DAILY_CHECK_LIST=$(jq -r '.daily_check[]? | "- " + .' "${DOCTOR_SUMMARY}" 2>/dev/null || echo "")
         ISSUES_LIST=$(jq -r '.issues[]? | "- 🔔 " + .' "${DOCTOR_SUMMARY}" 2>/dev/null || echo "")
         WARNINGS_LIST=$(jq -r '.warnings[]? | "- ⚠️ " + .' "${DOCTOR_SUMMARY}" 2>/dev/null || echo "")
         UNKNOWNS_LIST=$(jq -r '.unknowns[]? | "- ? COULD NOT RUN: " + .' "${DOCTOR_SUMMARY}" 2>/dev/null || echo "")
@@ -115,6 +98,17 @@ elif [[ "${NIGHTLY_STARTED}" -eq 1 ]]; then
     echo "🟢 **NIGHTLY CLEAN** — every scheduled maintenance phase ran successfully." >> "${BRIEF}"
 else
     echo "🔴 **NIGHTLY NOT RUN** — no nightly start was recorded for ${DATE}." >> "${BRIEF}"
+fi
+echo "" >> "${BRIEF}"
+
+# Daily check: problems only, worst first (built by doctor --deep, never more than 8 lines).
+echo "## Daily check — problems only" >> "${BRIEF}"
+if [[ "${DAILY_CHECK_RAN}" != "true" ]]; then
+    echo "? The daily check did not run last night (the doctor ran in fast mode or the check failed), so this is not a clean bill." >> "${BRIEF}"
+elif [[ -z "${DAILY_CHECK_LIST}" ]]; then
+    echo "✓ Nothing to report." >> "${BRIEF}"
+else
+    echo "${DAILY_CHECK_LIST}" >> "${BRIEF}"
 fi
 echo "" >> "${BRIEF}"
 
@@ -153,26 +147,6 @@ if [[ "${ISSUES_COUNT}" -gt 0 ]] || [[ "${WARNINGS_COUNT}" -gt 0 ]] \
 fi
 echo "" >> "${BRIEF}"
 
-# Dream insights — surface gemini's notable patterns + reviewer verdict
-echo "## 💭 Dream insights" >> "${BRIEF}"
-if [[ -f "${DREAM_LOG}" ]]; then
-    # Pull the journaler's "Notable Patterns" section (3-5 bullets)
-    awk '
-        /^## Notable Patterns/ { in_section=1; next }
-        in_section && /^## / { exit }
-        in_section { print }
-    ' "${DREAM_LOG}" | head -10 >> "${BRIEF}"
-    # Pull reviewer verdict
-    verdict=$(awk '/^## Verdict/ {getline; print; exit}' "${DREAM_LOG}" | head -1)
-    if [[ -n "${verdict}" ]]; then
-        echo "" >> "${BRIEF}"
-        echo "*Reviewer verdict: ${verdict} — see [full dream log](../dream-logs/${DATE}.md)*" >> "${BRIEF}"
-    fi
-else
-    echo "*(no dream pass yet)*" >> "${BRIEF}"
-fi
-echo "" >> "${BRIEF}"
-
 # Active modes section (read from chrono/current.md or each namespace current.md)
 echo "## 🔵 Active modes" >> "${BRIEF}"
 active_count=0
@@ -191,6 +165,17 @@ if [[ ${active_count} -eq 0 ]]; then
     echo "*(none - all model lanes idle)*" >> "${BRIEF}"
 fi
 echo "" >> "${BRIEF}"
+
+# The owner's own section, when this install has one. The file prints Markdown and
+# stays out of the public tree (tools/export/policy/path-policy.json). It runs as a
+# child process, so a fault in it costs one line and never the brief.
+PRIVATE_SECTION="${MORNING_BRIEF_PRIVATE_SECTION:-${VAULT_ROOT}/shared/registries/private/morning-brief.sh}"
+if [[ -f "${PRIVATE_SECTION}" ]]; then
+    if ! VAULT_ROOT="${VAULT_ROOT}" DATE="${DATE}" DAY_OF_WEEK="${DAY_OF_WEEK}" \
+        /bin/bash "${PRIVATE_SECTION}" >> "${BRIEF}"; then
+        printf '%s\n\n' "- The private section of this brief failed; see the nightly log." >> "${BRIEF}"
+    fi
+fi
 
 # Suggestions
 echo "## Suggestions" >> "${BRIEF}"

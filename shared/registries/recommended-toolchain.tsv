@@ -146,7 +146,6 @@ arxiv_search	tool	research	—	—
 async-scraper-pipeline	skill	research	—	—
 beautifulsoup	tool	research	—	—
 binary-doc-to-markdown	skill	research	—	—
-bot-evasion-loop	skill	research	—	—
 browser-scrape-pipeline	skill	research	—	—
 chrono-dedup	tool	research	—	—
 chrono-recon	tool	research	—	—
@@ -172,7 +171,6 @@ nvd-osv-calibration	skill	research	—	—
 openai-docs	skill	research	—	—
 osint-platform-audit	skill	research	—	—
 pdfplumber	tool	research	—	—
-playwright-stealth-config	skill	research	—	—
 preserve-outliers	skill	research	—	—
 prior_art_check	tool	research	—	—
 program-fit-check	skill	research	—	—

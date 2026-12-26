@@ -2,9 +2,10 @@
 """Board-native dashboard renderer: dynamic spawn cards + completed-history rail.
 
 Consumes the vs-board-snapshot.py stream (@SPAWN/@SUMMARY/@DONE/@DEFECT) and renders:
-  * one card per LIVE spawn (0..N) — crew avatar motif + character + specialist +
-    model badge + one-line task summary + elapsed timer; a card exists ONLY while
-    its spawn is live (no idle/persistent boxes),
+  * a header counting running jobs and questions waiting for the owner,
+  * one card per LIVE spawn (0..N) — the lane's drawing + work type + model
+    badge + one-line task summary + elapsed timer; a card exists ONLY while its
+    spawn is live (no idle/persistent boxes),
   * a rainbow border that sweeps one step per refresh on cards dispatched at the
     top effort tier (registry effort `max`, or an `ultra` flag),
   * the dispatched effort beside the model, and a warning row when the spawn's log
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 
 _VAULT_ROOT_ENV = os.environ.get("VAULT_ROOT")
@@ -43,7 +45,7 @@ LANE_BADGE = {
     "gemini": "gemini", "grok": "grok",
 }
 # A recognizable emoji beside the model name, and a lane accent colour (256-colour).
-MODEL_EMOJI = {"codex": "🤖", "claude": "✴️", "gemini": "♊", "grok": "⚡"}
+MODEL_EMOJI = {"codex": "💻", "claude": "✴️", "gemini": "♊", "grok": "⚡"}
 LANE_COLOR = {"codex": 78, "claude": 170, "gemini": 39, "grok": 208}
 CARD_W = 27  # inner width of a card (avatar 13 + gap 1 + info 13); 2 cols in a 61w pane
 
@@ -142,13 +144,15 @@ def _snapshot_lines():
     return proc.stdout.splitlines(), None
 
 
-AVATAR_W = 13  # a "terminal bust" frame is 13 cols x 6 rows
+AVATAR_W = 13  # card art is 13 columns by 6 rows
 
 
-def _card_meta(specialist):
-    """(character, motif, tagline, active_frame_lines) from the .card file."""
-    path = CARDS / f"{specialist}.card"
-    name, motif, tagline = specialist, "•", ""
+def _card_meta(lane):
+    """(name, motif, tagline, active_frame_lines, short_name) from the lane's
+    .card file. A lane without a card shows its plain name."""
+    lane = LANE_BADGE.get(lane, lane)
+    path = CARDS / f"{lane}.card"
+    name, motif, tagline, short = lane, "•", "", ""
     frame, section = [], None
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -164,7 +168,9 @@ def _card_meta(specialist):
                 frame.append(line)
             elif section is None:
                 if line.startswith("name:"):
-                    name = line.split(":", 1)[1].strip() or specialist
+                    name = line.split(":", 1)[1].strip() or lane
+                elif line.startswith("short:"):
+                    short = line.split(":", 1)[1].strip()
                 elif line.startswith("motif:"):
                     motif = line.split(":", 1)[1].strip() or "•"
                 elif line.startswith("tagline:"):
@@ -176,7 +182,7 @@ def _card_meta(specialist):
     frame = [_fit_art(row, AVATAR_W) for row in frame[:6]]
     while len(frame) < 6:
         frame.append(" " * AVATAR_W)
-    return name, motif, tagline, frame
+    return name, motif, tagline, frame, short or name
 
 
 def _elapsed(started):
@@ -215,10 +221,8 @@ def _dwidth(text):
 def _fit_art(row, width):
     """Exactly `width` display cells of avatar art, whitespace intact.
 
-    Cut and padded by CELLS, not characters: 53 of 73 crew cards have an emoji in
-    a 13-character row, which made that row 14 or 15 cells, so whenever the info
-    beside it filled its column the card's right edge stepped out by one. Cutting
-    from the right drops trailing blanks before any art."""
+    A wide glyph can occupy two cells. Cutting from the right drops trailing
+    blanks before any art."""
     out = ""
     for ch in row:
         if _dwidth(out + ch) > width:
@@ -670,16 +674,16 @@ def _top_rule(cw, label):
 
 
 def _render_card(spawn, cw, phase=0):
-    """Avatar-forward card scaled to inner width `cw`: 6-row crew bust on the left with
+    """Worker card scaled to inner width `cw`: six rows of art on the left with
     short info beside it (name, lane, model, elapsed, dispatched-at, activity), then
-    full-width specialist / tagline / 2-line summary rows.
+    full-width work type / tagline / 2-line summary rows.
 
     A top-tier spawn (see _is_top_tier) gets a ✦ MAX label in its top rule and, when
     colour is available, a rainbow sweep around the border whose `phase` advances
     every frame. Only the border glyphs change: the body, and every other card, is
     byte-identical to what it renders without the cue."""
-    name, motif, tagline, avatar = _card_meta(spawn["specialist"])
     lane = spawn["lane"]
+    name, motif, tagline, avatar, short = _card_meta(lane)
     badge = LANE_BADGE.get(lane, lane)
     color = LANE_COLOR.get(badge, 250)
     memoji = MODEL_EMOJI.get(badge, "•")
@@ -696,7 +700,7 @@ def _render_card(spawn, cw, phase=0):
         idle_s = -1
     activity = _activity_line(idle_s, _process_alive(spawn.get("pid")), iw)
     info = [
-        _sgr(_fit(f"{motif} {name}", iw), 1),                 # character
+        _sgr(_fit(_first_fitting([f"{motif} {name}", f"{motif} {short}"], iw), iw), 1),  # label
         _fg(_fit(f"{memoji} {badge}", iw), color, 1),         # lane
         _sgr(_model_label(model, spawn.get("effort"), iw), 2),  # dispatched model · effort
         _fg(_fit(f"⏱ {timer}", iw), 227),                    # elapsed
@@ -707,7 +711,7 @@ def _render_card(spawn, cw, phase=0):
     s1, s2 = _wrap2("› " + (spawn.get("summary") or spawn["task_id"]), cw)
     body = [_pad(edge(avatar[i]) + " " + info[i], cw) for i in range(6)]
     body.append(_pad(_fg(_fit(spawn["specialist"], cw), 45), cw))
-    # What the log says the model really did outranks the character's tagline, so
+    # What the log says the model really did outranks the card's tagline, so
     # the warning takes that row and the card keeps its height.
     warning = _truth_line(spawn.get("truth"), _selected_model(spawn), cw)
     if warning:
@@ -738,6 +742,59 @@ def _render_card(spawn, cw, phase=0):
 
 
 CARD_H = 12  # rows per rendered card (must match _render_card output length)
+
+
+# One open question to the owner. The status bar counts the same lines in
+# bin/vs-needs-you-segment.sh; test_the_waiting_count_agrees_with_the_status_bar
+# keeps the two rules equal.
+_QUESTION_RE = re.compile(
+    r"-\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|\+00:00))"
+    r"\s*\|([^|]+)\|([^|]+)"
+)
+
+
+def _waiting_for_owner():
+    """How many questions Chrono is waiting on the owner to answer."""
+    try:
+        text = (VAULT / "_state" / "chrono" / "awaiting-operator.md").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    count = 0
+    for line in text.splitlines():
+        match = _QUESTION_RE.fullmatch(line.strip())
+        if not match or not all(field.strip() for field in match.groups()[1:]):
+            continue
+        try:
+            datetime.fromisoformat(match[1].replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        count += 1
+    return count
+
+
+def _board_head(running, cap, error, defects, width, hidden=0):
+    """Jobs running, questions waiting for the owner, the time.
+
+    Chrono sits in the window beside the board. `hidden` counts the running
+    jobs whose cards do not fit. A process defect gets its own rows below."""
+    utc = time.strftime("%H:%M:%S UTC", time.gmtime())
+    if hidden:
+        utc = _first_fitting([f"{utc} · {hidden} not shown", f"{hidden} not shown"], width)
+    utc = _fg(utc, 214 if hidden else 245)
+    # "0 running" would be a measurement; after a failed read nothing was measured.
+    jobs = "board unreadable" if error is not None else (
+        f"{running} running" + (f" / {cap}" if cap != "?" else ""))
+    waiting = _waiting_for_owner()
+    asks = _first_fitting([f"◆ {waiting} waiting for you", f"◆ {waiting} waiting"] if waiting
+                          else ["nothing waiting for you", "none waiting"], width - _dwidth(jobs) - 3)
+    jobs = _fg(jobs, 203 if error is not None else 78 if running else 245)
+    asks = _fg(asks, 213, 1) if waiting else _fg(asks, 240)
+    notes = []
+    if defects:
+        text = f"{WARN} {len(defects)} process defect(s): {defects[0]}"
+        notes = [_fg(line, 203) for line in _wrap2(text, WIDTH) if line]
+    return [_dcenter(row, width) for row in (f"{jobs} {_fg('·', 240)} {asks}", utc)] + notes
 
 
 def _layout(width, n):
@@ -813,13 +870,14 @@ _CLOCKS = "◴◵◶◷"    # quadrant clocks — rotate through the sequence
 _CLOCKS2 = "◐◓◑◒"   # half-disc dials — a second, slower ring
 
 
-def _idle_state(width, cap):
+IDLE_MIN_H = 16  # the hourglass and its labels need this many rows
+
+
+def _idle_state(width, cap, H):
     """A Chrono time-field that scales to the pane: a big draining hourglass centred
     in the canvas, orbited by rings of spinning clock dials (each glyph rotates by the
-    wall clock), sparkles, and the Chrono label + live UTC clock. Fills VS_DASH_HEIGHT."""
+    wall clock), sparkles, and the Chrono label + live UTC clock. Fills `H` rows."""
     t = int(time.time())
-    height = int(os.environ.get("VS_DASH_HEIGHT", "26") or "26")
-    H = max(16, height - 3)                 # leave room for the collapsed history
     grid = [[" "] * width for _ in range(H)]
     cr, cc = H // 2, width // 2
 
@@ -861,8 +919,9 @@ def _idle_state(width, cap):
             if 0 <= r < H and 0 <= c0 + k < width:
                 grid[r][c0 + k] = ch
     base = ht + len(hg) + 1
-    overlay("C H R O N O", base)
-    overlay("awaiting dispatch" + (f"   ·   {cap} slots ready" if cap != "?" else ""), base + 1)
+    overlay("No workers running", base)
+    if cap != "?":
+        overlay(f"{cap} slots free", base + 1)
     overlay(time.strftime("%H:%M:%S UTC", time.gmtime(t)), base + 2)
 
     out = []
@@ -890,7 +949,7 @@ def _idle_state(width, cap):
 
 def _failure_state(width, reason):
     """The board could not be read. Deliberately unlike _idle_state: no
-    hourglass, no "awaiting dispatch", no clock -- because the failure this
+    hourglass, no "No workers running", no clock -- because the failure this
     guards is a blind dashboard wearing the calm face of a quiet squad. The
     reason travels into the pane, since the operator is looking at the pane and
     not at the loop's stderr. A box, not a canvas: unlike _idle_state this does
@@ -927,8 +986,10 @@ def _history_rail(done, width, open_, limit):
     if not total:
         return [""], None
     caret = "▾" if open_ else "▸"
-    hint = "" if open_ else _sgr("  double-click to expand", 2)
-    header = _fg(f"{caret} recent spawns ({total})", 245) + hint
+    header = _fg(f"{caret} recent spawns ({total})", 245)
+    hint = _sgr("  double-click to expand", 2)
+    if not open_ and _dwidth(header + hint) <= width:  # a wrapped line would scroll the pane
+        header += hint
     block = ["", header]
     if open_:
         for entry in done[:limit]:
@@ -972,8 +1033,8 @@ SWARM_STATUS = Path(os.environ.get("VS_SWARM_STATUS", "/tmp/vs-swarm.status"))
 
 
 def _write_swarm_status(active, snapshot_error=None):
-    """Write the tmux status-bar segment: a coloured tag per dispatched specialist
-    (character name, lane colour) — like the 'chrono' tag but for the live swarm.
+    """Write the tmux status-bar segment: a coloured tag per running job (card label
+    and work type, lane colour) — like the 'chrono' tag but for the live swarm.
 
     A failed read must not post the "idle" tag: the status bar is the
     at-a-glance signal, so a blind dashboard reporting idle there is the same
@@ -987,9 +1048,9 @@ def _write_swarm_status(active, snapshot_error=None):
             return
         tags = []
         for spawn in active[:4]:
-            name, _motif, _tag, _frame = _card_meta(spawn["specialist"])
+            short = _card_meta(spawn["lane"])[4]
             color = LANE_COLOR.get(LANE_BADGE.get(spawn["lane"], spawn["lane"]), 250)
-            tags.append(f"#[fg=colour{color},bold] {name} #[default]")
+            tags.append(f"#[fg=colour{color},bold] {short} · {_fit(spawn['specialist'], 12)} #[default]")
         if len(active) > 4:
             tags.append(f"#[fg=colour240]+{len(active) - 4}#[default]")
         SWARM_STATUS.write_text(" ".join(tags))
@@ -1026,53 +1087,52 @@ def main():
 
     _attach_profiles(active)  # which cards were dispatched at the top effort tier
     _attach_model_truth(active)  # which cards silently fell back to another model
-    _write_swarm_status(active, snapshot_error)  # tmux status-bar specialist tag(s)
-    lines = []
-    n = len(active)
+    _write_swarm_status(active, snapshot_error)  # tmux status-bar tag(s), one per job
     cap = os.environ.get("VS_DASH_CAPACITY", "?")
-    utc = time.strftime("%H:%M:%S UTC", time.gmtime())
-    title = _sgr("◢ VIBE SQUAD · SPECIALIST SWARM ◣", 1, 38, 5, 45)
-    if snapshot_error is not None:
-        # "0 dispatched" would be a measurement; nothing was measured.
-        cnt = _fg("board unreadable", 203)
-        capstr = ""
-    else:
-        cnt = _fg(f"{n} dispatched", 78 if n else 245)
-        capstr = _fg(f" / {cap}", 245) if cap != "?" else ""
-    status = f"{cnt}{capstr}   {_fg('·', 240)}   {_fg(utc, 245)}"
-    if defects:
-        status += "   " + _fg(f"⚠ {len(defects)} process defect(s): {defects[0]}", 203)
-    lines.append(_dcenter(title, WIDTH))
-    lines.append(_dcenter(status, WIDTH))
-    lines.append("")
+    height = int(os.environ.get("VS_DASH_HEIGHT", "0") or "0")  # 0: no pane, no limit
+    # Collapsible history dropdown: short tail when cards are live, longer when idle.
+    block, hdr_rel = _history_rail(done, WIDTH, _history_open(), 5 if active else 14)
 
-    header_rows = 3  # title, status, blank — the grid starts on row 3
+    cols, cw = 1, CARD_W
+    body, shown = [], active
+    phase = NOW * RAINBOW_SPEED  # one wheel step per frame; the loop paints 1/s
+    draw = lambda spawns: _grid([_render_card(s, cw, phase) for s in spawns], cols)
     if snapshot_error is not None:
-        cols, cw = 1, CARD_W
-        lines.extend(_failure_state(WIDTH, snapshot_error))
+        body = _failure_state(WIDTH, snapshot_error)
     elif active:
         cols, cw = _layout(WIDTH, len(active))
-        phase = NOW * RAINBOW_SPEED  # one wheel step per frame; the loop paints 1/s
-        lines.extend(_grid([_render_card(s, cw, phase) for s in active], cols))
-    else:
-        cols, cw = 1, CARD_W
-        lines.extend(_idle_state(WIDTH, cap))
-
-    # Collapsible history dropdown: short tail when cards are live, longer when idle.
-    hist_limit = 5 if active else 14
-    hist_start = len(lines)
-    block, hdr_rel = _history_rail(done, WIDTH, _history_open(), hist_limit)
+        body = draw(active)
+    head = lambda hidden=0: _board_head(len(active), cap, snapshot_error, defects, WIDTH, hidden)
+    lines = head()
+    if height and active and len(lines) + len(body) + len(block) > height:
+        # Too tall: the spacer goes, then the oldest cards. The newest jobs and the
+        # recent line stay, and the head says how many are not shown.
+        block, hdr_rel = block[1:], 0 if done else None
+        fit = max(0, height - len(lines) - len(block)) // CARD_H * cols
+        if fit < len(active):
+            shown = active[len(active) - fit:]
+            body = draw(shown)
+            lines = head(len(active) - fit)
+    header_rows = len(lines)  # the grid starts here
+    if not active and not body:
+        canvas = (height or 26) - header_rows - len(block)
+        # Too little room (a tiny pane, or the history is open): no hourglass.
+        if not height or canvas >= IDLE_MIN_H:
+            body = _idle_state(WIDTH, cap, max(IDLE_MIN_H, canvas))
+    lines.extend(body)
+    hist_row = (len(lines) + hdr_rel) if hdr_rel is not None else None
     lines.extend(block)
-    hist_row = (hist_start + hdr_rel) if hdr_rel is not None else None
-    _write_hitmap(active, header_rows, cols, cw, hist_row, WIDTH)
+    _write_hitmap(shown, header_rows, cols, cw, hist_row, WIDTH)
     if os.environ.get("VS_DASH_INPLACE") == "1":
         # Home the cursor, erase each line to EOL, clear below — repaint in place with
         # no full-screen clear (that's what blinks). Pad to the pane height so a shorter
         # frame overwrites a taller previous one.
-        height = int(os.environ.get("VS_DASH_HEIGHT", "0") or "0")
-        while height and len(lines) < height - 1:
+        while height and len(lines) < height:
             lines.append("")
-        sys.stdout.write("\033[H" + "".join(ln + "\033[K\n" for ln in lines) + "\033[J")
+        if height:
+            del lines[height:]  # a pane too small even for this: keep the head
+        # No newline after the last row: there it would scroll the head off the top.
+        sys.stdout.write("\033[H" + "\n".join(ln + "\033[K" for ln in lines) + "\033[J")
     else:
         sys.stdout.write("\n".join(lines) + "\n")
 

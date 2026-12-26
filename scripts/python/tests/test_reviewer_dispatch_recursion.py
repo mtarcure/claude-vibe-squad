@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
-"""Review is packet-triggered and must not demand a review OF a review.
+"""A read-only review must never demand a review of its own.
 
-``safety_level`` is a role quality floor, while ``review_triggers`` describes
-the change.  These tests keep those axes independent: high-safety roles with an
-empty trigger list are admitted, a declared trigger requires an anti-affinity
-reviewer, and read-only reviews require typed evidence for terminal settlement.
-The reviewer fixtures span both author families so a genuine
-cross-family review has an eligible landing role.
-
-The dispatch tests drive the real ``bin/send-task.sh`` with ``--dry-run``:
-trigger validation and anti-affinity run long before any mailbox, registry, or
-model-CLI side effect, so these assert on behaviour without touching state.
+Every work type can review another job. A security implementation always needs
+a second opinion, even when it declares no trigger. The same type can review
+a held job without recursion. Terminal settlement still needs typed evidence.
 """
 
 from __future__ import annotations
@@ -54,23 +47,18 @@ REMOVED_SAFETY_GATE = "requires mandatory_review:true"
 DRY_RUN_ADMITTED = 2
 DIE = 1
 
-# specialist -> (mapped primary lane, a source_namespace send-task accepts for
-# it).  Using each role's MAPPED lane keeps the packets free of a
-# model_override_reason, so trigger handling is isolated from routing checks.
+# Review eligibility comes from the packet. The runtime map selects a
+# primary lane for each kind and permits a cross-family override.
 VERDICT_ROLES = {
-    "code-reviewer": ("gpt-codex", "coding"),
-    "security-analyst": ("gpt-codex", "security"),
-    # skeptic lives in the `shared` namespace, which has no mailbox of its own;
-    # send-task lets a shared-mapped specialist route through any real mailbox.
-    "skeptic": ("claude", "shared"),
+    "build": ("gpt-codex", "shared"),
+    "security": ("gpt-codex", "shared"),
+    "light": ("gemini", "shared"),
+    "media": ("gemini", "shared"),
 }
-# Keep both high- and medium-safety verdict roles in the fixture. Their dispatch
-# behavior must now be identical when the packet carries no trigger.
-HIGH_SAFETY_VERDICT_ROLES = frozenset({"code-reviewer", "security-analyst"})
-MEDIUM_SAFETY_VERDICT_ROLES = frozenset({"skeptic"})
-# A high-safety role that is NOT a verdict producer: the control proving role
-# safety alone no longer creates review work.
-HIGH_SAFETY_IMPLEMENTER = ("content-verifier", "gemini", "content")
+HIGH_SAFETY_VERDICT_ROLES = frozenset({"security"})
+MEDIUM_SAFETY_VERDICT_ROLES = frozenset({"build", "media"})
+LOW_SAFETY_VERDICT_ROLES = frozenset({"light"})
+HIGH_SAFETY_IMPLEMENTER = ("security", "gpt-codex", "shared")
 REVIEW_TARGET = "TASK-2026-07-26-0099-held"
 
 
@@ -116,14 +104,16 @@ def packet(
     fields = {
         "id": task_id,
         "to_model": to_model,
+        "model_override_reason": "Exercise both reviewer families.",
         "specialist": specialist,
         "source_namespace": source_namespace,
-        "mode": "project",
-        "run_id": "PROJ-BOARD-HARDENING-2026-07-26",
+        "risk": "[]",
+        "run_id": "REVIEW-RECURSION",
         "result_type": "normal",
         "write_scope": write_scope,
         "evidence_outputs": evidence_outputs_for(write_scope),
         "read_scope": "[]",
+        "operator_approved": "true",
         "parallel_safe": "true",
         "direct_lane_work_allowed": "false",
         "mandatory_review": mandatory_review,
@@ -141,47 +131,33 @@ def packet(
 class VerdictRoleSetTests(unittest.TestCase):
     """Reviewer fixtures cover both families; only typed evidence grants exemption."""
 
-    def test_skeptic_is_a_verdict_role(self) -> None:
-        self.assertIn("skeptic", VERDICT_ROLES)
-
-    def test_skeptic_maps_to_a_medium_safety_claude_judgment_role(self) -> None:
-        # The medium-safety judgment role remains a cross-family reviewer;
-        # safety level supplies no evidence for terminal settlement.
-        fields = map_row("skeptic")
-        self.assertEqual(fields[2], "judgment", msg="capability_class")
-        self.assertEqual(fields[3], "medium", msg="safety_level")
-        self.assertEqual(fields[6], "claude", msg="primary_lane")
+    def test_every_kind_can_review(self) -> None:
+        self.assertEqual(set(VERDICT_ROLES), {"light", "build", "media", "security"})
 
     def test_the_verdict_partition_matches_the_runtime_map(self) -> None:
-        """The safety controls must track the TSV rather than a stale snapshot."""
-        self.assertEqual(
-            HIGH_SAFETY_VERDICT_ROLES | MEDIUM_SAFETY_VERDICT_ROLES,
-            set(VERDICT_ROLES),
-            msg="every verdict role must sit in exactly one safety partition",
-        )
-        for specialist in sorted(VERDICT_ROLES):
-            with self.subTest(specialist=specialist):
-                expected = (
-                    "high" if specialist in HIGH_SAFETY_VERDICT_ROLES else "medium"
-                )
-                self.assertEqual(map_row(specialist)[3], expected, msg="safety_level")
+        levels = {
+            "high": HIGH_SAFETY_VERDICT_ROLES,
+            "medium": MEDIUM_SAFETY_VERDICT_ROLES,
+            "low": LOW_SAFETY_VERDICT_ROLES,
+        }
+        self.assertCountEqual([name for names in levels.values() for name in names], VERDICT_ROLES)
+        for level, names in levels.items():
+            for name in names:
+                with self.subTest(specialist=name):
+                    row = map_row(name)
+                    self.assertEqual(row[3], level)
+                    lane = "gpt-codex" if row[6] == "codex" else row[6]
+                    self.assertEqual((lane, row[1]), VERDICT_ROLES[name])
 
-    def test_the_set_spans_both_review_families(self) -> None:
-        """Anti-affinity needs a verdict role on EITHER side of the hop.
-
-        With only codex-mapped roles a codex-authored task had no read-only
-        reviewer it could legally route to.
-        """
-        families = set()
+    def test_each_kind_spans_both_review_families(self) -> None:
         for specialist in VERDICT_ROLES:
-            lane = map_row(specialist)[6]
-            lane = "gpt-codex" if lane == "codex" else lane
-            families.add(LANE_AUTHOR_FAMILY[lane])
-        self.assertGreaterEqual(
-            len(families), 2, msg=f"verdict roles are single-family: {families}"
-        )
-        self.assertIn("anthropic", families)
-        self.assertIn("openai", families)
+            with self.subTest(specialist=specialist):
+                row = map_row(specialist)
+                lanes = [row[i] for i in (6, 8, 10, 13)]
+                families = {LANE_AUTHOR_FAMILY["gpt-codex" if lane == "codex" else lane]
+                            for lane in lanes}
+                self.assertIn("anthropic", families)
+                self.assertIn("openai", families)
 
     def test_read_only_classification_still_requires_an_empty_scope(self) -> None:
         for specialist in sorted(VERDICT_ROLES):
@@ -290,28 +266,29 @@ class TriggerReviewGateTests(unittest.TestCase):
                 self.assertNotIn("read-only review packet", output)
                 self.assertIn("[DRY RUN] write_scope=[]", output)
 
-    # ---- a high-safety implementer is still ordinary without a trigger -----
-    def test_high_safety_implementer_without_a_trigger_is_trivial(self) -> None:
+    def test_high_safety_implementation_without_a_reviewer_is_refused(self) -> None:
         specialist, lane, namespace = HIGH_SAFETY_IMPLEMENTER
-        for label, write_scope in (
-            ("with-scope", "[_state/reviewer-recursion/out.md]"),
-            # Empty scope does not itself create a review trigger.
-            ("empty-scope", "[]"),
-        ):
-            with self.subTest(label=label):
+        for scope in ("[_state/reviewer-recursion/out.md]", "[]"):
+            with self.subTest(write_scope=scope):
                 completed = self.dispatch(
-                    specialist=specialist,
-                    to_model=lane,
-                    source_namespace=namespace,
-                    write_scope=write_scope,
+                    specialist=specialist, to_model=lane, source_namespace=namespace,
+                    write_scope=scope,
                 )
                 output = self.output(completed)
-                self.assertEqual(completed.returncode, DRY_RUN_ADMITTED, msg=output)
-                self.assertNotIn(REMOVED_SAFETY_GATE, output)
-                self.assertIn("[DRY RUN]", output)
+                self.assertEqual(completed.returncode, DIE, msg=output)
+                self.assertIn("a second opinion is required for security work", output)
+
+    def test_cross_family_review_on_claude_does_not_recurse(self) -> None:
+        completed = self.dispatch(
+            specialist="light", to_model="claude", source_namespace="shared",
+            write_scope="[]", reviews=REVIEW_TARGET,
+        )
+        self.assertEqual(completed.returncode, DRY_RUN_ADMITTED, msg=self.output(completed))
+        self.assertIn("[DRY RUN] write_scope=[]", self.output(completed))
 
     def test_verdict_role_with_a_write_scope_does_not_infer_review(self) -> None:
-        for specialist, (lane, namespace) in gated_verdict_roles():
+        for specialist in sorted(LOW_SAFETY_VERDICT_ROLES | MEDIUM_SAFETY_VERDICT_ROLES):
+            lane, namespace = VERDICT_ROLES[specialist]
             with self.subTest(specialist=specialist):
                 completed = self.dispatch(
                     specialist=specialist,
@@ -333,7 +310,7 @@ class TriggerReviewGateTests(unittest.TestCase):
             write_scope="[]",
             review_triggers="[adversarial_claim]",
             mandatory_review="true",
-            review_model="gpt-codex",
+            review_model="claude",
         )
         output = self.output(completed)
         self.assertEqual(completed.returncode, DRY_RUN_ADMITTED, msg=output)
@@ -371,10 +348,7 @@ class TriggerReviewGateTests(unittest.TestCase):
             if source.exists():
                 (vault / name).symlink_to(source)
         shutil.copytree(REPO / "model-lanes", vault / "model-lanes", symlinks=True)
-        # `departments` is COPIED, not linked: send-task.sh locates a specialist
-        # with `find "$VAULT_ROOT/departments" ... -type f`, which neither
-        # descends a symlinked start point nor matches a symlinked leaf. Copying
-        # also keeps the run's `mkdir -p` on the mailbox off the real repo.
+        # Give the test its own writable mailbox directory.
         shutil.copytree(REPO / "departments", vault / "departments", symlinks=True)
         (vault / "_state").mkdir()
         # Link each scripts/python entry individually so exactly one module can
@@ -389,9 +363,9 @@ class TriggerReviewGateTests(unittest.TestCase):
                 (vault / "scripts" / "python" / entry.name).symlink_to(entry)
 
         completed = self.dispatch(
-            specialist="code-reviewer",
+            specialist="security",
             to_model="gpt-codex",
-            source_namespace="coding",
+            source_namespace="shared",
             write_scope="[]",
             reviews=REVIEW_TARGET,
             vault=vault,

@@ -484,7 +484,7 @@ class AuthorizeEntrypointTests(unittest.TestCase):
             with self.assertRaises(gate.HeldActionDenied):
                 gate.authorize(
                     category="delete",
-                    target="departments/security/specialists/scout.md",
+                    target="shared/specialists/security.md",
                     task_id="TASK-2026-07-22-0565-v2-trusted-launch-path",
                     attempt_id="d-" + "a" * 32,
                     token=None,

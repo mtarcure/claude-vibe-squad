@@ -198,7 +198,7 @@ class ResidualBypassTests(unittest.TestCase):
                         "task_id": "TASK-2026-08-13-1140-p10b-aperture-isolation",
                         "attempt_id": "d-" + "0" * 32,
                         "generation": 1,
-                        "mode": "project",
+                        "mode": "modeless",
                         "aperture": aperture,
                         "focus": None,
                         "engagement_start": "2026-08-13T15:47:30Z",

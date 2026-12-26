@@ -1,23 +1,9 @@
 #!/usr/bin/env python3
-"""The modeless third state must fail closed on every authority axis.
+"""Only modeless transport is admitted for new work.
 
-A packet may declare no `mode`. The controller translates that single absence,
-at one site, into the affirmative token `modeless`. From there the launch
-boundary treats `modeless` as a real third state whose authority is the
-INTERSECTION of the typed modes: on every axis where `project` and `bounty`
-disagree, `modeless` gets the narrower value.
-
-This suite is the fail-closed rail. Every test here asserts the same shape:
-`modeless` is denied an authority wherever EITHER named mode denies it. If a
-future edit lets a modeless packet obtain something a project OR a bounty packet
-would be refused, one of these tests goes red. The clearance write-floor test
-(`test_modeless_memory_write_floor_is_the_strict_intersection`) is the one the
-task singled out as the deliverable to protect.
-
-The three owners under test:
-  * scripts/python/verification_contract.py -- the contract the dispatcher pins
-  * plugins/chrono-vault/clearance.py       -- the memory write floor / clearance
-  * bin/board-supervisor.sh                 -- the launch budget ceiling
+A missing packet mode becomes the explicit transport token before admission.
+Reject stale modes and capability grants, restrict all memory writes and bind
+the extended launch budget to the security work type.
 """
 
 from __future__ import annotations
@@ -28,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -43,6 +30,7 @@ for entry in (str(PYTHON_SCRIPTS), str(CHRONO_VAULT)):
 
 import clearance  # noqa: E402
 from verification_contract import (  # noqa: E402
+    ARCHIVED_CONTRACT_MODES,
     MODELESS_MODE,
     SUPPORTED_MODES,
     SUPPORTED_TYPED_MODES,
@@ -75,20 +63,18 @@ def _admission(
 
 
 class ModelessContractTests(unittest.TestCase):
-    """verification_contract.py: modeless is accepted, project-shaped, and narrower."""
-
-    def test_modeless_is_a_supported_but_distinct_mode(self) -> None:
-        self.assertIn(MODELESS_MODE, SUPPORTED_MODES)
-        # It is NOT a typed mode and NOT an alias for project/bounty: a reader
-        # can tell it apart from an explicit choice.
-        self.assertNotIn(MODELESS_MODE, SUPPORTED_TYPED_MODES)
+    def test_modeless_is_the_only_supported_mode(self) -> None:
+        self.assertEqual(SUPPORTED_MODES, {"modeless"})
+        self.assertFalse(SUPPORTED_TYPED_MODES)
         self.assertEqual(MODELESS_MODE, "modeless")
+        self.assertEqual(len(ARCHIVED_CONTRACT_MODES), 2)
+        for mode in ARCHIVED_CONTRACT_MODES:
+            with self.subTest(mode=mode), self.assertRaisesRegex(ContractError, "unsupported mode"):
+                derive_verification_contract(_admission(mode=mode))
 
-    def test_modeless_derives_the_project_shaped_body_tagged_modeless(self) -> None:
+    def test_modeless_requires_verification_without_scope_authority(self) -> None:
         contract = derive_verification_contract(_admission(mode="modeless"))
-        # The ONE field that distinguishes the third state, present and explicit.
         self.assertEqual(contract["mode"], "modeless")
-        # Body is the ordinary internal-work shape (same as project)...
         self.assertEqual(
             contract["required_verification_kinds"],
             ["project_tests", "recipient_contract"],
@@ -96,29 +82,17 @@ class ModelessContractTests(unittest.TestCase):
         self.assertEqual(
             contract["memory_policy"], {"recall": "required", "record": "required"}
         )
-        # ...but it is NOT the bounty body: no offensive-scope authority.
         self.assertIsNone(contract["bounty_policy"])
         # And it round-trips through the validator unchanged.
         self.assertEqual(validate_verification_contract(contract), contract)
 
-    def test_modeless_is_denied_dry_run_exactly_as_project_is(self) -> None:
-        # Anti-widening (result_type latitude): `dry_run` is bounty-only. project
-        # denies it; the intersection therefore denies it; modeless must too.
+    def test_modeless_denies_dry_run_as_a_result_type(self) -> None:
         with self.assertRaisesRegex(ContractError, "modeless result_type"):
-            derive_verification_contract(
-                _admission(mode="modeless", result_type="dry_run")
-            )
-        # bounty is the only mode that MAY carry dry_run -- proves the denial
-        # above is a real divergence, not a blanket rejection.
-        bounty = derive_verification_contract(
-            {
-                **_admission(mode="bounty", result_type="dry_run"),
-                "run_id": "BTY-TEST-001",
-            }
-        )
-        self.assertEqual(bounty["result_type"], "dry_run")
+            derive_verification_contract(_admission(mode="modeless", result_type="dry_run"))
+        contract = derive_verification_contract(_admission(mode="modeless"))
+        self.assertEqual(contract["result_type"], "normal")
 
-    def test_modeless_accepts_only_the_project_result_type_set(self) -> None:
+    def test_modeless_accepts_normal_and_typed_review_results(self) -> None:
         for result_type in ("normal", "review", "verification"):
             with self.subTest(result_type=result_type):
                 # review/verification need typed-review evidence; deriving with a
@@ -131,24 +105,13 @@ class ModelessContractTests(unittest.TestCase):
                     self.assertNotIn("result_type must be", str(exc))
 
     def test_modeless_may_not_carry_a_capability_card(self) -> None:
-        # Anti-widening (tool projection): capability cards live under
-        # shared/capabilities/<mode>/ and grant mode-specific tool authority. A
-        # modeless packet has no <mode> namespace, so the intersection of card
-        # authority is empty -- it may resolve none.
-        card = {"id": "project/web-app", "card_sha256": "a" * 64, "derived_state": "live"}
+        card = {"id": "fixture/example", "card_sha256": "a" * 64, "derived_state": "live"}
         with self.assertRaisesRegex(ContractError, "modeless dispatch cannot carry"):
             derive_verification_contract(_admission(mode="modeless", capability=card))
-        # The very same card is legitimate under its own typed mode: proves the
-        # refusal is modeless-specific, not a broken capability path.
-        project = derive_verification_contract(
-            {**_admission(mode="project"), "capability": card, "run_id": "PRJ-TEST-001"}
-        )
-        self.assertEqual(project["capability"]["id"], "project/web-app")
+        contract = derive_verification_contract(_admission(mode="modeless"))
+        self.assertIsNone(contract["capability"]["id"])
 
     def test_modeless_contract_carries_no_gates_by_default(self) -> None:
-        # Held-category authority is denied uniformly at admission (Hard Rule 6),
-        # not granted by mode. A modeless packet with no gate inputs derives an
-        # empty gate list, exactly like project -- it cannot mint held authority.
         contract = derive_verification_contract(_admission(mode="modeless"))
         self.assertEqual(contract["expected_gates"], [])
 
@@ -160,7 +123,7 @@ class ModelessContractTests(unittest.TestCase):
 
 
 class ModelessClearanceTests(unittest.TestCase):
-    """clearance.py: the memory write floor is the strict intersection."""
+    """Even an explicitly lower sensitivity must leave each allowed write restricted."""
 
     def setUp(self) -> None:
         self._saved = os.environ.get(clearance.CONTEXT_ENV)
@@ -203,62 +166,27 @@ class ModelessClearanceTests(unittest.TestCase):
         policies = clearance.memory_policies()
         return [name for name, row in policies.items() if row["record"] == "allow"]
 
-    def test_modeless_memory_write_floor_is_the_strict_intersection(self) -> None:
-        # THE deliverable. For every aperture that permits a write, a modeless
-        # note must be forced to the strictest sensitivity any typed mode
-        # imposes -- and must NEVER be allowed a sensitivity a named mode would
-        # have denied. project permits `internal`; bounty forces `restricted`;
-        # the intersection is `restricted`. So a note project would leave
-        # `internal` must, under modeless, come out `restricted`.
+    def test_modeless_memory_write_floor_is_restricted_for_every_writable_aperture(self) -> None:
         policies = clearance.memory_policies()
-        for aperture in self._record_allowing_apertures():
+        writable = self._record_allowing_apertures()
+        self.assertCountEqual(writable, ("rich", "default", "focused", "cold", "pool_blind"))
+        for aperture in writable:
             with self.subTest(aperture=aperture):
-                project_floor = policies[aperture]["project_write_floor"]
-                bounty_floor = policies[aperture]["bounty_write_floor"]
-                strictest = (
-                    clearance.RESTRICTED
-                    if clearance.RESTRICTED in {project_floor, bounty_floor}
-                    else clearance.INTERNAL
-                )
-                modeless = self._record_sensitivity(mode="modeless", aperture=aperture)
-                # `None` means "not forced up" (stays at/below internal). We
-                # model the effective floor a `None` result represents so the
-                # comparison is apples to apples.
-                effective = modeless if modeless == clearance.RESTRICTED else clearance.INTERNAL
-                self.assertEqual(
-                    effective,
-                    strictest,
-                    f"modeless floor under {aperture!r} is not the strict intersection",
-                )
-                # The concrete anti-widening claim, stated directly: wherever a
-                # bonded bounty note is forced restricted, a modeless note is too.
-                bounty = self._record_sensitivity(mode="bounty", aperture=aperture)
-                self.assertEqual(modeless, bounty)
+                self.assertEqual(policies[aperture]["write_floor"], clearance.RESTRICTED)
+                self.assertEqual(self._record_sensitivity(mode="modeless", aperture=aperture),
+                                 clearance.RESTRICTED)
+        with self.assertRaises(clearance.ClearanceError):
+            self._record_sensitivity(mode="modeless", aperture="none")
 
-    def test_modeless_never_writes_more_broadly_than_the_stricter_named_mode(
-        self,
-    ) -> None:
-        # Restated as a pure inequality over disclosure breadth: restricted is
-        # narrower than internal. modeless must never be broader (== internal /
-        # None) on any aperture where a named mode is narrow (== restricted).
-        rank = {clearance.RESTRICTED: 1, clearance.INTERNAL: 0, None: 0}
+    def test_an_explicit_sensitivity_cannot_lower_the_write_floor(self) -> None:
         for aperture in self._record_allowing_apertures():
-            with self.subTest(aperture=aperture):
-                project = self._record_sensitivity(mode="project", aperture=aperture)
-                bounty = self._record_sensitivity(mode="bounty", aperture=aperture)
-                modeless = self._record_sensitivity(mode="modeless", aperture=aperture)
-                self.assertGreaterEqual(
-                    rank[modeless],
-                    max(rank[project], rank[bounty]),
-                    "modeless disclosure is broader than the strictest named mode",
-                )
+            with self.subTest(aperture=aperture), self._engagement(mode="modeless", aperture=aperture):
+                result = clearance.apply_record_policy("learning", {"sensitivity": clearance.INTERNAL})
+                self.assertEqual(result["sensitivity"], clearance.RESTRICTED)
+                self.assertEqual(result["status"], "candidate")
 
     def test_dropped_or_unknown_mode_fails_closed_at_the_memory_boundary(self) -> None:
-        # Distinguishing the intentional third state from a LOST field. Only the
-        # affirmative `modeless` token is admitted. None, "", and an unknown
-        # string are all rejected -- a dropped mode can never silently become
-        # modeless (or anything else).
-        for bad in (None, "", "project ", "ambient", "none", "MODELESS"):
+        for bad in (None, "", "modeless ", "ambient", "none", "MODELESS", *ARCHIVED_CONTRACT_MODES):
             with self.subTest(bad=bad):
                 context = {
                     "schema": clearance.CONTEXT_SCHEMA,
@@ -317,42 +245,82 @@ class ModelessClearanceTests(unittest.TestCase):
 
 
 class ModelessEntryPointTests(unittest.TestCase):
-    """The prepared-packet and generating-wrapper contracts are asymmetric."""
+    def test_protocol_explains_work_type_and_transport(self) -> None:
+        protocol = self._one_line("shared/protocol.md")
+        self.assertIn("Choose one work type in `specialist` and omit `mode`.", protocol)
+        self.assertIn("The dispatcher writes the `modeless` transport value", protocol)
 
-    def test_protocol_states_one_asymmetric_mode_contract(self) -> None:
-        protocol = (ROOT / "shared/protocol.md").read_text(encoding="utf-8")
-        self.assertEqual(protocol.count("This is the single mode contract."), 1)
-        self.assertIn(
-            "mode: bounty | project | modeless | <field absent → modeless>",
-            protocol,
+    # Every guide that tells Chrono or a contributor how to call the wrapper.
+    WRAPPER_GUIDES = (
+        "chrono/CLAUDE.md",
+        "shared/protocol.md",
+        "README.md",
+        ".claude/skills/dispatch-packet-authoring/SKILL.md",
+    )
+
+    def _one_line(self, relative: str) -> str:
+        """The guide with its line breaks removed, so a wrapped sentence still matches."""
+
+        if not (ROOT / relative).exists():
+            self.skipTest(f"{relative} is not in the public copy")
+        return " ".join((ROOT / relative).read_text(encoding="utf-8").split())
+
+    def test_no_guide_says_the_wrapper_refuses_an_omitted_mode(self) -> None:
+        stale = re.compile(
+            r"REFUSES an omitted|rejects (?:an )?omi(?:ssion|tted)|rejects either omission"
+            r"|required-mode guard|required packet mode|operator-approved-(?:mode|state)>"
+            r"|(?:requires?|requires an explicit)(?: operator-approved)? `(?:--mode|mode)"
+            r"|explicit operator-approved mode|approved mode explicitly"
+            r"|passe?d? (?:`--mode modeless` )?explicitly|never supplies a default"
+            r"|will not infer it|cannot express field absence",
+            re.IGNORECASE,
         )
-        self.assertIn(
-            "scripts/send-task.sh ... --mode <project|bounty|modeless>",
-            protocol,
+        for relative in self.WRAPPER_GUIDES:
+            with self.subTest(guide=relative):
+                self.assertEqual(stale.findall(self._one_line(relative)), [])
+
+    def test_no_guide_asks_the_owner_to_approve_a_mode_for_everyday_work(self) -> None:
+        stale = re.compile(
+            r"Name the mode to the operator and get approval before dispatching"
+            r"|Default is not automatic|always names the mode and asks"
+            r"|Approving the work is not approving the mode"
+            r"|approval of the work does not approve",
+            re.IGNORECASE,
         )
-        self.assertIn(
-            "translates an absent prepared-packet `mode` field to `modeless`",
-            protocol,
-        )
-        self.assertIn(
-            "For project, bounty, and modeless engagements", protocol
-        )
-        self.assertNotIn(
-            "new V4 Markdown uses exactly `project` or `bounty`", protocol
-        )
-        self.assertNotIn("For Project and Bounty,", protocol)
+        for relative in self.WRAPPER_GUIDES:
+            with self.subTest(guide=relative):
+                self.assertEqual(stale.findall(self._one_line(relative)), [])
+
+    def test_chrono_is_told_there_is_no_mode_to_choose(self) -> None:
+        prompt = self._one_line("chrono/CLAUDE.md")
+        self.assertIn("No modes. For a bug hunt on someone else's program", prompt)
+        self.assertNotIn("--mode", prompt)
+
+    def test_only_security_work_gets_the_long_stop(self) -> None:
+        from dispatch_context_builder import timeout_budget_for_mode
+
+        for mode in ("modeless", *ARCHIVED_CONTRACT_MODES):
+            with self.subTest(mode=mode):
+                self.assertEqual(timeout_budget_for_mode(mode, "security"), 7200)
+                for work_type in ("light", "build", "media", "security-other", ""):
+                    self.assertEqual(timeout_budget_for_mode(mode, work_type), 5400)
+
+    def test_the_prompt_writes_down_no_count_of_specialists(self) -> None:
+        # The table changes, and a number in the text goes stale: it said 22 of 71.
+        self.assertNotRegex(self._one_line("chrono/CLAUDE.md"), r"\d+ of \d+ in `|\ball \d+ have")
 
     def _prepared_packet(self, task_id: str, run_id: str) -> str:
         return f"""---
 id: {task_id}
 run_id: {run_id}
 to_model: gpt-codex
-specialist: none
+specialist: build
+risk: []
 source_namespace: shared
 compatibility_namespace: coding
 write_scope: []
 parallel_safe: false
-direct_lane_work_allowed: true
+direct_lane_work_allowed: false
 mandatory_review: false
 review_model: none
 review_triggers: []
@@ -369,7 +337,10 @@ Exercise the prepared-packet modeless path.
         task_id = "TASK-2026-08-29-0011-modeless-dry-run"
         run_id = "MODELLESS-DISPATCH-TEST"
         with tempfile.TemporaryDirectory(prefix="modeless-dispatch-") as directory:
+            from scripts.python.tests.dispatch_checkout import install_dispatch_assets
+
             root = Path(directory)
+            install_dispatch_assets(root)
             packet = root / "packet.md"
             packet.write_text(
                 self._prepared_packet(task_id, run_id), encoding="utf-8"
@@ -419,7 +390,7 @@ Exercise the prepared-packet modeless path.
                 (root / f"departments/coding/inbox/{task_id}.md").exists()
             )
 
-    def test_generating_wrapper_requires_mode_but_accepts_explicit_modeless(
+    def test_generating_wrapper_defaults_to_modeless_and_accepts_it_explicitly(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory(prefix="modeless-wrapper-") as directory:
@@ -437,7 +408,7 @@ Exercise the prepared-packet modeless path.
                 'is_compatibility_namespace() { [[ "$1" == coding ]]; }\n',
                 encoding="utf-8",
             )
-            runtime_fields = ["exodia", "shared", "judgment", "medium"]
+            runtime_fields = ["light", "shared", "judgment", "medium"]
             runtime_fields.extend(
                 ["x", "x", "claude", "x", "x", "x", "x", "x", "x", "gpt-codex"]
             )
@@ -469,7 +440,7 @@ Exercise the prepared-packet modeless path.
                 str(ROOT / "scripts/send-task.sh"),
                 "coding",
                 str(body),
-                "exodia",
+                "light",
                 "claude",
             ]
 
@@ -481,9 +452,11 @@ Exercise the prepared-packet modeless path.
                 check=False,
                 timeout=10,
             )
-            self.assertEqual(omitted.returncode, 1, omitted.stderr)
-            self.assertIn("missing required --mode", omitted.stdout)
-            self.assertFalse(packet_capture.exists())
+            self.assertEqual(omitted.returncode, 0, omitted.stdout + omitted.stderr)
+            self.assertIn(
+                "mode: modeless\n", packet_capture.read_text(encoding="utf-8")
+            )
+            packet_capture.unlink()
 
             explicit = subprocess.run(
                 [*command, "--mode", "modeless"],
@@ -517,11 +490,9 @@ class ModelessPreflightAdmissionTests(unittest.TestCase):
     the field is PRESENT, which also guards deletion authorization.
     """
 
-    # `architect` is a coding-namespace specialist whose primary lane is claude,
-    # so `to_model: claude` needs no model_override_reason.
-    SPECIALIST = "architect"
-    NAMESPACE = "coding"
-    TO_MODEL = "claude"
+    SPECIALIST = "light"
+    NAMESPACE = "shared"
+    TO_MODEL = "gemini"
     TASK_ID = "TASK-2026-08-29-0145-preflight-modeless"
     RUN_ID = "MODELESS-PREFLIGHT-TEST"
 
@@ -611,13 +582,13 @@ class ModelessPreflightAdmissionTests(unittest.TestCase):
             verdict["refusals"][0]["message"],
         )
 
-    def test_unknown_mode_is_still_refused(self) -> None:
-        # Negative control: a present but unsupported token is never modeless. No
-        # pinned contract can satisfy the mode match, so admission refuses it --
-        # proving the absent-mode acceptance did not weaken the present-value path.
-        code, verdict = self._preflight("mode: research")
-        self.assertEqual(verdict["decision"], "deny", verdict)
-        self.assertEqual(code, 3, verdict)
+    def test_unknown_and_retired_modes_are_refused_with_migration_help(self) -> None:
+        for mode in ("invalid", *ARCHIVED_CONTRACT_MODES):
+            with self.subTest(mode=mode):
+                code, verdict = self._preflight(f"mode: {mode}")
+                self.assertEqual(verdict["decision"], "deny", verdict)
+                self.assertEqual(code, 3, verdict)
+                self.assertIn("light, build, media or security and omit mode", verdict["refusals"][0]["message"])
 
     def test_explicit_modeless_is_admitted(self) -> None:
         # The mirror of the absent case: the token spelled out is admitted too,
@@ -628,35 +599,57 @@ class ModelessPreflightAdmissionTests(unittest.TestCase):
 
 
 class ModelessSupervisorBudgetTests(unittest.TestCase):
-    """bin/board-supervisor.sh: the extended launch budget is bounty-only."""
+    """Only security work gets the extended launch budget."""
 
     def _budget_block(self) -> str:
         source = (ROOT / "bin" / "board-supervisor.sh").read_text(encoding="utf-8")
         anchor = 'authority["budgets"]'
         start = source.index(anchor)
         end = source.index("authenticated launch budget is invalid", start)
-        # Executable lines only: a comment may legitimately quote the `!= project`
-        # denylist anti-pattern it warns against, so the shape check must inspect
-        # the CODE, not the prose around it.
         return "\n".join(
             line
             for line in source[start:end].splitlines()
             if not line.strip().startswith("#")
         )
 
-    def test_extended_budget_is_allowlisted_to_bounty_not_denylisted_from_project(
-        self,
-    ) -> None:
+    def _accepts(self, mode: str, specialist: str, seconds: int) -> bool:
+        """Run the supervisor's own budget check, cut out of its launch script."""
+
+        source = (ROOT / "bin" / "board-supervisor.sh").read_text(encoding="utf-8")
+        start = source.index('    budgets = authority["budgets"]\n')
+        end = source.index('    launch_timeout = float(budgets["timeout_seconds"])', start)
+
+        class Denied(Exception):
+            pass
+
+        def deny(reason: str) -> None:
+            raise Denied(reason)
+
+        scope = {
+            "authority": {"mode_profile": mode, "budgets": {"timeout_seconds": seconds}},
+            "specialist": specialist, "lane": "codex", "deny": deny,
+        }
+        try:
+            exec(textwrap.dedent(source[start:end]), scope)  # noqa: S102 - our own tracked code
+        except Denied:
+            return False
+        return True
+
+    def test_the_longer_stop_is_accepted_only_for_security(self) -> None:
+        for mode in ("modeless", *ARCHIVED_CONTRACT_MODES):
+            for specialist in ("light", "build", "media", "security", "security-other"):
+                with self.subTest(mode=mode, specialist=specialist):
+                    self.assertTrue(self._accepts(mode, specialist, 5400))
+                    self.assertIs(self._accepts(mode, specialist, 5401), specialist == "security")
+                    self.assertIs(self._accepts(mode, specialist, 7200), specialist == "security")
+                    self.assertFalse(self._accepts(mode, specialist, 7201))
+
+    def test_extended_budget_uses_the_exact_work_type(self) -> None:
         block = self._budget_block()
-        # Anti-widening (launch timeout): project caps at 5400s, bounty may reach
-        # 7200s. The intersection is 5400s. modeless gets 5400s because the
-        # extension is gated on the exact `== "bounty"` token (an ALLOWLIST). A
-        # `!= "project"` denylist would silently hand modeless the 7200s ceiling.
-        self.assertIn('authority["mode_profile"] == "bounty"', block)
-        self.assertNotIn('!= "project"', block)
-        self.assertNotIn('!= \'project\'', block)
-        # The base 5400s cap that modeless (and project) live under is present.
+        self.assertIn('specialist == "security"', block)
+        self.assertNotIn('mode_profile', block)
         self.assertIn("5400", block)
+        self.assertIn("7200", block)
 
 
 if __name__ == "__main__":

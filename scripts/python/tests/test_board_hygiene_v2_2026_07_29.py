@@ -33,12 +33,14 @@ STALE_AGE = 1860       # older than STALE_THRESHOLD (1800): stale by any rule
 PARKED_AGE_ONLY = 600  # past PARKED_THRESHOLD (300) but not yet stale
 
 
-class ModeAwareTimeoutTests(unittest.TestCase):
-    def test_mode_budget_map_and_recoverable_timeout_owner(self) -> None:
-        self.assertEqual(dcb.timeout_budget_for_mode("bounty"), 7200)
-        for mode in ("project", "advisory", "canary", ""):
-            with self.subTest(mode=mode):
-                self.assertEqual(dcb.timeout_budget_for_mode(mode), 5400)
+class WorkTypeTimeoutTests(unittest.TestCase):
+    def test_type_budget_map_and_recoverable_timeout_owner(self) -> None:
+        self.assertEqual(dcb.timeout_budget_for_mode("modeless"), 5400)
+        # Security needs the longer stop without anybody picking a mode.
+        self.assertEqual(dcb.timeout_budget_for_mode("modeless", "security"), 7200)
+        for specialist in ("build", "light", "media", ""):
+            with self.subTest(specialist=specialist):
+                self.assertEqual(dcb.timeout_budget_for_mode("modeless", specialist), 5400)
 
         supervisor = (
             IMPLEMENTATION_ROOT / "bin" / "board-supervisor.sh"
@@ -52,7 +54,7 @@ class ModeAwareTimeoutTests(unittest.TestCase):
         self.assertRegex(
             supervisor,
             (
-                r'authority\["mode_profile"\] == "bounty"\s+'
+                r'specialist == "security"\s+'
                 r'and 5400 < budgets\["timeout_seconds"\] <= 7200'
             ),
         )
@@ -112,7 +114,7 @@ class TerminalReceiptAutoCloseTests(unittest.TestCase):
                 {
                     task_id: {
                         "status": "in-flight",
-                        "specialist": "systems-engineer",
+                        "specialist": "build",
                         "to_model": "claude",
                         "review_model": "gpt-codex",
                         "mandatory_review": str(mandatory_review).lower(),

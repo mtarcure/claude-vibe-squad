@@ -1,5 +1,7 @@
 """Append-only audit trail for chrono-vault recall/record operations.
 
+Off unless ``CHRONO_VAULT_AUDIT=on``. What follows describes it switched on.
+
 Ledger item P4.4: every ``recall`` and ``record`` through this plugin emits one
 event carrying the five required fields — engagement, applied policy (the memory
 aperture), request hash, returned note ids, and result.
@@ -48,6 +50,8 @@ from vaultroot import VaultRootError, resolve_vault_root
 
 SCHEMA = "chrono-vault-audit/v1"
 AUDIT_DIR_ENV = "CHRONO_VAULT_AUDIT_DIR"
+# Off since v3: nobody reads the trail. Setting this to "on" brings it back.
+AUDIT_SWITCH_ENV = "CHRONO_VAULT_AUDIT"
 
 # ``result`` vocabulary. Recall and record share the enum namespace but each uses
 # its own subset; the three-way distinguishability the ledger asks for lives in
@@ -317,6 +321,8 @@ def emit(
     bounded, content-free stderr breadcrumb so the recall/record it describes is
     never broken by it, while the failure is not fully silent.
     """
+    if os.environ.get(AUDIT_SWITCH_ENV) != "on":
+        return
     try:
         event = build_event(
             operation,

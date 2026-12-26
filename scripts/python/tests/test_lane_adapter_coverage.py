@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,12 +24,12 @@ SOURCE_SHA_PATTERN = re.compile(
     r"(?m)^(capability_source_sha256\s*[:=]\s*)(\"?)[^\"\n]+(\"?)$"
 )
 REPRESENTATIVE_ADAPTERS = {
-    "claude": Path("model-lanes/claude/.claude/agents/accessibility-engineer.md"),
-    "gemini": Path("model-lanes/gemini/.gemini/agents/accessibility-engineer.md"),
+    "claude": Path("model-lanes/claude/.claude/agents/build.md"),
+    "gemini": Path("model-lanes/gemini/.gemini/agents/build.md"),
     "gpt-codex": Path(
-        "model-lanes/gpt-codex/.codex/agents/accessibility-engineer.toml"
+        "model-lanes/gpt-codex/.codex/agents/build.toml"
     ),
-    "grok": Path("model-lanes/grok/.grok/agents/smokey.yaml"),
+    "grok": Path("model-lanes/grok/.grok/agents/light.yaml"),
 }
 
 
@@ -37,9 +38,9 @@ class LaneAdapterCoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             temporary_root = Path(directory)
             relative_artifacts = (
-                Path("model-lanes/grok/.grok/agents/smokey.md"),
-                Path("model-lanes/grok/.grok/agents/smokey.yaml"),
-                Path("model-lanes/grok/.grok/prompts/smokey.md"),
+                Path("model-lanes/grok/.grok/agents/light.md"),
+                Path("model-lanes/grok/.grok/agents/light.yaml"),
+                Path("model-lanes/grok/.grok/prompts/light.md"),
             )
             for relative in relative_artifacts:
                 target = temporary_root / relative
@@ -47,14 +48,14 @@ class LaneAdapterCoverageTests(unittest.TestCase):
                 target.write_text("fixture\n", encoding="utf-8")
 
             row = {
-                "specialist": "smokey",
+                "specialist": "light",
                 "primary_lane": "grok",
                 "backup_lane": "claude",
                 "escalate_lane": "grok",
                 "review_lane": "codex",
                 "throughput_lane": "none",
             }
-            rows = {"smokey": row}
+            rows = {"light": row}
             self.assertEqual(
                 validator.grok_adapter_route_diagnostics(temporary_root, rows), []
             )
@@ -79,7 +80,7 @@ class LaneAdapterCoverageTests(unittest.TestCase):
     def test_check_rejects_capability_source_sha_drift_per_lane(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             temporary_root = Path(directory)
-            for source in ("model-lanes", "shared", "departments"):
+            for source in ("model-lanes", "shared"):
                 shutil.copytree(ROOT / source, temporary_root / source)
 
             for lane, relative in REPRESENTATIVE_ADAPTERS.items():
@@ -102,7 +103,7 @@ class LaneAdapterCoverageTests(unittest.TestCase):
                     try:
                         result = subprocess.run(
                             [
-                                "python3",
+                                sys.executable, "-B",
                                 str(REGISTRY),
                                 "--repo-root",
                                 str(temporary_root),

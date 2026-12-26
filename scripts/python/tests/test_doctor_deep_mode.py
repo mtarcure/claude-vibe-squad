@@ -29,32 +29,50 @@ import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dispatch_checkout import normal_checkout_root  # noqa: E402
 import doctor_fixture  # noqa: E402
 from test_doctor_launch_dependency_parity import install_managed_hook  # noqa: E402
 
-ROOT = normal_checkout_root(Path(__file__).resolve().parents[3])
+# Doctor fixtures copy files directly; test the candidate working tree.
+ROOT = Path(__file__).resolve().parents[3]
 
 _EMPTY_PS = doctor_fixture.EMPTY_PS
 
 # The whole point of the check under test is that the real one is expensive.
 # This stub is instant and records the fact that it was invoked, which is the
 # only thing these tests need to observe.
-_HYGIENE_SPY = """#!/bin/bash
-printf '%s\\n' "$@" >> "$DOCTOR_TEST_HYGIENE_SPY"
-echo "Product hygiene audit: runtime=0 mailbox=0 drafts=0 tracked_blockers=0 tracked_scan=scanned drift=0 drift_roots_absent=0 remote_ref=ran-pass"
-echo "Log: /dev/null"
-exit 0
-"""
+_HYGIENE_SPY = r'''#!/bin/bash
+printf '%s\n' "$@" >> "$DOCTOR_TEST_HYGIENE_SPY"
+if [[ "${2:-}" == --report && "${DOCTOR_TEST_OMIT_REPORT:-0}" == 0 ]]; then
+    cat > "$3" <<REPORT
+Denied tracked paths: 699
+Unknown tracked paths: ${DOCTOR_TEST_UNKNOWN_PATHS:-0}
+Independent content findings: ${DOCTOR_TEST_CONTENT_FINDINGS:-0}
+- Path-policy status: 1
+- Gitleaks status: ${DOCTOR_TEST_GITLEAKS_STATUS:-0}
+- Entropy/identifier status: ${DOCTOR_TEST_CONTENT_STATUS:-0}
+- Remote-ref audit status: ${DOCTOR_TEST_REMOTE_STATUS:-0}
+- Remote-ref audit state: ${DOCTOR_TEST_REMOTE_STATE:-ran-pass}
+- Instruction drift hits: ${DOCTOR_TEST_DRIFT:-0} (scan roots absent: 0)
+${DOCTOR_TEST_EXTRA_REPORT_LINE:-}
+REPORT
+fi
+echo "Product hygiene audit: runtime=0 mailbox=0 drafts=0 tracked_blockers=699 tracked_scan=scanned drift=0 drift_roots_absent=0 remote_ref=ran-pass"
+echo "Log: ${3:-/dev/null}"
+exit "${DOCTOR_TEST_HYGIENE_RC:-0}"
+'''
 
 
 class DoctorDeepModeTest(unittest.TestCase):
-    def run_doctor(self, *args: str, install_hygiene: bool = True):
+    def run_doctor(self, *args: str, install_hygiene: bool = True, env=None):
         """Run a real doctor in a throwaway tree; return (result, summary, spy)."""
         with tempfile.TemporaryDirectory(prefix="doctor-deep-mode-") as temp:
             fixture = Path(temp)
             root = fixture / "root"
             doctor_fixture.install_doctor_helpers(ROOT, root)
+            # Give exit-2 classification its real private-input-present branch.
+            denylist = root / "tools/export/identifier-denylist.txt"
+            denylist.parent.mkdir(parents=True)
+            denylist.write_text("fixture-private-identifier\n", encoding="utf-8")
 
             subprocess.run(
                 ["git", "init", "-q"], cwd=root, check=True, capture_output=True
@@ -86,9 +104,11 @@ class DoctorDeepModeTest(unittest.TestCase):
                 "LANG": "C",
                 "TMPDIR": str(fixture),
                 "DOCTOR_TEST_HYGIENE_SPY": str(spy),
+                "SQUAD_DAILY_CHECK_OFFLINE": "1",
             }
             environment.pop("CHRONO_DOCTOR_LOG_DIR", None)
             environment.pop("CHRONO_VAULT_ROOT", None)
+            environment.update(env or {})
 
             result = subprocess.run(
                 ["/bin/bash", str(root / "bin" / "doctor.sh"), *args],
@@ -131,8 +151,8 @@ class DoctorDeepModeTest(unittest.TestCase):
         # fixture DOES invoke it, so an always-empty spy cannot make the fast-path
         # assertion pass for the wrong reason.
         self.assertEqual(
-            invocations.split(),
-            ["--public-export"],
+            invocations.split()[:2],
+            ["--public-export", "--report"],
             "deep mode did not invoke the hygiene gate as expected: "
             + repr(invocations),
         )
@@ -140,6 +160,47 @@ class DoctorDeepModeTest(unittest.TestCase):
         self.assertEqual(summary["deep_deferred_count"], 0)
         self.assertEqual(summary["deep_deferred"], [])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_denied_private_paths_alone_do_not_warn(self):
+        _result, summary, report, _calls = self.run_doctor(
+            "--deep", env={"DOCTOR_TEST_HYGIENE_RC": "1"}
+        )
+        self.assertFalse(any("public export hygiene blockers" in w for w in summary["warnings"]))
+        self.assertIn("Private tracked paths are excluded by export policy", report)
+
+    def test_one_content_finding_still_warns(self):
+        self.assert_hygiene_warns({"DOCTOR_TEST_CONTENT_FINDINGS": "1", "DOCTOR_TEST_CONTENT_STATUS": "1"})
+
+    def test_one_unknown_tracked_path_still_warns(self):
+        self.assert_hygiene_warns({"DOCTOR_TEST_UNKNOWN_PATHS": "1"})
+
+    def test_secret_identifier_remote_and_drift_failures_still_warn(self):
+        for key in ("DOCTOR_TEST_GITLEAKS_STATUS", "DOCTOR_TEST_CONTENT_STATUS",
+                    "DOCTOR_TEST_REMOTE_STATUS", "DOCTOR_TEST_DRIFT", "DOCTOR_TEST_OMIT_REPORT"):
+            with self.subTest(key=key):
+                self.assert_hygiene_warns({key: "1"})
+
+    def assert_hygiene_warns(self, env):
+        _result, summary, _report, _calls = self.run_doctor(
+            "--deep", env={"DOCTOR_TEST_HYGIENE_RC": "1", **env}
+        )
+        self.assertTrue(any("public export hygiene blockers" in w for w in summary["warnings"]))
+
+    def test_missing_remote_audit_and_duplicate_fields_cannot_suppress_warning(self):
+        self.assert_hygiene_warns({"DOCTOR_TEST_REMOTE_STATE": "skipped-no-remotes"})
+        for line in ("Unknown tracked paths: 0", "- Gitleaks status: 1"):
+            with self.subTest(line=line):
+                self.assert_hygiene_warns({"DOCTOR_TEST_EXTRA_REPORT_LINE": line})
+
+    def test_could_not_run_and_out_of_contract_remain_unknown(self):
+        for code in (2, 64):
+            with self.subTest(code=code):
+                _result, summary, _report, _calls = self.run_doctor(
+                    "--deep", env={"DOCTOR_TEST_HYGIENE_RC": str(code)}
+                )
+                expected = ("public export hygiene could not run (exit 2)" if code == 2 else
+                            "public export hygiene exited 64, outside its 0/1/2 contract")
+                self.assertIn(expected, summary["unknowns"])
 
     def test_deferral_is_loud_in_every_channel_and_never_a_pass(self):
         result, summary, report, _invocations = self.run_doctor()

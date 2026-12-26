@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Run the private/local outreach pipeline in fixture mode only.
-# This bridge exercises the legacy outreach package (now the project-mode outreach
-# capability, gated by `live_outreach`) in dry-run only, without sending email or
-# copying private lead data into the public Vibe Squad repo.
+# The local bridge uses fixtures only. Live outreach still requires approval.
+# No email is sent or private lead data copied into the public Vibe Squad repo.
 
 set -euo pipefail
 

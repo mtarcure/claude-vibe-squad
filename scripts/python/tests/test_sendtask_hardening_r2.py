@@ -101,14 +101,10 @@ class SendTaskFixture(unittest.TestCase):
 
     def install_specialist_tree(self, vault: Path) -> None:
         """Give the vault the real specialist + adapter tree the builder reads."""
-        specialists = vault / "departments" / "coding" / "specialists"
-        specialists.mkdir(exist_ok=True)
-        shutil.copy2(
-            REPO / "departments/coding/specialists/systems-engineer.md",
-            specialists / "systems-engineer.md",
-        )
-        (vault / "model-lanes").unlink()
-        shutil.copytree(REPO / "model-lanes", vault / "model-lanes")
+        # The builder enforces containment of the brief as well as the adapter.
+        for name in LINKED_SUBTREES:
+            (vault / name).unlink()
+            shutil.copytree(REPO / name, vault / name)
 
     def shadow_lane_entrypoint(self, vault: Path, claude: Path) -> None:
         """Point the vault's context builder at a chosen `claude` entrypoint.
@@ -238,20 +234,16 @@ class SendTaskFixture(unittest.TestCase):
         packet_in_vault: bool = False,
     ) -> subprocess.CompletedProcess:
         packet = (vault if packet_in_vault else vault.parent) / f"{task_id}.md"
-        # `specialist: none` + `direct_lane_work_allowed: true` skips the
-        # specialist/adapter/capability gauntlet, so the run reaches the
-        # registration and settlement code this suite is about.
-        # No `mode:` field means `modeless`, which derives a contract like any
-        # other mode, so `run_id` is required to reach that code at all.
         fields = {
                     "id": task_id,
                     "to_model": "claude",
-                    "specialist": "none",
-                    "source_namespace": "coding",
+                    "specialist": "light",
+                    "model_override_reason": "exercise the Claude admission path",
+                    "source_namespace": "shared",
                     "compatibility_namespace": "coding",
                     "run_id": "R2-SENDTASK-HARDENING",
                     "parallel_safe": "true",
-                    "direct_lane_work_allowed": "true",
+                    "direct_lane_work_allowed": "false",
                     "reviews": "none",
                     "write_scope": write_scope,
                     "return_artifact": return_artifact,
@@ -400,9 +392,9 @@ class ContractAdmissionReasonTests(unittest.TestCase):
         fields = {
             "id": "TASK-2026-07-26-0000-r2admit",
             "to_model": "claude",
-            "specialist": "systems-engineer",
-            "source_namespace": "coding",
-            "mode": "project",
+            "specialist": "build",
+            "source_namespace": "shared",
+            "risk": "[]",
             "run_id": "PROJ-BOARD-HARDENING-2026-07-26",
             "result_type": "normal",
             "write_scope": "[_state/r2admit/out.md]",
@@ -456,7 +448,7 @@ class ContractAdmissionReasonTests(unittest.TestCase):
         # The whole point: the reason must be on the die line itself, not only
         # on an adjacent stderr line a caller may never surface.
         self.assertIn(
-            "Project result_type must be normal, review, or verification",
+            "modeless result_type must be normal, review, or verification",
             line,
         )
 
@@ -525,7 +517,7 @@ class PostRegistrationSettlementTests(SendTaskFixture):
         completed = self.dispatch(
             vault, task_id=task_id, return_artifact="_state/cli-missing/out.md",
             write_scope="[_state/cli-missing/out.md]", extra_fields={
-                "specialist": "systems-engineer", "mode": "project",
+                "specialist": "build", "risk": "[]",
                 "run_id": "PROJ-P6-CLI-MISSING-2026-08-08", "result_type": "normal",
                 "mandatory_review": "false", "review_model": "none",
                 "model_override_reason": "hermetic missing-CLI fixture",
@@ -609,9 +601,9 @@ class PostRegistrationSettlementTests(SendTaskFixture):
             write_scope="[_state/r2detach/out.md]",
             extra_env=detach_env,
             extra_fields={
-                "specialist": "systems-engineer",
+                "specialist": "build",
                 "model_override_reason": "deterministic detach-abort fixture",
-                "mode": "project",
+                "risk": "[]",
                 "run_id": "PROJ-DETACH-ABORT-2026-08-07",
                 "result_type": "normal",
                 "mandatory_review": "false",

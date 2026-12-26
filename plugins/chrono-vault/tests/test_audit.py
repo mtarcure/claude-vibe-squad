@@ -64,7 +64,7 @@ def _sentinel(root: Path, vault_id: str) -> None:
     )
 
 
-def _context(aperture: str, *, mode: str = "project", focus: str | None = None) -> str:
+def _context(aperture: str, *, mode: str = "modeless", focus: str | None = None) -> str:
     return json.dumps(
         {
             "schema": "chrono-vault-context/v1",
@@ -93,7 +93,7 @@ class AuditTrailTests(unittest.TestCase):
 
     # -- helpers ----------------------------------------------------------
     def _env(self, *, root: Path | None, audit_dir: Path, aperture: str | None):
-        values = {"CHRONO_VAULT_AUDIT_DIR": str(audit_dir)}
+        values = {"CHRONO_VAULT_AUDIT_DIR": str(audit_dir), "CHRONO_VAULT_AUDIT": "on"}
         if root is not None:
             values["CHRONO_VAULT_ROOT"] = str(root)
         if aperture is not None:
@@ -185,7 +185,9 @@ class AuditTrailTests(unittest.TestCase):
     def test_recall_event_has_the_five_ledger_fields(self) -> None:
         with self._env(root=self.root, audit_dir=self.audit_dir, aperture="rich"):
             self._record_inline()
-            response = vault_recall.recall("MsgExecutePayload")
+            # A modeless write is restricted even under a rich aperture.
+            with mock.patch.dict(os.environ, {"CHRONO_VAULT_CLEARANCE": "restricted"}):
+                response = vault_recall.recall("MsgExampleCall")
         events = self._events(self.audit_dir, "recall")
         self.assertEqual(len(events), 1)
         event = events[0]
@@ -202,11 +204,19 @@ class AuditTrailTests(unittest.TestCase):
         )
         self.assertEqual(event["recall_id"], response["recall_id"])
 
+    def test_default_clearance_cannot_read_a_modeless_write(self) -> None:
+        with self._env(root=self.root, audit_dir=self.audit_dir, aperture="rich"):
+            self._record_inline()
+            vault_recall.recall("MsgExampleCall")
+        event, = self._events(self.audit_dir, "recall")
+        self.assertEqual(event["result"], audit.NO_MATCH)
+        self.assertEqual(event["returned_note_ids"], [])
+
     def _record_inline(self) -> dict:
         return notes.record(
             "finding",
             {
-                "title": "MsgExecutePayload forged inbound",
+                "title": "MsgExampleCall forged inbound",
                 "body": "The message type reaches the privileged executor.\n",
                 "target": "example-chain",
                 "attack_class": "forged-inbound",
@@ -250,6 +260,18 @@ class AuditTrailTests(unittest.TestCase):
         self.assertEqual(recall_events[0]["result"], audit.DENIED)
         self.assertEqual(recall_events[0]["applied_policy"], "cold")
         self.assertEqual(recall_events[0]["returned_note_ids"], [])
+
+    def test_audit_is_off_unless_switched_on(self) -> None:
+        values = {"CHRONO_VAULT_AUDIT_DIR": str(self.audit_dir), "CHRONO_VAULT_ROOT": str(self.root)}
+        with mock.patch.dict(os.environ, values, clear=True):
+            notes.record("finding", {
+                "title": "alpha finding", "body": "alpha body detail\n",
+                "target": "example-chain", "attack_class": "forged-inbound",
+            })
+        self.assertEqual(list(self.audit_dir.rglob("evt-*.json")), [])
+        # Positive control: the same call with the switch on does write one.
+        self._record(root=self.root, audit_dir=self.audit_dir, aperture=None)
+        self.assertEqual(len(self._events(self.audit_dir, "record")), 1)
 
     def test_unbound_process_reports_unbound_policy(self) -> None:
         self._record(root=self.root, audit_dir=self.audit_dir, aperture=None)
@@ -319,7 +341,7 @@ class AuditTrailTests(unittest.TestCase):
     def test_audit_result_marker_never_leaks_to_callers(self) -> None:
         with self._env(root=self.root, audit_dir=self.audit_dir, aperture="rich"):
             self._record_inline()
-            matched = vault_recall.recall("MsgExecutePayload")
+            matched = vault_recall.recall("MsgExampleCall")
             missed = vault_recall.recall("zqxjnonexistenttoken")
         self.assertNotIn("_audit_result", matched)
         self.assertNotIn("_audit_result", missed)

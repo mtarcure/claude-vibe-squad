@@ -18,6 +18,12 @@ ROOT = Path(__file__).resolve().parents[3]
 SUPERVISOR = ROOT / "bin" / "board-supervisor.sh"
 RESEARCH_ARSENAL = ROOT / "plugins" / "chrono-research-arsenal" / "mcp_server.py"
 CAPABILITY_SOURCE = ROOT / "model-lanes" / "specialist-lane-capabilities.v1.json"
+GROK_AUTH_MESSAGES = (
+    "You are not authenticated", "Token expired", "Your session has expired",
+    "Authentication rejected by server", "Not logged in. Run `grok login`.",
+    "Auth recovery exhausted; re-authentication required. Run `grok login` to sign in.",
+    "authentication required",
+)
 sys.path.insert(0, str(ROOT / "scripts" / "python"))
 
 from lane_capability_enforcement import (  # noqa: E402
@@ -202,34 +208,293 @@ class WorkerCredentialProvisioningTests(unittest.TestCase):
         with mock.patch.dict(os.environ, ambient, clear=True):
             return namespace["trusted_worker_environment"](worker_lane)
 
-    def test_grok_loader_reads_only_xai_and_rejects_invalid_values(self) -> None:
-        start = self.supervisor_source.index("def load_grok_api_key():")
+    def _grok_functions(self):
+        start = self.supervisor_source.index("def require_grok_subscription_login(")
         end = self.supervisor_source.index("\n\ndef load_github_mcp_token", start)
-        namespace = {"os": os, "subprocess": subprocess}
-        exec(compile(self.supervisor_source[start:end], "board-supervisor.sh", "exec"), namespace)
-        with (
-            mock.patch.dict(os.environ, {"HOME": "/synthetic/home"}, clear=True),
-            mock.patch.object(subprocess, "run") as run,
-        ):
-            run.return_value = SimpleNamespace(returncode=0, stdout="synthetic-xai")
-            self.assertEqual(namespace["load_grok_api_key"](), "synthetic-xai")
-            command = run.call_args.args[0][-1]
-            self.assertIn("XAI_API_KEY", command)
-            for retired in ("PERPLEXITY_API_KEY", "FIRECRAWL_API_KEY"):
-                self.assertNotIn(retired, command)
-            self.assertEqual(run.call_args.kwargs["env"], {
-                "HOME": "/synthetic/home", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-            })
-            for value in ("", "synthetic\n", "synthetic\t", "synthetic\x00", "x" * 16385):
-                with self.subTest(value_length=len(value)):
-                    run.return_value = SimpleNamespace(returncode=0, stdout=value)
-                    self.assertIsNone(namespace["load_grok_api_key"]())
-            run.return_value = SimpleNamespace(returncode=1, stdout="synthetic-xai")
-            self.assertIsNone(namespace["load_grok_api_key"]())
-            run.side_effect = OSError("synthetic unavailable store")
-            self.assertIsNone(namespace["load_grok_api_key"]())
+        def deny(reason):
+            raise RuntimeError(reason)
 
-    def test_arxiv_needs_no_credentials_and_grok_snapshot_is_reused(self) -> None:
+        namespace = {"subprocess": subprocess, "json": json, "deny": deny}
+        exec(compile(self.supervisor_source[start:end], "board-supervisor.sh", "exec"), namespace)
+        return namespace
+
+    def test_grok_admission_removes_key_and_does_not_infer_sign_in(self) -> None:
+        namespace = self._grok_functions()
+        probe = namespace["require_grok_subscription_login"]
+        ambient = {"HOME": "/synthetic/home", "XAI_API_KEY": "synthetic-never-log"}
+        signed_in = "You are logged in with fixture@example.test\n\nAvailable models:\n"
+        with mock.patch.object(subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout=signed_in, stderr="")
+            probe("/fixture/grok", ambient, Path("/fixture/cwd"))
+            self.assertEqual(run.call_args.args[0], ("/fixture/grok", "models"))
+            self.assertEqual(run.call_args.kwargs["env"], {"HOME": "/synthetic/home"})
+            self.assertEqual(run.call_args.kwargs["cwd"], "/fixture/cwd")
+            self.assertEqual(run.call_args.kwargs["timeout"], 10)
+            self.assertIn("XAI_API_KEY", ambient)
+            for output in (signed_in,
+                "You are not authenticated.\nAvailable models:\n  grok-4.6",
+                "Session expired, re-authentication required",
+                "You are logged in with ",
+                "", "Available models:\n  grok-4.6", "unknown vendor banner",
+            ):
+                with self.subTest(output=output):
+                    run.return_value = SimpleNamespace(returncode=0, stdout=output, stderr="")
+                    probe("/fixture/grok", ambient, "/fixture/cwd")
+            for output in (
+                "You are using XAI_API_KEY.",
+                "You are authenticated via deployment key.",
+                signed_in + "Model 'custom' is using its own API key.",
+                "API KEY mode", "Deployment Key enabled",
+            ):
+                for stream in ("stdout", "stderr"):
+                    with self.subTest(output=output, stream=stream):
+                        run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+                        setattr(run.return_value, stream, output)
+                        with self.assertRaisesRegex(RuntimeError, "grok login.*fallback is disabled") as caught:
+                            probe("/fixture/grok", ambient, "/fixture/cwd")
+                        self.assertNotIn("fixture@example.test", str(caught.exception))
+                        self.assertNotIn("synthetic-never-log", str(caught.exception))
+            run.return_value = SimpleNamespace(returncode=1, stdout=signed_in, stderr="")
+            with self.assertRaisesRegex(RuntimeError, "grok login"):
+                probe("/fixture/grok", ambient, "/fixture/cwd")
+            for error in (OSError("fixture failure"), subprocess.TimeoutExpired("grok", 10)):
+                run.side_effect = error
+                with self.assertRaisesRegex(RuntimeError, "failed or timed out.*grok login"):
+                    probe("/fixture/grok", ambient, "/fixture/cwd")
+
+    def test_grok_auth_variables_never_pass_worker_allowlist(self) -> None:
+        auth_names = ("GROK_AUTH", "GROK_AUTH_PATH", "GROK_HOME",
+                      "GROK_DEPLOYMENT_KEY", "GROK_ALPHA_TEST_KEY", "XAI_API_KEY")
+        ambient = {"HOME": "/synthetic/home", **{name: "synthetic-auth" for name in auth_names}}
+        for lane in ("grok", "claude", "codex", "gemini"):
+            with self.subTest(lane=lane):
+                environment = self._scrubbed_environment(lane, ambient)
+                self.assertEqual(environment["HOME"], ambient["HOME"])
+                self.assertFalse(set(auth_names).intersection(environment))
+
+    def test_grok_first_request_auth_errors_block_with_private_receipt(self) -> None:
+        import textwrap
+        functions = self._grok_functions()
+        start = self.supervisor_source.index('    if execution_kind == "lane" and lane == "grok":\n        stdout, stderr, auth_failed')
+        end = self.supervisor_source.index("    # If the launcher already streamed", start)
+        branch = textwrap.dedent(self.supervisor_source[start:end])
+        reason = "Grok sign-in needed: run `grok login` on the host"
+        for message in GROK_AUTH_MESSAGES:
+            for stream in ("stdout", "stderr"):
+                for returncode in (0, 1):
+                    for diagnostic in (message, "Error: " + message,
+                                       json.dumps({"type": "error", "message": message})):
+                        with self.subTest(message=message, stream=stream, returncode=returncode,
+                                          diagnostic=diagnostic):
+                            output = {"stdout": "", "stderr": ""}
+                            output[stream] = diagnostic + "\nfixture@example.test\n"
+                            completed = subprocess.CompletedProcess(("grok",), returncode, **output)
+                            transcript = mock.Mock()
+                            block = mock.Mock(side_effect=RuntimeError("blocked"))
+                            quarantine = {"response_status": "needs_review"}
+                            recover = mock.Mock(return_value=quarantine)
+                            namespace = {**functions, "execution_kind": "lane", "lane": "grok",
+                                         "completed": completed, "write_board_transcript": transcript,
+                                         "block_after_provision": block,
+                                         "recover_validated_outputs_for_transport_failure": recover}
+                            with self.assertRaisesRegex(RuntimeError, "blocked"):
+                                exec(compile(branch, "board-supervisor.sh", "exec"), namespace)
+                            self.assertEqual(block.call_args.args, (reason,))
+                            self.assertEqual(block.call_args.kwargs["returncode"], returncode)
+                            self.assertEqual(block.call_args.kwargs["cli_stdout"], "")
+                            self.assertEqual(block.call_args.kwargs["cli_stderr"], reason + "\n")
+                            self.assertEqual(block.call_args.kwargs["controller_quarantine"], quarantine)
+                            recover.assert_called_once_with()
+                            transcript.assert_called_once_with("", reason + "\n")
+        # Positive success control: an ordinary answer remains successful, and
+        # the same text on another lane never takes this Grok-only branch.
+        answer = json.dumps({"type": "assistant", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": "ok"}]}}) + "\n"
+        for lane, stdout in (("grok", answer), ("codex", "Token expired")):
+            block = mock.Mock()
+            completed = subprocess.CompletedProcess((lane,), 0, stdout, "")
+            namespace = {**functions, "execution_kind": "lane", "lane": lane,
+                         "completed": completed, "write_board_transcript": mock.Mock(),
+                         "block_after_provision": block}
+            exec(compile(branch, "board-supervisor.sh", "exec"), namespace)
+            block.assert_not_called()
+            self.assertEqual(namespace["completed"].stdout, stdout)
+
+    def test_grok_request_diagnostics_omit_account_banners(self) -> None:
+        scrub = self._grok_functions()["grok_cli_diagnostics"]
+        answer = json.dumps({"type": "result", "is_error": False, "result": "ok"}) + "\n"
+        for banner in ("You are logged in with ", "Signed in as ", "signed in as ",
+                       "Logged out (was signed in as "):
+            with self.subTest(banner=banner):
+                stdout, stderr, failed = scrub(
+                    banner + "fixture@example.test\n" + answer,
+                    banner + "fixture-account-id\n",
+                )
+                self.assertFalse(failed)
+                self.assertEqual(stdout, "[Grok account banner omitted]\n" + answer)
+                self.assertEqual(stderr, "[Grok account banner omitted]\n")
+
+    def test_grok_quoted_auth_messages_preserve_real_failure_and_recovery(self) -> None:
+        import textwrap
+        functions = self._grok_functions()
+        start = self.supervisor_source.index('    if execution_kind == "lane" and lane == "grok":\n        stdout, stderr, auth_failed')
+        end = self.supervisor_source.index('    # A truncated agy turn exits ZERO.', start)
+        branch = textwrap.dedent(self.supervisor_source[start:end])
+        init = {"type": "system", "subtype": "init", "session_id": "fixture-session",
+                "tools": [], "model": "grok-fixture", "apiKeySource": "user"}
+        events = (
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "The supervisor matches 'token expired'"}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "fixture-tool", "is_error": True,
+                 "content": "markers = ('you are not authenticated',)"}]}},
+            {"type": "result", "is_error": True,
+             "result": "The supervisor matches 'token expired'"},
+        )
+        for event in events:
+            stdout = "\n".join(json.dumps(item) for item in (init, event)) + "\n"
+            for returncode in (0, 1):
+                for stderr in ("panic: index out of bounds\n", "Error: rate limited (429)\n"):
+                    with self.subTest(event=event["type"], returncode=returncode, stderr=stderr):
+                        transcript = mock.Mock()
+                        block = mock.Mock(side_effect=RuntimeError("blocked"))
+                        quarantine = {"response_status": "needs_review"}
+                        recover = mock.Mock(return_value=quarantine)
+                        namespace = {**functions, "execution_kind": "lane", "lane": "grok",
+                                     "completed": subprocess.CompletedProcess(("grok",), returncode, stdout, stderr),
+                                     "write_board_transcript": transcript, "block_after_provision": block,
+                                     "_board_stdout_streamed": [False],
+                                     "recover_validated_outputs_for_transport_failure": recover}
+                        if returncode:
+                            with self.assertRaisesRegex(RuntimeError, "blocked"):
+                                exec(compile(branch, "board-supervisor.sh", "exec"), namespace)
+                            self.assertEqual(block.call_args.args, ("fresh lane CLI returned nonzero",))
+                            self.assertEqual(block.call_args.kwargs, {
+                                "failure_class": "cli_nonzero", "returncode": returncode,
+                                "cli_stdout": stdout, "cli_stderr": stderr,
+                                "controller_quarantine": quarantine})
+                            recover.assert_called_once_with()
+                        else:
+                            exec(compile(branch, "board-supervisor.sh", "exec"), namespace)
+                            block.assert_not_called()
+                            recover.assert_not_called()
+                        transcript.assert_called_once_with(stdout, stderr)
+
+    def test_grok_auth_markers_require_a_diagnostic_message_prefix(self) -> None:
+        scrub = self._grok_functions()["grok_cli_diagnostics"]
+        for message in GROK_AUTH_MESSAGES:
+            diagnostics = (
+                "The source quotes " + message,
+                json.dumps({"type": "error", "message": "panic while quoting " + message}),
+                json.dumps({"type": "error", "message": "rate limited (429)", "detail": message}),
+                json.dumps({"type": "error", "message": {"text": message}}),
+                json.dumps({"type": "system", "subtype": "init", "message": message}),
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": message}]}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "fixture-tool", "content": message,
+                     "is_error": True}]}}),
+                json.dumps({"type": "result", "is_error": True, "result": message}),
+                json.dumps([message]), json.dumps(message),
+            )
+            for diagnostic in diagnostics:
+                with self.subTest(message=message, diagnostic=diagnostic):
+                    self.assertEqual(scrub(diagnostic, "", request_failed=True), (diagnostic, "", False))
+            # Positive control: an actual diagnostic starts with the marker.
+            self.assertTrue(scrub("", "Error: " + message, request_failed=True)[2])
+            self.assertTrue(scrub(json.dumps({"type": "error", "error": message}), "")[2])
+
+    def test_grok_timeout_with_auth_rejection_uses_sign_in_reason(self) -> None:
+        import textwrap
+        start = self.supervisor_source.index('        timeout_stdout = _cli_text(')
+        end = self.supervisor_source.index('        if _board_stdout_streamed[0]:', start)
+        block = mock.Mock(side_effect=RuntimeError("blocked"))
+        transcript = mock.Mock()
+        recover = mock.Mock(return_value=None)
+        namespace = {**self._grok_functions(), "execution_kind": "lane", "lane": "grok",
+                     "exc": subprocess.TimeoutExpired("grok", 1,
+                         output="Token expired\nfixture@example.test\n", stderr="fixture-account-id"),
+                     "_cli_text": lambda value: value or "", "block_after_provision": block,
+                     "write_board_transcript": transcript,
+                     "recover_validated_outputs_for_transport_failure": recover}
+        with self.assertRaisesRegex(RuntimeError, "blocked"):
+            exec(compile(textwrap.dedent(self.supervisor_source[start:end]), "board-supervisor.sh", "exec"), namespace)
+        self.assertEqual(block.call_args.args, ("Grok sign-in needed: run `grok login` on the host",))
+        self.assertNotIn("fixture", str(block.call_args))
+        recover.assert_called_once_with()
+        transcript.assert_called_once_with("", "Grok sign-in needed: run `grok login` on the host\n")
+        self.assertIsNone(block.call_args.kwargs["controller_quarantine"])
+
+    def test_key_free_probe_and_first_request_with_real_stub_cli(self) -> None:
+        functions = self._grok_functions()
+        with tempfile.TemporaryDirectory(prefix="grok-request-fixture-") as temp:
+            root = Path(temp)
+            cli = root / "grok"
+            cli.write_text(f"#!{sys.executable}\n" + '''import json, os, sys
+assert not any(name in os.environ for name in (
+    "XAI_API_KEY", "GROK_AUTH", "GROK_AUTH_PATH", "GROK_HOME",
+    "GROK_DEPLOYMENT_KEY", "GROK_ALPHA_TEST_KEY"))
+if sys.argv[1] == "models":
+    print("You are not authenticated.")
+    sys.exit(0)
+if sys.argv[-1] == "ok":
+    print(json.dumps({"type": "system", "subtype": "init", "tools": [], "apiKeySource": "user"}))
+    print(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}))
+    print(json.dumps({"type": "result", "is_error": False, "result": "ok"}))
+    sys.exit(0)
+print("Error: " + sys.argv[-1], file=sys.stderr)
+print("fixture@example.test", file=sys.stderr)
+sys.exit(1)
+''')
+            cli.chmod(0o700)
+            environment = self._scrubbed_environment("grok", {
+                "HOME": temp, "XAI_API_KEY": "synthetic-key",
+                "GROK_AUTH": "synthetic-token", "GROK_DEPLOYMENT_KEY": "synthetic-key",
+            })
+            snapshot, _ = self._credential_functions()["load_managed_credentials"]("grok", [])
+            environment = self._credential_functions()["project_worker_credentials"](environment, snapshot)
+            functions["require_grok_subscription_login"](cli, environment, root)
+            for message in ("ok", *GROK_AUTH_MESSAGES):
+                completed = subprocess.run([str(cli), "-p", message], env=environment,
+                    cwd=root, capture_output=True, text=True, timeout=5, check=False)
+                stdout, stderr, failed = functions["grok_cli_diagnostics"](
+                    completed.stdout, completed.stderr, request_failed=completed.returncode != 0)
+                self.assertEqual(failed, message != "ok")
+                self.assertEqual(completed.returncode, 0 if message == "ok" else 1)
+                self.assertNotIn("fixture@example.test", stdout + stderr)
+
+    def test_grok_media_notice_does_not_load_or_invent_credentials(self) -> None:
+        start = self.supervisor_source.index('if execution_kind == "lane":\n    if credential_snapshot is None:')
+        end = self.supervisor_source.index("\ncapability_projection_bytes =", start)
+        for lane, mcps, expect_notice in (
+            ("grok", ["chrono-media-studio"], True),
+            ("grok", [], False),
+            ("codex", ["chrono-media-studio"], False),
+            ("claude", ["chrono-media-studio"], False),
+            ("gemini", ["chrono-media-studio"], False),
+        ):
+            with self.subTest(lane=lane, mcps=mcps):
+                namespace = {**self._credential_functions(), "execution_kind": "lane",
+                             "lane": lane, "authorized_mcps": mcps,
+                             "credential_snapshot": MappingProxyType({}),
+                             "credential_missing": (), "trusted_environment": {},
+                             "trusted_context": True, "unhealthy_mcps": [],
+                             "unhealthy_mcp_status": {}, "trusted_task_prompt": "task"}
+                exec(compile(self.supervisor_source[start:end], "board-supervisor.sh", "exec"), namespace)
+                self.assertEqual("xAI image/video routes are unavailable" in namespace["trusted_task_prompt"], expect_notice)
+                self.assertEqual(namespace["trusted_environment"], {})
+                self.assertEqual(dict(namespace["credential_snapshot"]), {})
+                self.assertEqual(namespace["credential_missing"], ())
+                namespace["load_grok_api_key"].assert_not_called()
+
+    def test_grok_sign_in_is_checked_before_mcp_discovery(self) -> None:
+        gate = self.supervisor_source.index('if execution_kind == "lane" and lane in {"claude", "gemini", "grok"}:')
+        admission = self.supervisor_source.index("require_grok_subscription_login(\n", gate)
+        inventory = self.supervisor_source.index("inventory_command = (", gate)
+        self.assertLess(admission, inventory)
+        self.assertNotIn("def load_grok_api_key", self.supervisor_source)
+
+    def test_arxiv_and_grok_sign_in_need_no_managed_credentials(self) -> None:
         namespace = self._credential_functions()
         load = namespace["load_managed_credentials"]
         project = namespace["project_worker_credentials"]
@@ -242,21 +507,20 @@ class WorkerCredentialProvisioningTests(unittest.TestCase):
             namespace[loader].assert_not_called()
 
         snapshot, missing = load("grok", [])
-        self.assertEqual(dict(snapshot), {"XAI_API_KEY": "synthetic-xai"})
+        self.assertEqual(dict(snapshot), {})
         self.assertEqual(missing, ())
         with self.assertRaises(TypeError):
             snapshot["XAI_API_KEY"] = "replacement"
-        namespace["load_grok_api_key"].return_value = None
         base = {"PATH": "/usr/bin:/bin", "XAI_API_KEY": "ambient-xai"}
         health = project(base, snapshot)
-        self.assertEqual(health, {"PATH": "/usr/bin:/bin", "XAI_API_KEY": "synthetic-xai"})
+        self.assertEqual(health, {"PATH": "/usr/bin:/bin"})
         self.assertEqual(project(health, snapshot), health)
-        namespace["load_grok_api_key"].assert_called_once_with()
+        namespace["load_grok_api_key"].assert_not_called()
         self.assertEqual(base["XAI_API_KEY"], "ambient-xai")
         self.assertEqual(project(base, MappingProxyType({})), {"PATH": "/usr/bin:/bin"})
         missing_snapshot, missing = load("grok", ["chrono-research-arsenal"])
         self.assertEqual(dict(missing_snapshot), {})
-        self.assertEqual(missing, ("XAI_API_KEY",))
+        self.assertEqual(missing, ())
 
     def test_each_lane_projects_only_credentials_for_authorized_mcps(self) -> None:
         namespace = self._credential_functions()
@@ -286,8 +550,7 @@ class WorkerCredentialProvisioningTests(unittest.TestCase):
             self.assertFalse((set(supplied) | retired).intersection(base))
             for authorized_mcps, mcp_names in cases:
                 with self.subTest(worker_lane=worker_lane, authorized_mcps=authorized_mcps):
-                    expected = ({"XAI_API_KEY"} if worker_lane == "grok" else
-                                set() if worker_lane in {"kimi", "unsupported"} else mcp_names)
+                    expected = (set() if worker_lane in {"grok", "kimi", "unsupported"} else mcp_names)
                     snapshot, missing = load(worker_lane, authorized_mcps)
                     # Still scrub live managed names even if a caller adds an ambient value.
                     projected = project({**base, **{name: "ambient" for name in supplied}}, snapshot)
@@ -415,11 +678,11 @@ class WorkerCredentialProvisioningTests(unittest.TestCase):
             "-c", 'mcp_servers.github={enabled=false,command="/usr/bin/false"}',
         ])
 
-    def test_bounty_researcher_preferred_github_absence_degrades(self) -> None:
+    def test_light_preferred_provider_absence_degrades(self) -> None:
         classes = load_tool_classes(
             repo_root=ROOT,
             lane="codex",
-            specialist="bounty-researcher",
+            specialist="light",
         )
         mcp_classes = {
             name.removeprefix("mcp:"): details
@@ -427,12 +690,12 @@ class WorkerCredentialProvisioningTests(unittest.TestCase):
             if name.startswith("mcp:")
         }
         blocking, degraded = partition_absent_mcps(
-            authorized=["chrono-vault", "github"],
-            configured=["chrono-vault"],
+            authorized=["sequential-thinking", "chrono-research-arsenal"],
+            configured=["sequential-thinking"],
             mcp_classes=mcp_classes,
         )
         self.assertEqual(blocking, ())
-        self.assertEqual(degraded, ("github",))
+        self.assertEqual(degraded, ("chrono-research-arsenal",))
 
     def test_required_or_unknown_mcp_absence_still_blocks(self) -> None:
         for classes in (

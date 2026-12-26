@@ -133,7 +133,7 @@ class RenderedCardTest(unittest.TestCase):
         stamp = time.time() - log_age_s
         os.utime(log, (stamp, stamp))
         spawn = {
-            "task_id": "TASK-TEST", "lane": "gemini", "specialist": "backend-engineer",
+            "task_id": "TASK-TEST", "lane": "gemini", "specialist": "build",
             "started": str(int(time.time()) - 900), "pid": pid, "log": str(log),
             "summary": "a task", "model": "gemini",
         }

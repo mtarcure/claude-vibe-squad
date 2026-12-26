@@ -236,13 +236,15 @@ class DoctorBoardSandboxCompatibilityTest(DoctorFixtureRunner):
         # able to start to qualify the build; the dispatch gate stays closed.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_unadmitted_build_is_an_issue_without_blocking_chrono(self):
+    def test_new_build_is_healthy_and_names_the_closed_strict_mode(self):
         result, summary, report = self.run_doctor(
             macos_build="UNADMITTED-DOCTOR-TEST"
         )
-        self.assertEqual(summary["mode"], "fast")
-        self.assert_board_issue(result, summary, report, "UNADMITTED-DOCTOR-TEST")
-        self.assertIn("unrecognized macOS build", summary["issues"][0])
+        self.assertEqual(summary["issues"], [], result.stdout + result.stderr)
+        for output in (result.stdout, report):
+            self.assertIn("board worker sandbox compatibility passed", output)
+            self.assertIn("macOS build UNADMITTED-DOCTOR-TEST", output)
+            self.assertIn("strict launches stay refused", output)
 
     def test_admitted_build_and_canary_are_healthy(self):
         result, summary, report = self.run_doctor(
@@ -266,7 +268,7 @@ class DoctorBoardSandboxCompatibilityTest(DoctorFixtureRunner):
 
     def test_board_issue_does_not_suppress_other_launch_blockers(self):
         result, summary, _report = self.run_doctor(
-            macos_build="UNADMITTED-DOCTOR-TEST",
+            sandbox_canary_ok=False,
             env={
                 "DOCTOR_TEST_TMUX_SERVER": "1",
                 "DOCTOR_TEST_TMUX_WINDOWS": "chrono\nzsh\n",
@@ -1028,6 +1030,23 @@ class DoctorNotificationSpineTest(DoctorFixtureRunner):
         # Degraded-and-recoverable, not a broken install: the queue is the
         # durable record and doctor gates the launch that would repair this.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_finish_waiting_for_its_batch_is_not_a_lost_notice(self):
+        """A routine finish may wait up to 5 minutes for others; nothing is broken then."""
+        plain = self.spine_setup(receipts=())
+
+        def setup(root, local_bin, environment):
+            plain(root, local_bin, environment)
+            task = self.REGISTERED_TASK.rsplit("/", 1)[-1]
+            held = {"k": {"outcome": "held", "queue_recorded": True}}
+            (root / "_state" / "active-tasks.json").write_text(
+                json.dumps({task: {"notification_pending_events": held}}), encoding="utf-8"
+            )
+
+        _result, summary, _report = self.run_doctor(setup=setup)
+        self.assertFalse(
+            any("never delivered" in warning for warning in summary["warnings"]), summary["warnings"]
+        )
 
     def test_owed_and_delivered_is_healthy(self):
         """Positive control -- without it, a check that never fires would pass."""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve and validate a task capability into an immutable dispatch snapshot."""
+"""Inspect a capability fixture without granting worker tool authority."""
 
 from __future__ import annotations
 
@@ -46,12 +46,10 @@ def resolve_snapshot(
     root = root.resolve()
     mode = mode.strip()
     reference = capability.strip()
-    # A5 mode consolidation (10 → 2): resolve a legacy domain-mode capability id
-    # (e.g. mode=content capability=content/image) to its canonical folded project
-    # id BEFORE validating, so retired-mode packets and links keep dispatching.
-    # Non-legacy pointers pass through unchanged. The re-anchored card carries the
-    # same gates, so this canonicalizes the home without changing meaning.
-    mode, reference, _aliased = resolve_capability_alias(mode, reference)
+    try:
+        mode, reference, _ = resolve_capability_alias(mode, reference)
+    except ValueError as exc:
+        raise CapabilityDispatchError(str(exc)) from exc
     if mode not in MODES:
         raise CapabilityDispatchError(
             f"capability requires a valid mode; got {mode or 'missing'!r}"
@@ -131,18 +129,6 @@ def main() -> int:
     parser.add_argument("--ack", default="")
     args = parser.parse_args()
     try:
-        try:
-            _canonical_mode, canonical_ref, aliased = resolve_capability_alias(
-                args.mode, args.capability
-            )
-        except ValueError as exc:
-            raise CapabilityDispatchError(str(exc)) from exc
-        if aliased:
-            print(
-                f"note: legacy capability id {args.capability!r} (mode {args.mode!r}) "
-                f"resolved to canonical {canonical_ref!r}",
-                file=sys.stderr,
-            )
         snapshot = resolve_snapshot(args.root, args.mode, args.capability, args.ack)
     except (CapabilityDispatchError, OSError, KeyError) as exc:
         print(f"capability dispatch validation failed: {exc}", file=sys.stderr)

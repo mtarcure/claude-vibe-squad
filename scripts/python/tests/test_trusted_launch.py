@@ -134,7 +134,7 @@ def _init_repo(root: Path) -> Path:
 def _write_role_files(root: Path) -> tuple[Path, Path]:
     role = root / "role.md"
     overlay = root / "overlay.md"
-    role.write_text("# Systems Engineer\n\nBuild carefully.\n", encoding="utf-8")
+    role.write_text("# Build\n\nBuild carefully.\n", encoding="utf-8")
     overlay.write_text("# Claude overlay\n\nUse the native lane.\n", encoding="utf-8")
     return role, overlay
 
@@ -256,9 +256,9 @@ class TrustedLaunchTests(unittest.TestCase):
             "run_id": "PROJ-SWARM-READY-2026-07-19",
             "author_family": "openai",
             "workload_class": "light-text",
-            "specialist": "systems-engineer",
+            "specialist": "build",
             "lane": "claude",
-            "mode_profile": "project",
+            "mode_profile": "modeless",
             "execution_kind": "offline-probe",
             "repo_root": str(repo),
             "pool_root": str(root / "pool"),
@@ -304,7 +304,7 @@ class TrustedLaunchTests(unittest.TestCase):
                 "task_id": task_id,
                 "attempt_id": attempt_id,
                 "generation": 1,
-                "mode": "project",
+                "mode": "modeless",
                 "aperture": "none",
                 "focus": None,
                 "engagement_start": datetime.fromtimestamp(
@@ -340,7 +340,7 @@ class TrustedLaunchTests(unittest.TestCase):
         # Supply those prerequisites so ABI/model tampering reaches its own guard.
         from verification_contract import derive_verification_contract, verification_contract_sha256
         contract = derive_verification_contract({
-            "task_id": task_id, "run_id": authority["run_id"], "mode": "project",
+            "task_id": task_id, "run_id": authority["run_id"], "mode": "modeless",
             "result_type": "normal", "to_model": "gpt-codex", "dispatch_kind": "single",
             "capability": None, "expected_gates": [],
         })
@@ -358,7 +358,7 @@ class TrustedLaunchTests(unittest.TestCase):
         runtime_map.parent.mkdir(parents=True)
         runtime_map.write_text(
             "specialist\tsource_namespace\tprimary_lane\tprimary_profile\n"
-            "systems-engineer\tcoding\tcodex\tcodex.test.high\n",
+            "build\tshared\tcodex\tcodex.test.high\n",
             encoding="utf-8",
         )
         profiles = repo / "shared" / "registries" / "profiles.tsv"
@@ -400,13 +400,13 @@ class TrustedLaunchTests(unittest.TestCase):
                     dcb.trusted_lane_args_for(
                         repo,
                         lane="codex",
-                        specialist="systems-engineer",
+                        specialist="build",
                     )
                 ),
                 "selected_model_sha256": dcb.selected_model_sha256_for(
                     repo,
                     lane="codex",
-                    specialist="systems-engineer",
+                    specialist="build",
                 ),
                 **dcb.lane_policy_evidence_for(repo, "codex"),
             }
@@ -749,7 +749,7 @@ class TrustedLaunchTests(unittest.TestCase):
                 "-p",
                 prompt,
                 "--agent",
-                "systems-engineer",
+                "build",
                 "--model",
                 "haiku",
                 "--output-format",

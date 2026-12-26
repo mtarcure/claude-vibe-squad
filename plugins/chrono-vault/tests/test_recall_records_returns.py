@@ -37,7 +37,7 @@ def _engagement(task_id: str):
         "task_id": task_id,
         "attempt_id": "d-" + "3" * 32,
         "generation": 1,
-        "mode": "project",
+        "mode": "modeless",
         "aperture": "default",
         "focus": None,
         "engagement_start": "2026-08-17T00:00:00Z",
@@ -62,8 +62,16 @@ class RecallRecordsReturnsTests(unittest.TestCase):
             json.dumps({"vault_id": "recall-returns-test", "schema_version": 1}),
             encoding="utf-8",
         )
-        env = mock.patch.dict(os.environ, {"CHRONO_VAULT_ROOT": str(vault_root)})
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "CHRONO_VAULT_ROOT": str(vault_root),
+                "CHRONO_VAULT_AUDIT_DIR": str(vault_root / "audit"),
+            },
+        )
         env.start()
+        # Fixture notes and audit events belong to this test, not the board lane.
+        os.environ.pop("CHRONO_VAULT_CONTEXT", None)
         self.addCleanup(env.stop)
         # See test_recall.py: patch.dict does not clear an operator-exported
         # CHRONO_VAULT_CLEARANCE, so an ambient one would silently widen

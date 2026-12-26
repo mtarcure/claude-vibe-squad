@@ -22,6 +22,7 @@ if str(SCRIPT_DIRECTORY) not in sys.path:
 
 from specialist_capability_source import (
     CapabilitySourceError,
+    WORK_TYPES,
     SOURCE_RELATIVE as SPECIALIST_CAPABILITY_SOURCE_RELATIVE,
     is_usable_capability,
     load_source,
@@ -39,48 +40,15 @@ REQUIRED_FRONTMATTER = (
     "gates",
     "cost_note",
 )
-MODES = {
-    "project",
-    "bounty",
-    "content",
-    "outreach",
-    "research",
-    "incident",
-    "maintenance",
-    "triage",
-}
-# A5 mode consolidation (10 modes → project + bounty): the content / outreach /
-# research / maintenance domain modes were folded into `project` as capabilities
-# (grouped by the `profile_family` frontmatter field) and their cards moved into
-# `shared/capabilities/project/`. This map keeps every retired domain-mode
-# capability id resolving to its canonical project id so old packets, cards, and
-# links still dispatch. Stage-1 is resolve-only: gates are re-anchored onto each
-# card before the move, so a resolved id carries identical gates/overlays — the
-# resolution canonicalizes the home, it never changes a capability's meaning.
-#
-# An alias is only valid while its target card exists — `test_capability_alias_
-# resolution.py` pins that. The 2026-08-14 (P13.64) roster consolidation retired
-# the study-coaching and personal-operations roles and their capability cards, so
-# `research/learning-study` and `maintenance/personal-operations` were dropped
-# from this map rather than left pointing at deleted files. Those two legacy ids
-# now fail resolution, which is the intended signal that the capability is gone.
-CAPABILITY_ALIASES = {
-    "content/audio-assets": "project/audio-assets",
-    "content/editorial-longform": "project/editorial-longform",
-    "content/image": "project/image",
-    "content/marketing-campaign": "project/marketing-campaign",
-    "content/search-discoverability": "project/search-discoverability",
-    "content/video": "project/video",
-    "research/data-extraction-dataset": "project/data-extraction-dataset",
-    "research/investigation-synthesis": "project/investigation-synthesis",
-    "outreach/prospecting-outreach": "project/prospecting-outreach",
-    "maintenance/dependency-release-integrity": "project/dependency-release-integrity",
-    "maintenance/environment-repo-health": "project/environment-repo-health",
-    "maintenance/harness-audit-compatibility": "project/harness-audit-compatibility",
-    "maintenance/memory-vault-hygiene": "project/memory-vault-hygiene",
-}
+# Optional local cards are inspected independently of task admission. There
+# are no named workflows or aliases that could grant a task extra authority.
+MODES = {"modeless"}
+CAPABILITY_ALIASES: dict[str, str] = {}
 CAPABILITY_STATES = {"live", "lane-gated", "degraded-blueprint", "needs_tool"}
-LANES = {"claude", "codex", "gemini", "all", "local", "none", "unknown"}
+# The registry's "all" predates Grok tool probes. A routing adapter alone
+# supplies no evidence that a tool is available on that lane.
+CARD_MODEL_LANES = {"claude", "codex", "gemini"}
+LANES = CARD_MODEL_LANES | {"all", "local", "none", "unknown"}
 TOOL_STATES = {
     "yes",
     "lane-live",
@@ -157,25 +125,6 @@ PLUGIN_SETTINGS_RELATIVES = (
     Path(".claude/settings.json"),
     Path(".claude/settings.local.json"),
 )
-# One owed capability is intentionally kept routed while its real skill is
-# authored. The acknowledgement is exact to both the id and the current
-# consumers: another absent id, or even one new consumer of this id, remains a
-# hard failure. Keep the original absent finding code in the report so the debt
-# stays visible rather than being recategorized as available.
-ABSENT_SKILL_ACKNOWLEDGEMENTS: dict[str, dict[str, object]] = {
-    "sandbox-provision-discipline": {
-        "acknowledged_on": "2026-08-29",
-        "source_task": "TASK-2099-01-01-0001-example-retirement",
-        "consumers": (
-            "devops-engineer:gpt-codex",
-            "exploit-developer:gpt-codex",
-        ),
-        "reason": (
-            "the skill census classified this exact capability as OWED; keep its "
-            "two required routes visible while the real skill is authored"
-        ),
-    }
-}
 
 
 @dataclass(frozen=True)
@@ -530,9 +479,34 @@ def registry_publication_state(root: Path) -> str:
         return "unknown"
     if tracked.returncode == 0:
         return "missing"
-    if tracked.returncode == 1:
-        return "not-published"
-    return "unknown"
+    if tracked.returncode != 1:
+        return "unknown"
+
+    # The index alone loses the distinction during a staged deletion. A
+    # maintainer must not silently enter public validation by removing the TSV.
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if head.returncode == 1:  # An unborn branch has only an index.
+            return "not-published"
+        if head.returncode != 0:
+            return "unknown"
+        committed = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "--name-only", "HEAD", "--",
+             REGISTRY_RELATIVE.as_posix()],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    if committed.returncode != 0:
+        return "unknown"
+    return "missing" if committed.stdout else "not-published"
 
 
 def emit_registry_configuration(state: str) -> int:
@@ -668,9 +642,9 @@ def registry_lanes(value: str) -> set[str]:
 
 
 def lane_supported(lane: str, registered: set[str]) -> bool:
-    if lane in registered:
-        return True
-    return "all" in registered and lane in {"claude", "codex", "gemini", "all"}
+    return lane in LANES and (
+        lane in registered or ("all" in registered and lane in CARD_MODEL_LANES)
+    )
 
 
 def add_once(items: list[ToolUse], use: ToolUse) -> None:
@@ -1003,7 +977,7 @@ class Validator:
         """Census current doctrine, including published capability references.
 
         Card validation also checks individual cards. This default-run census
-        closes the gap for mode/profile and specialist prose and reports unique
+        covers the protocol, routing rules and shared briefs and reports unique
         identifiers separately from their reference locations and archive rows.
         Published cards omit private schema fields and tuple annotations, but
         their skill cells and prose still declare dependencies under the same
@@ -1013,9 +987,8 @@ class Validator:
         for pattern in (
             "shared/capabilities/public/**/*.md",
             "shared/specialists/*.md",
-            "shared/modes/*.md",
-            "shared/mode-profiles/**/*.md",
-            "departments/*/specialists/*.md",
+            "shared/protocol.md",
+            "shared/routing.md",
         ):
             paths.update(self.root.glob(pattern))
         retired = self.retired_only_skills()
@@ -1533,14 +1506,8 @@ def discover(root: Path) -> list[Path]:
         path
         for path in base.rglob("*.md")
         if not path.name.startswith("_")
-        # `public/` holds the generated export variants. They deliberately drop
-        # capability_state, state_reason, state_evidence and cost_note -- that
-        # stripping is the point, since those fields are a census of what works
-        # on OUR machine. Validating a derived artifact against the source
-        # schema fails by construction; validate_skill_demand still scans their
-        # published references. Freshness is enforced separately by
-        # tools/export/build_public_capability_cards.py --check in CI, which
-        # also re-runs the private-state guard.
+        # A stripped copy has no registry fields. Still scan it for retired
+        # skill demands in validate_skill_demand.
         and "public" not in path.relative_to(base).parts
     )
 
@@ -1554,33 +1521,14 @@ def resolve_paths(root: Path, values: Iterable[str]) -> list[Path]:
 
 
 def resolve_capability_alias(mode: str, reference: str) -> tuple[str, str, bool]:
-    """Resolve a legacy domain-mode capability pointer to its canonical project id.
-
-    `mode` is the packet's declared mode; `reference` is its capability value
-    (a full `<mode>/<slug>` id or a bare slug). The legacy full id is `reference`
-    when it already contains '/', else `<mode>/<slug>`. Returns
-    `(canonical_mode, canonical_reference, aliased)`. A pointer with no alias
-    entry is returned unchanged with `aliased=False`, so non-legacy packets are
-    unaffected. See CAPABILITY_ALIASES for the stage-1 resolve-only map.
-    """
+    """Keep the inspector API explicit. A card never selects a workflow."""
     mode = (mode or "").strip()
     reference = (reference or "").strip()
-    # A5-review P1: when the reference carries an explicit `<mode>/<slug>` prefix, the
-    # packet's declared mode MUST agree with it before we alias — otherwise a
-    # `mode=bounty` packet pointing at a `content/<slug>` id would silently change
-    # mode meaning. Reject the mismatch rather than resolving it.
-    if "/" in reference:
-        ref_prefix = reference.split("/", 1)[0]
-        if mode and ref_prefix != mode:
-            raise ValueError(
-                f"capability alias mode mismatch: packet mode {mode!r} disagrees with "
-                f"reference prefix {ref_prefix!r} ({reference!r})"
-            )
-    legacy_id = reference if "/" in reference else (f"{mode}/{reference}" if mode else reference)
-    canonical = CAPABILITY_ALIASES.get(legacy_id)
-    if canonical is None:
-        return mode, reference, False
-    return canonical.split("/", 1)[0], canonical, True
+    if mode and mode not in MODES:
+        raise ValueError("Named modes are retired. Use light, build, media or security.")
+    if "/" in reference and reference.split("/", 1)[0] != mode:
+        raise ValueError(f"capability mode mismatch: {mode!r} and {reference!r}")
+    return mode, reference, False
 
 
 def add_fix_hints(result: dict[str, object]) -> dict[str, object]:
@@ -1651,21 +1599,8 @@ ABSENT_SPECIALIST = "phantom-specialist"
 ABSENT_SKILL = "fake-skill"
 ABSENT_TOOL = "missing-tool"
 ABSENT_TOOL_ALT = "evil-tool"
-WEB_APP_CARD = "shared/capabilities/project/web-app.md"
-SELF_EXTENSION_CARD = "shared/capabilities/project/self-extension-agent-tooling.md"
-BOUNTY_CONTRACT_CARD = "shared/capabilities/bounty/smart-contract-web3.md"
-GOLDEN_CARDS = (
-    WEB_APP_CARD,
-    BOUNTY_CONTRACT_CARD,
-    "shared/capabilities/project/image.md",
-    SELF_EXTENSION_CARD,
-    "shared/capabilities/project/ai-llm-application.md",
-    "shared/capabilities/project/backend-service-api.md",
-    "shared/capabilities/project/data-pipeline.md",
-    "shared/capabilities/project/platform-release.md",
-    "shared/capabilities/project/smart-contract-web3.md",
-    "shared/capabilities/project/systems-low-level.md",
-)
+READ_CARD = "shared/capabilities/modeless/light.md"
+METERED_CARD = "shared/capabilities/modeless/media.md"
 
 
 @dataclass(frozen=True)
@@ -1721,8 +1656,8 @@ def policy_fixture(
 ) -> str:
     budget_line = f"budget_control: {budget_control}\n" if budget_control else ""
     return f"""---
-id: project/{fixture_id}
-mode: project
+id: modeless/{fixture_id}
+mode: modeless
 title: Policy fixture {fixture_id}
 capability_state: {declared_state}
 state_reason: Self-test policy fixture.
@@ -1737,6 +1672,26 @@ cost_note: {cost_note}
 | **S3** Produce | `Chrono` | {tool_tuple} | — | {gate} |
 | **S7** Capture | `Chrono` | — | — | — |
 """
+
+
+def golden_cards(validator: Validator) -> dict[str, str]:
+    """Positive controls in memory. No dispatchable cards are installed."""
+    cards = {}
+    for name in WORK_TYPES:
+        tool = "generate_image" if name == "media" else "arxiv_search"
+        rows = [row for row in validator.tools.get(tool, [])
+                if lane_supported("claude", registry_lanes(row["lanes"]))]
+        # A missing/ambiguous row must be reported by the real validator.
+        state, cost = ((rows[0]["verified_state"], rows[0]["cost_tier"])
+                       if len(rows) == 1 else ("needs-research", "unknown"))
+        ref = ToolRef(f"`{tool}` (claude · {state} · {cost})", state, cost)
+        card = policy_fixture(name, ref.declared_state, ref.text,
+                              gate="paid_media get_cost:true" if name == "media" else "—",
+                              cost_note=ref.cost_note)
+        cards[f"shared/capabilities/modeless/{name}.md"] = guarded_replace(
+            card, "Produce | `Chrono`", f"Produce | `{name}`", name
+        )
+    return cards
 
 
 def first_step_tool_tuple(text: str) -> tuple[re.Match[str], int] | None:
@@ -1788,8 +1743,8 @@ def build_self_test_fixtures(
 
     # -- synthetic fixtures -------------------------------------------------
     broken = f"""---
-id: project/broken
-mode: project
+id: modeless/broken
+mode: modeless
 title: Broken fixture
 capability_state: live
 state_reason: Deliberate overclaim.
@@ -1804,8 +1759,8 @@ cost_note: —
 | **S7** | `Chrono` | — | — | Done |
 """
     unbolded_exploit = f"""---
-id: project/unbolded-exploit
-mode: project
+id: modeless/unbolded-exploit
+mode: modeless
 title: Unbolded malicious step fixture
 capability_state: live
 state_reason: Deliberately malformed step row.
@@ -1824,8 +1779,8 @@ cost_note: —
         unbolded_exploit, "| S3 Produce |", "| **S3** Produce |", "bold-step-control"
     )
     out_of_block_frontmatter = """---
-id: project/out-of-block-exploit
-mode: project
+id: modeless/out-of-block-exploit
+mode: modeless
 title: Out-of-block malicious step fixture
 capability_state: live
 state_reason: Deliberately misplaced step row.
@@ -1897,21 +1852,20 @@ cost_note: —
     )
 
     # -- golden-card fixtures: anchored on structure, never on status -------
-    web_app_card = golden_text[WEB_APP_CARD]
-    multi_lane_text, lane_hits = re.subn(r"\(claude\s*·", "(claude+codex ·", web_app_card, count=1)
+    read_card = golden_text[READ_CARD]
+    multi_lane_text, lane_hits = re.subn(r"\(claude\s*·", "(claude+codex ·", read_card, count=1)
     if not lane_hits:
         preconditions.append(
-            f"multi-lane: {WEB_APP_CARD} no longer contains a `claude`-lane tool tuple; the "
+            f"multi-lane: {READ_CARD} no longer contains a `claude`-lane tool tuple; the "
             "fixture anchors on the lane field so a status flip cannot break it, but the card "
             "must still route one tool through the claude lane"
         )
 
-    self_extension_card = golden_text[SELF_EXTENSION_CARD]
-    registry_mismatch_text = self_extension_card
-    located = first_step_tool_tuple(self_extension_card)
+    registry_mismatch_text = read_card
+    located = first_step_tool_tuple(read_card)
     if located is None:
         preconditions.append(
-            f"registry-mismatch: no step-row tool tuple found in {SELF_EXTENSION_CARD}"
+            f"registry-mismatch: no step-row tool tuple found in {READ_CARD}"
         )
     else:
         first_tool, cell_offset = located
@@ -1929,24 +1883,24 @@ cost_note: —
             "unknown",
         )
         registry_mismatch_text = (
-            self_extension_card[: cell_offset + first_tool.start()]
+            read_card[: cell_offset + first_tool.start()]
             + f"`{mismatch_name}` ({mismatch_lane} · {mismatch_state} · {wrong_cost})"
-            + self_extension_card[cell_offset + first_tool.end() :]
+            + read_card[cell_offset + first_tool.end() :]
         )
 
-    bounty_card = golden_text[BOUNTY_CONTRACT_CARD]
-    if not re.search(r"·\s*metered\s*\)", bounty_card):
+    metered_card = golden_text[METERED_CARD]
+    if not re.search(r"·\s*metered\s*\)", metered_card):
         preconditions.append(
-            f"metered-without-guard: {BOUNTY_CONTRACT_CARD} no longer declares a metered tool "
+            f"metered-without-guard: {METERED_CARD} no longer declares a metered tool "
             "tuple, so stripping its cost_note cannot raise metered-cost-note - repoint the "
             "fixture at a card that still routes a metered tool"
         )
     metered_without_guard = re.sub(
-        r"(?m)^cost_note:.*$", "cost_note: —", bounty_card, count=1
+        r"(?m)^cost_note:.*$", "cost_note: —", metered_card, count=1
     )
-    if metered_without_guard == bounty_card:
+    if metered_without_guard == metered_card:
         preconditions.append(
-            f"metered-without-guard: no cost_note line to strip in {BOUNTY_CONTRACT_CARD}"
+            f"metered-without-guard: no cost_note line to strip in {METERED_CARD}"
         )
 
     # -- registry-derived policy fixtures -----------------------------------
@@ -2096,7 +2050,7 @@ cost_note: —
         negatives=negatives,
         negative_expected_paths={
             "id-path-mismatch": Path(
-                "shared/capabilities/project/different-path-authority.md"
+                "shared/capabilities/modeless/different-path-authority.md"
             ),
         },
         dead_key_fixtures=dead_key_fixtures,
@@ -2158,12 +2112,11 @@ def catalog_negative_controls(validator: Validator) -> dict[str, bool]:
 
 def self_test(validator: Validator) -> int:
     catalog_registry_result = validator.validate_catalog_registry()
+    golden_text = golden_cards(validator)
     golden_results = [
-        validator.validate_path(validator.root / path) for path in GOLDEN_CARDS
+        validator.validate_text(text, path, validator.root / path)
+        for path, text in golden_text.items()
     ]
-    golden_text = {
-        path: (validator.root / path).read_text(encoding="utf-8") for path in GOLDEN_CARDS
-    }
     mutation_guard_raised = False
     try:
         guarded_replace(
@@ -2220,7 +2173,9 @@ def self_test(validator: Validator) -> int:
         "402-budget": unavailable_reason([{"notes": "HTTP 402 budget_exhausted"}]) == "budget",
         "429-rate": unavailable_reason([{"notes": "HTTP 429 rate_limited"}]) == "rate_limited",
     }
-    golden_ok = all(result["status"] == "pass" for result in golden_results)
+    golden_ok = len(golden_results) == len(WORK_TYPES) and all(
+        result["status"] == "pass" for result in golden_results
+    )
     negatives_ok = not negative_failures
     preconditions_ok = not suite.preconditions
     dead_reasons_ok = bool(suite.dead_key_fixtures) and all(
@@ -2331,7 +2286,7 @@ def main() -> int:
         return emit_registry_configuration(publication_state)
     try:
         validator = Validator(root)
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, KeyError, csv.Error) as exc:
         print(
             json.dumps(
                 {
